@@ -4,6 +4,7 @@
 #include <exception>
 #include <filesystem>
 #include <initializer_list>
+#include <numbers>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -222,7 +223,7 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
         root,
         {"version", "name", "sample_spacing_m", "default_corridor_m",
          "default_max_speed_mps", "default_max_accel_mps2", "waypoints",
-         "zones", "obstacles", "markers", "events"},
+         "zones", "obstacles", "markers", "events", "gates"},
         "file");
     CheckIntegerVersion(root, kSpatialPathSchemaVersion,
                         kSpatialPathSchemaVersion, "spatial path");
@@ -478,8 +479,82 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
       }
     }
 
+    if (const auto gates_it = root.find("gates"); gates_it != root.end()) {
+      if (!gates_it->is_array()) {
+        throw FieldError("file", "gates", "expected an array");
+      }
+      spec.gates.reserve(gates_it->size());
+      for (std::size_t i = 0; i < gates_it->size(); ++i) {
+        const std::string where = "gates[" + std::to_string(i) + "]";
+        const Json& g = (*gates_it)[i];
+        if (!g.is_object()) throw FormatError(where + ": expected an object");
+        RejectUnknownKeys(
+            g,
+            {"name", "entry_x_m", "entry_y_m", "exit_x_m", "exit_y_m",
+             "corridor_left_m", "corridor_right_m", "allowed_headings_rad",
+             "heading_tolerance_rad", "max_linear_mps", "pre_entry_align_m"},
+            where);
+        SpatialGateSpec gate;
+        if (auto name = OptionalString(g, "name", where)) {
+          gate.name = std::move(*name);
+        }
+        gate.entry_x_m = FiniteNumber(g, "entry_x_m", where);
+        gate.entry_y_m = FiniteNumber(g, "entry_y_m", where);
+        gate.exit_x_m = FiniteNumber(g, "exit_x_m", where);
+        gate.exit_y_m = FiniteNumber(g, "exit_y_m", where);
+        if (std::abs(gate.entry_x_m) > kMaxCoordinate_m ||
+            std::abs(gate.entry_y_m) > kMaxCoordinate_m ||
+            std::abs(gate.exit_x_m) > kMaxCoordinate_m ||
+            std::abs(gate.exit_y_m) > kMaxCoordinate_m) {
+          throw FormatError(where + ": endpoint coordinate beyond " +
+                            std::to_string(kMaxCoordinate_m) + " m");
+        }
+        gate.corridor_left_m = FiniteNumber(g, "corridor_left_m", where);
+        ValidateSpecPositive(gate.corridor_left_m, where, "corridor_left_m");
+        gate.corridor_right_m = FiniteNumber(g, "corridor_right_m", where);
+        ValidateSpecPositive(gate.corridor_right_m, where, "corridor_right_m");
+
+        const Json& h_arr = Array(g, "allowed_headings_rad", where);
+        if (h_arr.empty()) {
+          throw FieldError(where, "allowed_headings_rad",
+                           "must contain at least one heading");
+        }
+        gate.allowed_headings_rad.reserve(h_arr.size());
+        for (std::size_t hi = 0; hi < h_arr.size(); ++hi) {
+          const Json& h_val = h_arr[hi];
+          if (!h_val.is_number()) {
+            throw FieldError(where, "allowed_headings_rad",
+                             "every element must be a finite number");
+          }
+          const double h = h_val.get<double>();
+          if (!std::isfinite(h)) {
+            throw FieldError(where, "allowed_headings_rad",
+                             "every element must be a finite number");
+          }
+          ValidateSpecAngle(h, where, "allowed_headings_rad");
+          gate.allowed_headings_rad.push_back(h);
+        }
+
+        if (const auto tol =
+                OptionalFiniteNumber(g, "heading_tolerance_rad", where)) {
+          if (!(*tol >= 0.0 && *tol <= std::numbers::pi)) {
+            throw FieldError(where, "heading_tolerance_rad",
+                             "must be in [0, pi]");
+          }
+          gate.heading_tolerance_rad = *tol;
+        }
+        gate.max_linear_mps = OptionalPositiveSpec(g, "max_linear_mps", where);
+        if (const auto align =
+                OptionalFiniteNumber(g, "pre_entry_align_m", where)) {
+          ValidateSpecNonNegative(*align, where, "pre_entry_align_m");
+          gate.pre_entry_align_m = align;
+        }
+        spec.gates.push_back(std::move(gate));
+      }
+    }
+
     // Validate complete spec by constructing the SpatialPath once so invalid
-    // zone/event bounds are caught at parse time.
+    // zone/event/gate bounds are caught at parse time.
     (void)SpatialPath::FromSpec(spec);
 
     SpatialPathSpecLoadResult result;
@@ -543,11 +618,36 @@ std::string SerializeSpatialPathSpec(const SpatialPathSpec& spec) {
     w.Num("y_m", o.y_m, "obstacles.y_m");
     w.Num("radius_m", o.radius_m, "obstacles.radius_m");
   });
-  w.Arr("events", spec.events, false, [&](const SpatialEventSpec& ev) {
-    w.Field("name", QuoteJsonString(ev.name));
-    w.Num("s_m", ev.s_m, "events.s_m");
-    if (!ev.action.empty()) w.Field("action", QuoteJsonString(ev.action));
-  });
+  w.Arr("events", spec.events, !spec.gates.empty(),
+        [&](const SpatialEventSpec& ev) {
+          w.Field("name", QuoteJsonString(ev.name));
+          w.Num("s_m", ev.s_m, "events.s_m");
+          if (!ev.action.empty()) w.Field("action", QuoteJsonString(ev.action));
+        });
+  if (!spec.gates.empty()) {
+    w.Arr("gates", spec.gates, false, [&](const SpatialGateSpec& g) {
+      if (!g.name.empty()) w.Field("name", QuoteJsonString(g.name));
+      w.Num("entry_x_m", g.entry_x_m, "gates.entry_x_m");
+      w.Num("entry_y_m", g.entry_y_m, "gates.entry_y_m");
+      w.Num("exit_x_m", g.exit_x_m, "gates.exit_x_m");
+      w.Num("exit_y_m", g.exit_y_m, "gates.exit_y_m");
+      w.Num("corridor_left_m", g.corridor_left_m, "gates.corridor_left_m");
+      w.Num("corridor_right_m", g.corridor_right_m, "gates.corridor_right_m");
+      std::string headings = "[";
+      for (std::size_t i = 0; i < g.allowed_headings_rad.size(); ++i) {
+        if (i > 0) headings += ", ";
+        headings += FormatFixed6Trimmed(g.allowed_headings_rad[i],
+                                        "gates.allowed_headings_rad");
+      }
+      headings += ']';
+      w.Field("allowed_headings_rad", headings);
+      w.Num("heading_tolerance_rad", g.heading_tolerance_rad,
+            "gates.heading_tolerance_rad");
+      w.Opt("max_linear_mps", g.max_linear_mps, "gates.max_linear_mps");
+      w.Opt("pre_entry_align_m", g.pre_entry_align_m,
+            "gates.pre_entry_align_m");
+    });
+  }
   w.out += "}\n";
   return std::move(w.out);
 }

@@ -8,7 +8,13 @@
 #include <algorithm>
 #include <cmath>
 
+#include "frc/trajectory/mpcc_types.h"
+
 namespace frc::trajectory::detail {
+
+// Validates every field of `config` (including optional `dynamics`), throwing
+// `std::invalid_argument` naming the offending field.
+void ValidateMpccConfig(MpccConfig& config);
 
 inline constexpr double kAdmmRelax = 1.6;
 inline constexpr double kOmniPatchSpeedThresholdMps = 0.05;

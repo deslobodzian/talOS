@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "frc/trajectory/choreo.h"
+#include "frc/trajectory/spatial_gate.h"
 #include "frc/trajectory/trajectory.h"
 #include "talOS/geometry/se2.h"
 
@@ -127,6 +128,7 @@ struct SpatialPathSpec {
   std::vector<SpatialZoneSpec> zones;
   std::vector<SpatialObstacle> obstacles;
   std::vector<SpatialEventSpec> events;
+  std::vector<SpatialGateSpec> gates;
 };
 
 // Lowers every speed and acceleration limit in `spec` to at most these, the
@@ -145,6 +147,9 @@ struct SpatialSample {
   double tangent_rad = 0;
   double curvature_radpm = 0;
   double corridor_m = 0.25;
+  double corridor_left_m = 0.25;
+  double corridor_right_m = 0.25;
+  double heading_weight_scale = 1.0;
   double max_linear_mps = 0;
   double max_linear_accel_mps2 = 0;
   double speed_hint_mps = 0;
@@ -178,7 +183,8 @@ class SpatialPath {
       std::span<const SpatialZone> zones = {},
       std::span<const SpatialObstacle> obstacles = {},
       std::span<const SpatialEventMarker> markers = {},
-      SpatialSpeedLimits hint_limits = {}, double sample_step_m = 0.02);
+      SpatialSpeedLimits hint_limits = {}, double sample_step_m = 0.02,
+      std::span<const SpatialGate> gates = {});
 
   // Builds a SpatialPath directly from a validated `SpatialPathSpec`.
   // Throws std::invalid_argument on invalid fields.
@@ -228,6 +234,10 @@ class SpatialPath {
   std::span<const SpatialObstacle> obstacles() const noexcept {
     return obstacles_;
   }
+  std::span<const SpatialGate> gates() const noexcept { return gates_; }
+  std::span<const SpatialGateTraversal> gate_traversals() const noexcept {
+    return gate_traversals_;
+  }
   std::span<const SpatialSample> samples() const noexcept { return samples_; }
   // Arc lengths of interior `stop = true` waypoints (strictly inside (0, L)),
   // sorted ascending.
@@ -249,6 +259,8 @@ class SpatialPath {
   SpatialPath(std::vector<SpatialSample> samples,
               std::vector<SpatialEventMarker> events,
               std::vector<SpatialObstacle> obstacles,
+              std::vector<SpatialGate> gates,
+              std::vector<SpatialGateTraversal> gate_traversals,
               std::vector<double> stop_arc_lengths,
               std::vector<SpatialStop> stops, double total_length_m,
               double step_m, double estimated_duration_s);
@@ -256,6 +268,8 @@ class SpatialPath {
   std::vector<SpatialSample> samples_;
   std::vector<SpatialEventMarker> events_;
   std::vector<SpatialObstacle> obstacles_;
+  std::vector<SpatialGate> gates_;
+  std::vector<SpatialGateTraversal> gate_traversals_;
   std::vector<double> stop_arc_lengths_;
   std::vector<SpatialStop> stops_;
   double total_length_m_ = 0;

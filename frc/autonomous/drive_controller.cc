@@ -16,9 +16,6 @@
 namespace frc::autonomous {
 namespace {
 
-constexpr double kMaxMpccStepS = 1.0;
-constexpr double kMinMpccStepS = 1e-3;
-
 double Seconds(talos::Duration duration) noexcept {
   return std::chrono::duration<double>(duration).count();
 }
@@ -65,6 +62,18 @@ DriveConfig DriveController::LoadConfig(
       node, "yaw_feedback_per_rad_radps", kDefaultYawFeedbackPerRadRadps);
   cfg.period = node.period();
   cfg.command_timeout = command_timeout;
+  cfg.delay_compensation_s = FiniteParam(node, "delay_compensation_s", 0.0);
+  if (cfg.delay_compensation_s < 0.0 ||
+      cfg.delay_compensation_s > frc::trajectory::kMaxMpccDelayCompensationS) {
+    BadParameter(node, "delay_compensation_s", "must be in [0, 0.5]");
+  }
+  cfg.velocity_lag_compensation_s =
+      FiniteParam(node, "velocity_lag_compensation_s", 0.0);
+  if (cfg.velocity_lag_compensation_s < 0.0 ||
+      cfg.velocity_lag_compensation_s >
+          frc::trajectory::kMaxMpccVelocityLagCompensationS) {
+    BadParameter(node, "velocity_lag_compensation_s", "must be in [0, 0.5]");
+  }
   return cfg;
 }
 
@@ -110,21 +119,18 @@ RoutineMotionConfig DriveController::BuildRoutineMotionConfig(
     std::uint8_t motion_phase_tag,
     std::optional<std::uint8_t> wait_phase_tag) const {
   RoutineMotionConfig cfg{};
-  // Keep MpccConfig's nominal prediction step (0.05 s -> 1.0 s horizon over
-  // kMpccHorizon = 20) decoupled from the control period; runtime command
-  // integration uses measured cmd_dt_s bounded by max_step_s (REQ-CONTRACT-29).
-  cfg.mpcc.dt_s = frc::trajectory::MpccConfig{}.dt_s;
-  cfg.mpcc.max_linear_mps = config_.max_linear_mps;
-  cfg.mpcc.max_linear_accel_mps2 = config_.max_linear_accel_mps2;
-  cfg.mpcc.max_angular_radps = config_.max_angular_radps;
-  cfg.mpcc.max_angular_accel_radps2 = config_.max_angular_accel_radps2;
-  cfg.mpcc.position_tolerance_m = config_.position_tolerance_m;
-  cfg.mpcc.yaw_tolerance_rad = config_.yaw_tolerance_rad;
-  cfg.mpcc.max_step_s =
-      std::clamp(Seconds(2 * config_.period), kMinMpccStepS, kMaxMpccStepS);
-  if (config_.swerve_dynamics.has_value()) {
-    cfg.mpcc.dynamics = *config_.swerve_dynamics;
-  }
+  cfg.mpcc = frc::trajectory::BuildMpccConfig(frc::trajectory::MpccDriveParams{
+      .max_linear_mps = config_.max_linear_mps,
+      .max_linear_accel_mps2 = config_.max_linear_accel_mps2,
+      .max_angular_radps = config_.max_angular_radps,
+      .max_angular_accel_radps2 = config_.max_angular_accel_radps2,
+      .position_tolerance_m = config_.position_tolerance_m,
+      .yaw_tolerance_rad = config_.yaw_tolerance_rad,
+      .control_period_s = Seconds(config_.period),
+      .delay_compensation_s = config_.delay_compensation_s,
+      .velocity_lag_compensation_s = config_.velocity_lag_compensation_s,
+      .dynamics = config_.swerve_dynamics,
+  });
 
   cfg.follower.translation = {.kp = config_.xy_feedback_per_m_mps};
   cfg.follower.heading = {.kp = config_.yaw_feedback_per_rad_radps};

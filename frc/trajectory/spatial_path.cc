@@ -80,12 +80,16 @@ talos::geometry::SE2<double> SpatialSample::pose() const noexcept {
 SpatialPath::SpatialPath(std::vector<SpatialSample> samples,
                          std::vector<SpatialEventMarker> events,
                          std::vector<SpatialObstacle> obstacles,
+                         std::vector<SpatialGate> gates,
+                         std::vector<SpatialGateTraversal> gate_traversals,
                          std::vector<double> stop_arc_lengths,
                          std::vector<SpatialStop> stops, double total_length_m,
                          double step_m, double estimated_duration_s)
     : samples_(std::move(samples)),
       events_(std::move(events)),
       obstacles_(std::move(obstacles)),
+      gates_(std::move(gates)),
+      gate_traversals_(std::move(gate_traversals)),
       stop_arc_lengths_(std::move(stop_arc_lengths)),
       stops_(std::move(stops)),
       total_length_m_(total_length_m),
@@ -98,9 +102,10 @@ SpatialPath SpatialPath::FromWaypoints(
     std::span<const SpatialZone> zones,
     std::span<const SpatialObstacle> obstacles,
     std::span<const SpatialEventMarker> markers, SpatialSpeedLimits hint_limits,
-    double sample_step_m) {
+    double sample_step_m, std::span<const SpatialGate> gates) {
   ValidateLimitsAndStep(hint_limits, sample_step_m);
   detail::ValidateWaypoints(waypoints);
+  detail::ValidateSpatialGates(gates);
   const detail::BuiltSpline built = detail::FitSpline(waypoints);
   const double total_length_m = built.total_length_m;
 
@@ -194,6 +199,9 @@ SpatialPath SpatialPath::FromWaypoints(
     unwrapped_yaw[i] = unwrapped_yaw[i - 1] +
                        WrapAngle(waypoints[i].yaw_rad - unwrapped_yaw[i - 1]);
   }
+  // Monotone cubic Hermite slopes (Fritsch-Carlson / PCHIP) prevent heading
+  // overshoot into constant-heading segments or across heading reversals.
+  constexpr double kMinYawSlopeEpsRadpm = 1e-12;
   std::vector<double> yaw_slope(m, 0.0);
   for (std::size_t i = 1; i + 1 < m; ++i) {
     if (waypoints[i].stop) {
@@ -205,7 +213,12 @@ SpatialPath SpatialPath::FromWaypoints(
           (unwrapped_yaw[i] - unwrapped_yaw[i - 1]) / ds_prev;
       const double sl_next =
           (unwrapped_yaw[i + 1] - unwrapped_yaw[i]) / ds_next;
-      yaw_slope[i] = 0.5 * (sl_prev + sl_next);
+      if (sl_prev * sl_next > 0.0 && std::abs(sl_prev) > kMinYawSlopeEpsRadpm &&
+          std::abs(sl_next) > kMinYawSlopeEpsRadpm) {
+        const double w1 = 2.0 * ds_next + ds_prev;
+        const double w2 = ds_next + 2.0 * ds_prev;
+        yaw_slope[i] = (w1 + w2) / (w1 / sl_prev + w2 / sl_next);
+      }
     }
   }
 
@@ -282,9 +295,15 @@ SpatialPath SpatialPath::FromWaypoints(
     out.tangent_rad = WrapAngle(tangent_rad);
     out.curvature_radpm = curvature_radpm;
     out.corridor_m = corridor_m;
+    out.corridor_left_m = corridor_m;
+    out.corridor_right_m = corridor_m;
+    out.heading_weight_scale = 1.0;
     out.max_linear_mps = max_v;
     out.max_linear_accel_mps2 = max_a;
   }
+
+  std::vector<SpatialGateTraversal> gate_traversals =
+      detail::ApplySpatialGates(samples, gates);
 
   std::vector<double> interior_stops;
   std::vector<SpatialStop> stops;
@@ -308,6 +327,8 @@ SpatialPath SpatialPath::FromWaypoints(
       std::move(samples),
       std::move(sorted_markers),
       std::vector<SpatialObstacle>(obstacles.begin(), obstacles.end()),
+      std::vector<SpatialGate>(gates.begin(), gates.end()),
+      std::move(gate_traversals),
       std::move(interior_stops),
       std::move(stops),
       total_length_m,
@@ -328,6 +349,11 @@ SpatialPathSpec CapSpatialPathSpec(SpatialPathSpec spec, double max_linear_mps,
     if (zone.max_linear_accel_mps2) {
       zone.max_linear_accel_mps2 =
           std::min(*zone.max_linear_accel_mps2, max_linear_accel_mps2);
+    }
+  }
+  for (SpatialGateSpec& gate : spec.gates) {
+    if (gate.max_linear_mps) {
+      gate.max_linear_mps = std::min(*gate.max_linear_mps, max_linear_mps);
     }
   }
   return spec;
@@ -386,7 +412,7 @@ SpatialPath SpatialPath::FromSpec(const SpatialPathSpec& spec) {
   limits.max_linear_accel_mps2 = spec.default_max_accel_mps2;
   limits.max_centripetal_accel_mps2 = spec.default_max_accel_mps2;
   return SpatialPath::FromWaypoints(wps, zones, spec.obstacles, markers, limits,
-                                    spec.sample_spacing_m);
+                                    spec.sample_spacing_m, spec.gates);
 }
 
 SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
@@ -446,6 +472,9 @@ SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
     out.y_m = ts.y_m;
     out.heading_rad = ts.heading_rad;
     out.corridor_m = corridor_m;
+    out.corridor_left_m = corridor_m;
+    out.corridor_right_m = corridor_m;
+    out.heading_weight_scale = 1.0;
     out.max_linear_mps = hint_limits.max_linear_mps;
     out.max_linear_accel_mps2 = hint_limits.max_linear_accel_mps2;
   }
@@ -513,6 +542,8 @@ SpatialPath SpatialPath::FromTrajectory(const Trajectory& trajectory,
   return SpatialPath{std::move(samples),
                      std::move(spatial_events),
                      /*obstacles=*/{},
+                     /*gates=*/{},
+                     /*gate_traversals=*/{},
                      /*stop_arc_lengths=*/{},
                      /*stops=*/{},
                      total_length_m,
@@ -553,6 +584,12 @@ SpatialSample SpatialPath::sample(double s_m) const noexcept {
   out.curvature_radpm =
       one_minus * a.curvature_radpm + alpha * b.curvature_radpm;
   out.corridor_m = one_minus * a.corridor_m + alpha * b.corridor_m;
+  out.corridor_left_m =
+      one_minus * a.corridor_left_m + alpha * b.corridor_left_m;
+  out.corridor_right_m =
+      one_minus * a.corridor_right_m + alpha * b.corridor_right_m;
+  out.heading_weight_scale =
+      one_minus * a.heading_weight_scale + alpha * b.heading_weight_scale;
   out.max_linear_mps = one_minus * a.max_linear_mps + alpha * b.max_linear_mps;
   out.max_linear_accel_mps2 =
       one_minus * a.max_linear_accel_mps2 + alpha * b.max_linear_accel_mps2;
@@ -687,6 +724,7 @@ SpatialPath SpatialPath::flipped(AllianceFlip flip,
     if (flip == AllianceFlip::kMirror) {
       s.dheading_ds = -s.dheading_ds;
       s.curvature_radpm = -s.curvature_radpm;
+      std::swap(s.corridor_left_m, s.corridor_right_m);
     }
   }
 
@@ -695,9 +733,29 @@ SpatialPath SpatialPath::flipped(AllianceFlip flip,
     FlipPointUnchecked(obs.x_m, obs.y_m, flip, field);
   }
 
+  std::vector<SpatialGate> out_gates = gates_;
+  for (SpatialGate& gate : out_gates) {
+    FlipPointUnchecked(gate.entry_x_m, gate.entry_y_m, flip, field);
+    FlipPointUnchecked(gate.exit_x_m, gate.exit_y_m, flip, field);
+    if (flip == AllianceFlip::kMirror) {
+      std::swap(gate.corridor_left_m, gate.corridor_right_m);
+    }
+    for (double& heading_rad : gate.allowed_headings_rad) {
+      heading_rad = WrapAngle(FlipHeadingUnwrapped(heading_rad, flip));
+    }
+  }
+
+  std::vector<SpatialGateTraversal> out_traversals = gate_traversals_;
+  for (SpatialGateTraversal& tr : out_traversals) {
+    tr.selected_heading_rad =
+        FlipHeadingUnwrapped(tr.selected_heading_rad, flip);
+  }
+
   return SpatialPath{std::move(out_samples),
                      events_,
                      std::move(out_obstacles),
+                     std::move(out_gates),
+                     std::move(out_traversals),
                      stop_arc_lengths_,
                      stops_,
                      total_length_m_,

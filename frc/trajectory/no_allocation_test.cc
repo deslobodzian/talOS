@@ -170,8 +170,20 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
       {.name = "mid", .s_m = 2.0, .action = "do aim timeout 1.0"},
       {.name = "end", .s_m = 4.0, .action = "stop intake"},
   };
-  const SpatialPath path =
-      SpatialPath::FromWaypoints(wps, zones, obstacles, markers);
+  const std::vector<SpatialGate> gates{
+      {.name = "narrow_gate",
+       .entry_x_m = 1.0,
+       .entry_y_m = 0.0,
+       .exit_x_m = 2.2,
+       .exit_y_m = 0.0,
+       .corridor_left_m = 0.22,
+       .corridor_right_m = 0.12,
+       .allowed_headings_rad = {0.0, 0.3},
+       .heading_tolerance_rad = 0.08,
+       .max_linear_mps = 2.5},
+  };
+  const SpatialPath path = SpatialPath::FromWaypoints(wps, zones, obstacles,
+                                                      markers, {}, 0.02, gates);
 
   SwerveDynamicModel dyn;
   dyn.mass_kg = 60.0;
@@ -196,6 +208,11 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
   dyn_cfg.max_linear_mps = 4.5;
   dyn_cfg.dynamics = dyn;
   MpccController dyn_ctrl(dyn_cfg);
+
+  MpccConfig lag_cfg = dyn_cfg;
+  lag_cfg.delay_compensation_s = 0.04;
+  lag_cfg.velocity_lag_compensation_s = 0.06;
+  MpccController lag_ctrl(lag_cfg);
 
   SpatialEventCursor cursor(path);
   std::size_t fired_events = 0;
@@ -241,7 +258,16 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
                              .output_frame = SpeedsFrame::kField,
                              .measured_frame = SpeedsFrame::kField,
                              .supply_voltage_v = 12.0});
-    sink += out_scalar.vx_mps + out_dyn.vy_mps;
+    const MpccOutput out_lag =
+        lag_ctrl.step(path, {.measured_pose = pose,
+                             .measured_vx_mps = vx,
+                             .measured_vy_mps = vy,
+                             .measured_omega_radps = omega,
+                             .cmd_dt_s = 0.02,
+                             .output_frame = SpeedsFrame::kRobot,
+                             .measured_frame = SpeedsFrame::kField,
+                             .supply_voltage_v = 12.0});
+    sink += out_scalar.vx_mps + out_dyn.vy_mps + out_lag.vx_mps;
 
     const ChassisAccel proj =
         dyn.ProjectAccelerationField(yaw, vx, vy, omega, 6.0, 4.0, 2.0, 11.8);
@@ -275,6 +301,7 @@ TEST(NoAllocationTest, SpatialMpccAndDynamicModelDoNotAllocate) {
     if (tick == 90) {
       scalar_ctrl.reset();
       dyn_ctrl.reset();
+      lag_ctrl.reset();
       cursor.reset(path);
     }
   }

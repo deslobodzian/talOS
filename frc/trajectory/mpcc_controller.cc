@@ -29,20 +29,6 @@ constexpr double kProjectBackwardWindow_m = 0.5;
 constexpr double kProjectForwardWindow_m = 1.5;
 constexpr double kStopReleaseAdvance_m = 1e-3;
 
-void RequirePositive(double value, const char* name) {
-  if (!(std::isfinite(value) && value > 0.0)) {
-    throw std::invalid_argument(std::string("MpccController: ") + name +
-                                " must be finite and positive");
-  }
-}
-
-void RequireNonNegative(double value, const char* name) {
-  if (!(std::isfinite(value) && value >= 0.0)) {
-    throw std::invalid_argument(std::string("MpccController: ") + name +
-                                " must be finite and non-negative");
-  }
-}
-
 template <typename Variant, typename Fn>
 void VisitControlBuffers(Variant& ctrl, Fn&& fn) noexcept {
   if (auto* s = std::get_if<0>(&ctrl)) {
@@ -55,57 +41,7 @@ void VisitControlBuffers(Variant& ctrl, Fn&& fn) noexcept {
 }  // namespace
 
 MpccController::MpccController(const MpccConfig& config) : config_(config) {
-  RequirePositive(config_.dt_s, "dt_s");
-  RequirePositive(config_.max_linear_mps, "max_linear_mps");
-  RequirePositive(config_.max_linear_accel_mps2, "max_linear_accel_mps2");
-  RequirePositive(config_.max_angular_radps, "max_angular_radps");
-  RequirePositive(config_.max_angular_accel_radps2, "max_angular_accel_radps2");
-  RequirePositive(config_.position_tolerance_m, "position_tolerance_m");
-  RequirePositive(config_.yaw_tolerance_rad, "yaw_tolerance_rad");
-  RequirePositive(config_.end_speed_tolerance_mps, "end_speed_tolerance_mps");
-  RequirePositive(config_.end_omega_tolerance_radps,
-                  "end_omega_tolerance_radps");
-  RequirePositive(config_.contour_weight, "contour_weight");
-  RequirePositive(config_.lag_weight, "lag_weight");
-  RequirePositive(config_.heading_weight, "heading_weight");
-  RequirePositive(config_.progress_weight, "progress_weight");
-  RequirePositive(config_.accel_weight, "accel_weight");
-  RequirePositive(config_.angular_accel_weight, "angular_accel_weight");
-  RequirePositive(config_.progress_rate_weight, "progress_rate_weight");
-  RequirePositive(config_.terminal_position_weight, "terminal_position_weight");
-  RequirePositive(config_.terminal_heading_weight, "terminal_heading_weight");
-  RequirePositive(config_.terminal_velocity_weight, "terminal_velocity_weight");
-  RequirePositive(config_.corridor_slack_weight, "corridor_slack_weight");
-  RequirePositive(config_.obstacle_slack_weight, "obstacle_slack_weight");
-  RequirePositive(config_.obstacle_margin_m, "obstacle_margin_m");
-  RequirePositive(config_.admm_rho, "admm_rho");
-  if (config_.max_iterations <= 0 ||
-      config_.max_iterations > kMaxMpccIterations) {
-    throw std::invalid_argument(
-        "MpccController: max_iterations must be in [1, " +
-        std::to_string(kMaxMpccIterations) + "]");
-  }
-  RequirePositive(config_.primal_tolerance, "primal_tolerance");
-  RequirePositive(config_.dual_tolerance, "dual_tolerance");
-  if (!(std::isfinite(config_.max_step_s) && config_.max_step_s > 0.0 &&
-        config_.max_step_s <= 1.0)) {
-    throw std::invalid_argument(
-        "MpccController: max_step_s must be finite in (0, 1.0]");
-  }
-  RequirePositive(config_.velocity_lag_s, "velocity_lag_s");
-  RequirePositive(config_.fallback_contour_gain, "fallback_contour_gain");
-  RequirePositive(config_.fallback_heading_gain, "fallback_heading_gain");
-  if (!(std::isfinite(config_.dynamics_margin) &&
-        config_.dynamics_margin > 0.0 && config_.dynamics_margin <= 1.0)) {
-    throw std::invalid_argument(
-        "MpccController: dynamics_margin must be finite in (0, 1]");
-  }
-  RequireNonNegative(config_.wheel_force_balance_weight,
-                     "wheel_force_balance_weight");
-
-  if (config_.dynamics) {
-    config_.dynamics->Validate();
-  }
+  detail::ValidateMpccConfig(config_);
 
   // Exact Zero-Order Hold discrete double-integrator + arc-length integrator.
   const double dt = config_.dt_s;
@@ -205,6 +141,7 @@ void MpccController::reset() noexcept {
   has_warm_start_ = false;
   has_predicted_horizon_ = false;
   last_command_.reset();
+  ClearCommandHistory();
   last_path_id_ = 0;
   for (auto& v : warm_x_) v.setZero();
   for (auto& v : warm_y_x_) v.setZero();
@@ -333,6 +270,7 @@ MpccOutput MpccController::step(
     }
     s_hint_ = s0;
     has_predicted_horizon_ = false;
+    ClearCommandHistory();
     out.finished = true;
     out.used_fallback = false;
     out.iterations = 0;
@@ -363,44 +301,97 @@ MpccOutput MpccController::step(
       (stop_index_ < stops.size()) ? stops[stop_index_] : total_len;
   const SpatialSample active_end_ref = path.sample(active_end_s);
   const SpatialSample ref0 = just_released_stop ? path.sample(s0) : ref0_init;
-  const double cos_t0 = std::cos(ref0.tangent_rad);
-  const double sin_t0 = std::sin(ref0.tangent_rad);
 
-  // The velocity the plan starts from: the last command, kept near the
-  // measurement (MpccConfig::velocity_lag_s).
-  double omega_0 = measured_omega_radps;
+  // Opt-in dead-time state prediction or uncompensated velocity_lag_s window
+  // (never double-counting velocity_lag_compensation_s; bit-identical when
+  // both compensation fields are 0.0).
+  double plan_x = mx;
+  double plan_y = my;
+  double plan_yaw = myaw;
+  double plan_vx = vx_f;
+  double plan_vy = vy_f;
+  double plan_omega = measured_omega_radps;
+  double s0_plan = s0;
+  const SpatialSample* plan_ref_ptr = &ref0;
+  SpatialSample plan_ref_storage{};
+
+  const double stage_a_max =
+      std::min(config_.max_linear_accel_mps2, ref0.max_linear_accel_mps2);
+  if (config_.delay_compensation_s > 0.0) {
+    const PredictedKinematicState pred = PredictDelayedState(
+        PredictedKinematicState{.x_m = mx,
+                                .y_m = my,
+                                .yaw_rad = myaw,
+                                .vx_mps = vx_f,
+                                .vy_mps = vy_f,
+                                .omega_radps = measured_omega_radps},
+        stage_a_max, config_.max_angular_accel_radps2);
+    plan_x = pred.x_m;
+    plan_y = pred.y_m;
+    plan_yaw = pred.yaw_rad;
+    plan_vx = pred.vx_mps;
+    plan_vy = pred.vy_mps;
+    plan_omega = pred.omega_radps;
+    const double delay_fwd =
+        std::max(kProjectForwardWindow_m,
+                 v_max_global * config_.delay_compensation_s + 0.5);
+    const double max_delay_fwd =
+        std::min(delay_fwd, std::max(0.0, active_end_s - s0));
+    s0_plan = path.project(plan_x, plan_y, s0, /*backward_window_m=*/0.0,
+                           max_delay_fwd);
+    plan_ref_storage = path.sample(s0_plan);
+    plan_ref_ptr = &plan_ref_storage;
+  }
   if (last_command_) {
-    double dvx = last_command_->vx_mps - vx_f;
-    double dvy = last_command_->vy_mps - vy_f;
-    detail::ClampDisk2D(
-        dvx, dvy,
-        config_.velocity_lag_s * std::min(config_.max_linear_accel_mps2,
-                                          ref0.max_linear_accel_mps2));
-    vx_f += dvx;
-    vy_f += dvy;
+    // Bridge any unmodeled velocity lag/mismatch between the predicted/measured
+    // velocity and the last un-leaded planned velocity (`last_command_`),
+    // bounded relative to the measurement so a held robot never winds up.
+    // On a matched compensated plant `last_command_ == plan_v`, so this term
+    // vanishes (zero double-counting); under/over-compensation is cleanly
+    // absorbed and damped. Bit-identical when compensation fields are 0.0.
+    const double eff_window_s =
+        std::max(config_.velocity_lag_s, config_.delay_compensation_s);
+    double dvx = last_command_->vx_mps - plan_vx;
+    double dvy = last_command_->vy_mps - plan_vy;
+    detail::ClampDisk2D(dvx, dvy, config_.velocity_lag_s * stage_a_max);
+    plan_vx += dvx;
+    plan_vy += dvy;
     const double window_radps =
         config_.velocity_lag_s * config_.max_angular_accel_radps2;
-    omega_0 += std::clamp(last_command_->omega_radps - omega_0, -window_radps,
-                          window_radps);
+    plan_omega += std::clamp(last_command_->omega_radps - plan_omega,
+                             -window_radps, window_radps);
+    if (config_.delay_compensation_s > 0.0) {
+      double tot_dvx = plan_vx - vx_f;
+      double tot_dvy = plan_vy - vy_f;
+      detail::ClampDisk2D(tot_dvx, tot_dvy, eff_window_s * stage_a_max);
+      plan_vx = vx_f + tot_dvx;
+      plan_vy = vy_f + tot_dvy;
+      const double tot_w = eff_window_s * config_.max_angular_accel_radps2;
+      plan_omega = measured_omega_radps +
+                   std::clamp(plan_omega - measured_omega_radps, -tot_w, tot_w);
+    }
   }
+  const SpatialSample& plan_ref0 = *plan_ref_ptr;
+  const double cos_t0 = std::cos(plan_ref0.tangent_rad);
+  const double sin_t0 = std::sin(plan_ref0.tangent_rad);
 
   const double psi0_unwrapped =
-      ref0.heading_rad + WrapAngle(myaw - ref0.heading_rad);
+      plan_ref0.heading_rad + WrapAngle(plan_yaw - plan_ref0.heading_rad);
   StateVec x0;
-  x0 << mx, my, psi0_unwrapped, vx_f, vy_f, omega_0, s0;
+  x0 << plan_x, plan_y, psi0_unwrapped, plan_vx, plan_vy, plan_omega, s0_plan;
 
   // 4. Build warm-started linearization arc-lengths and trajectories.
   const double dt = config_.dt_s;
   const bool warm_close =
       has_warm_start_ && !just_released_stop &&
-      std::hypot(mx - warm_x_[0](0), my - warm_x_[0](1)) <= 0.40 &&
-      std::abs(s0 - warm_x_[0](6)) <= 0.50;
+      std::hypot(plan_x - warm_x_[0](0), plan_y - warm_x_[0](1)) <= 0.40 &&
+      std::abs(s0_plan - warm_x_[0](6)) <= 0.50;
 
   if (warm_close) {
     const double shift_steps = std::clamp(step_dt_s / dt, 0.0, 1.0);
-    ws_.s_bar[0] = s0;
-    ws_.ws_px[0] = mx;
-    ws_.ws_py[0] = my;
+    ws_.s_bar[0] = s0_plan;
+    ws_.ws_px[0] = plan_x;
+    ws_.ws_py[0] = plan_y;
     ws_.z_x[0] = x0;
     ws_.y_x[0].setZero();
     for (int k = 1; k <= kN; ++k) {
@@ -445,12 +436,12 @@ MpccOutput MpccController::step(
       }
     }
   } else {
-    ws_.s_bar[0] = s0;
-    ws_.ws_px[0] = mx;
-    ws_.ws_py[0] = my;
+    ws_.s_bar[0] = s0_plan;
+    ws_.ws_px[0] = plan_x;
+    ws_.ws_py[0] = plan_y;
     ws_.z_x[0] = x0;
     ws_.y_x[0].setZero();
-    double v_roll = std::max(0.0, cos_t0 * vx_f + sin_t0 * vy_f);
+    double v_roll = std::max(0.0, cos_t0 * plan_vx + sin_t0 * plan_vy);
     double a_roll = config_.max_linear_accel_mps2;
     if (config_.dynamics) {
       const double mu = config_.dynamics->traction_coefficient;
@@ -498,7 +489,7 @@ MpccOutput MpccController::step(
         double ax_b_est = 0.0;
         double ay_b_est = 0.0;
         detail::RotateToRobot(ax_f_est, ay_f_est,
-                              (k == 0) ? myaw : ws_.z_x[k](2), ax_b_est,
+                              (k == 0) ? plan_yaw : ws_.z_x[k](2), ax_b_est,
                               ay_b_est);
         ws_.dyn_stage[k].ax_b_lin = ax_b_est;
         ws_.dyn_stage[k].ay_b_lin = ay_b_est;
@@ -520,9 +511,12 @@ MpccOutput MpccController::step(
     sc.ref_y = rk.y_m;
     sc.nx = -std::sin(rk.tangent_rad);
     sc.ny = std::cos(rk.tangent_rad);
-    const double curv_margin =
-        std::min(0.15 * rk.corridor_m, 0.04 * std::abs(rk.curvature_radpm));
-    sc.corridor_m = std::max(0.01, rk.corridor_m - curv_margin);
+    const double curv_margin_l = std::min(0.15 * rk.corridor_left_m,
+                                          0.04 * std::abs(rk.curvature_radpm));
+    const double curv_margin_r = std::min(0.15 * rk.corridor_right_m,
+                                          0.04 * std::abs(rk.curvature_radpm));
+    sc.corridor_left_m = std::max(0.01, rk.corridor_left_m - curv_margin_l);
+    sc.corridor_right_m = std::max(0.01, rk.corridor_right_m - curv_margin_r);
     sc.v_max = std::min(v_max_global, rk.max_linear_mps);
     sc.a_max =
         std::min(config_.max_linear_accel_mps2, rk.max_linear_accel_mps2);
@@ -579,9 +573,9 @@ MpccOutput MpccController::step(
       if (std::abs(ws_lat) > 0.02) {
         side = ws_lat >= 0.0 ? 1.0 : -1.0;
       } else {
-        const double robot_lat = sc_cl.nx * (mx - obs.x_m) +
-                                 sc_cl.ny * (my - obs.y_m) +
-                                 0.25 * (sc_cl.nx * vx_f + sc_cl.ny * vy_f);
+        const double robot_lat =
+            sc_cl.nx * (plan_x - obs.x_m) + sc_cl.ny * (plan_y - obs.y_m) +
+            0.25 * (sc_cl.nx * plan_vx + sc_cl.ny * plan_vy);
         side = robot_lat >= 0.0 ? 1.0 : -1.0;
       }
 
@@ -594,10 +588,14 @@ MpccOutput MpccController::step(
         if (d_ws > infl && d_ref > infl) continue;
 
         StageConstraint& sc_k = ws_.stage[k];
-        if (d_ref < r_eff + sc_k.corridor_m + 0.15) {
+        const double max_corr =
+            std::max(sc_k.corridor_left_m, sc_k.corridor_right_m);
+        if (d_ref < r_eff + max_corr + 0.15) {
           const double obs_lat = std::abs(sc_k.nx * (obs.x_m - sc_k.ref_x) +
                                           sc_k.ny * (obs.y_m - sc_k.ref_y));
-          sc_k.corridor_m = std::max(sc_k.corridor_m, r_eff + obs_lat + 0.15);
+          const double widened = r_eff + obs_lat + 0.15;
+          sc_k.corridor_left_m = std::max(sc_k.corridor_left_m, widened);
+          sc_k.corridor_right_m = std::max(sc_k.corridor_right_m, widened);
         }
 
         const double r_lat = sc_k.nx * rx + sc_k.ny * ry;
@@ -660,11 +658,15 @@ MpccOutput MpccController::step(
 
     const bool is_terminal = (k == kN);
     const bool at_end = (s_k >= active_end_s - kEndSnapEps_m) ||
-                        (is_terminal && active_end_s - s0 <= 0.35);
+                        (is_terminal && active_end_s - s0_plan <= 0.35);
+    const double qpsi_k = qpsi * std::max(1.0, rk.heading_weight_scale);
 
     if (at_end) {
       const double wp = is_terminal ? q_term_p : std::max(qc, ql);
-      const double wh = is_terminal ? q_term_psi : qpsi;
+      const double wh = is_terminal ? (rk.heading_weight_scale > 1.0
+                                           ? std::max(qpsi_k, q_term_psi)
+                                           : q_term_psi)
+                                    : qpsi_k;
       const double wv = is_terminal ? q_term_v : 0.4 * q_term_v;
       Q(0, 0) += wp;
       q(0) += -wp * active_end_ref.x_m;
@@ -680,7 +682,7 @@ MpccOutput MpccController::step(
     } else {
       const double wp_c = is_terminal ? std::max(qc, q_term_p) : qc;
       const double wp_l = is_terminal ? std::max(ql, q_term_p) : ql;
-      const double wh = is_terminal ? std::max(qpsi, q_term_psi) : qpsi;
+      const double wh = is_terminal ? std::max(qpsi_k, q_term_psi) : qpsi_k;
 
       StateVec c_vec = StateVec::Zero();
       c_vec(0) = nx;
@@ -723,9 +725,10 @@ MpccOutput MpccController::step(
   detail::AdmmSolveStats stats{};
   const bool solve_ok =
       config_.dynamics
-          ? SolveDynamicAdmm(x0, s0, active_end_s, myaw, vx_f, vy_f, omega_0,
-                             w_max_global, supply_voltage_v, stats)
-          : SolveScalarAdmm(x0, s0, active_end_s, w_max_global, stats);
+          ? SolveDynamicAdmm(x0, s0_plan, active_end_s, plan_yaw, plan_vx,
+                             plan_vy, plan_omega, w_max_global,
+                             supply_voltage_v, stats)
+          : SolveScalarAdmm(x0, s0_plan, active_end_s, w_max_global, stats);
 
   out.primal_residual = solve_ok ? stats.primal_residual
                                  : std::numeric_limits<double>::infinity();
@@ -736,6 +739,9 @@ MpccOutput MpccController::step(
 
   const double v_max_0 = ws_.stage[0].v_max;
   const double a_max_0 = ws_.stage[0].a_max;
+  double vx_plan_f = 0.0;
+  double vy_plan_f = 0.0;
+  double omega_plan = 0.0;
   double vx_cmd_f = 0.0;
   double vy_cmd_f = 0.0;
   double omega_cmd = 0.0;
@@ -798,11 +804,16 @@ MpccOutput MpccController::step(
     const double ax0 = predicted_horizon_[0].ax_field_mps2;
     const double ay0 = predicted_horizon_[0].ay_field_mps2;
     const double alpha0 = predicted_horizon_[0].alpha_radps2;
-    vx_cmd_f = vx_f + ax0 * step_dt_s;
-    vy_cmd_f = vy_f + ay0 * step_dt_s;
-    omega_cmd = omega_0 + alpha0 * step_dt_s;
-    detail::ClampDisk2D(vx_cmd_f, vy_cmd_f, v_max_0);
-    omega_cmd = std::clamp(omega_cmd, -w_max_global, w_max_global);
+    ChassisSpeeds cmd_plan{};
+    ChassisSpeeds cmd_out{};
+    ApplyLeadFeedforward(plan_vx, plan_vy, plan_omega, ax0, ay0, alpha0,
+                         step_dt_s, v_max_0, w_max_global, cmd_plan, cmd_out);
+    vx_plan_f = cmd_plan.vx_mps;
+    vy_plan_f = cmd_plan.vy_mps;
+    omega_plan = cmd_plan.omega_radps;
+    vx_cmd_f = cmd_out.vx_mps;
+    vy_cmd_f = cmd_out.vy_mps;
+    omega_cmd = cmd_out.omega_radps;
 
     // 10. Save horizon for next tick's warm-start.
     for (int k = 0; k <= kN; ++k) {
@@ -820,9 +831,9 @@ MpccOutput MpccController::step(
     out.iterations = stats.iterations;
   } else {
     // Deterministic closed-form spatial contouring fallback.
-    const double rem = std::max(0.0, active_end_s - s0);
+    const double rem = std::max(0.0, active_end_s - s0_plan);
     const double v_fwd = std::min(
-        {v_max_0, ref0.speed_hint_mps, std::sqrt(2.0 * a_max_0 * rem)});
+        {v_max_0, plan_ref0.speed_hint_mps, std::sqrt(2.0 * a_max_0 * rem)});
     const double v_lat = -config_.fallback_contour_gain * contour_err0;
     const double nx0 = -sin_t0;
     const double ny0 = cos_t0;
@@ -836,22 +847,23 @@ MpccOutput MpccController::step(
     if (step_dt_s < 1e-6) {
       // Sub-microsecond tick: avoid overflow in (v_des - v) / dt by clamping
       // velocity delta directly.
-      double dvx = vx_des - vx_f;
-      double dvy = vy_des - vy_f;
+      double dvx = vx_des - plan_vx;
+      double dvy = vy_des - plan_vy;
       detail::ClampDisk2D(dvx, dvy, a_max_0 * step_dt_s);
       const double domega = std::clamp(
-          omega_des - omega_0, -config_.max_angular_accel_radps2 * step_dt_s,
+          omega_des - plan_omega, -config_.max_angular_accel_radps2 * step_dt_s,
           config_.max_angular_accel_radps2 * step_dt_s);
-      vx_cmd_f = vx_f + dvx;
-      vy_cmd_f = vy_f + dvy;
-      omega_cmd = omega_0 + domega;
+      vx_cmd_f = plan_vx + dvx;
+      vy_cmd_f = plan_vy + dvy;
+      omega_cmd = plan_omega + domega;
     } else {
-      double ax0 = (vx_des - vx_f) / step_dt_s;
-      double ay0 = (vy_des - vy_f) / step_dt_s;
-      double alpha0 = (omega_des - omega_0) / step_dt_s;
+      double ax0 = (vx_des - plan_vx) / step_dt_s;
+      double ay0 = (vy_des - plan_vy) / step_dt_s;
+      double alpha0 = (omega_des - plan_omega) / step_dt_s;
       if (config_.dynamics) {
         const ChassisAccel proj = config_.dynamics->ProjectAccelerationField(
-            myaw, vx_f, vy_f, omega_0, ax0, ay0, alpha0, supply_voltage_v);
+            plan_yaw, plan_vx, plan_vy, plan_omega, ax0, ay0, alpha0,
+            supply_voltage_v);
         ax0 = proj.ax_mps2;
         ay0 = proj.ay_mps2;
         alpha0 = proj.alpha_radps2;
@@ -860,9 +872,9 @@ MpccOutput MpccController::step(
         alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
                             config_.max_angular_accel_radps2);
       }
-      vx_cmd_f = vx_f + ax0 * step_dt_s;
-      vy_cmd_f = vy_f + ay0 * step_dt_s;
-      omega_cmd = omega_0 + alpha0 * step_dt_s;
+      vx_cmd_f = plan_vx + ax0 * step_dt_s;
+      vy_cmd_f = plan_vy + ay0 * step_dt_s;
+      omega_cmd = plan_omega + alpha0 * step_dt_s;
     }
     detail::ClampDisk2D(vx_cmd_f, vy_cmd_f, v_max_0);
     omega_cmd = std::clamp(omega_cmd, -w_max_global, w_max_global);
@@ -886,7 +898,7 @@ MpccOutput MpccController::step(
   }
 
   if (frame == SpeedsFrame::kRobot) {
-    detail::RotateToRobot(vx_cmd_f, vy_cmd_f, myaw, out.vx_mps, out.vy_mps);
+    detail::RotateToRobot(vx_cmd_f, vy_cmd_f, plan_yaw, out.vx_mps, out.vy_mps);
   } else {
     out.vx_mps = vx_cmd_f;
     out.vy_mps = vy_cmd_f;
@@ -905,8 +917,12 @@ MpccOutput MpccController::step(
   }
   if (out.used_fallback) {
     last_command_.reset();
+    ClearCommandHistory();
   } else {
-    last_command_ = ChassisSpeeds{vx_cmd_f, vy_cmd_f, omega_cmd};
+    last_command_ = ChassisSpeeds{vx_plan_f, vy_plan_f, omega_plan};
+    if (config_.delay_compensation_s > 0.0) {
+      RecordCommandHistory(step_dt_s, vx_cmd_f, vy_cmd_f, omega_cmd);
+    }
   }
   s_hint_ = s0;
   return out;

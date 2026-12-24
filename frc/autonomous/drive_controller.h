@@ -18,6 +18,7 @@
 #include "frc/autonomous/field_mirror.h"
 #include "frc/autonomous/routine_runner.h"
 #include "frc/autonomous/swerve_dynamics_config.h"
+#include "frc/trajectory/mpcc_config_builder.h"
 #include "frc/trajectory/straight_line.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "geometry/geometry_generated.h"
@@ -26,8 +27,10 @@
 
 namespace frc::autonomous {
 
-inline constexpr double kDefaultPositionToleranceM = 0.10;
-inline constexpr double kDefaultYawToleranceRad = 0.05;
+inline constexpr double kDefaultPositionToleranceM =
+    frc::trajectory::kDefaultMpccPositionToleranceM;
+inline constexpr double kDefaultYawToleranceRad =
+    frc::trajectory::kDefaultMpccYawToleranceRad;
 inline constexpr double kDefaultMaxLinearMps =
     frc::trajectory::kDefaultAutoDriveLimits.max_linear_mps;
 inline constexpr double kDefaultMaxAngularRadps =
@@ -61,6 +64,10 @@ struct DriveConfig {
   double yaw_feedback_per_rad_radps = kDefaultYawFeedbackPerRadRadps;
   talos::Duration period{};
   talos::Duration command_timeout{};
+  // Opt-in MPCC transport delay and first-order velocity lag compensation (s);
+  // 0.0 disables each (bit-identical to uncompensated behavior).
+  double delay_compensation_s = 0.0;
+  double velocity_lag_compensation_s = 0.0;
   // Optional 1:1 swerve dynamic model forwarded to RoutineMotionConfig::mpcc.
   std::optional<frc::trajectory::SwerveDynamicModel> swerve_dynamics;
 };

@@ -1243,16 +1243,52 @@ TEST(RoutineRunnerDriveTest, NewDrivePathsAllocateNothing) {
 
 // REQ-CONTRACT-29: DriveController::BuildRoutineMotionConfig decouples MPCC
 // prediction dt_s (0.05 s -> >= 1.0 s lookahead horizon) from a fast 50 Hz
-// (20 ms) control loop period while still bounding max_step_s to 2 * period.
+// (20 ms) control loop period while still bounding max_step_s to 2 * period
+// and matching the shared pure BuildMpccConfig helper field-for-field.
 TEST(RoutineRunnerDriveTest, MpccPredictionStepDecoupledFromControlPeriod) {
   DriveConfig drive_cfg{};
+  drive_cfg.max_linear_mps = 3.4;
+  drive_cfg.max_linear_accel_mps2 = 5.2;
+  drive_cfg.max_angular_radps = 4.1;
+  drive_cfg.max_angular_accel_radps2 = 8.5;
+  drive_cfg.position_tolerance_m = 0.07;
+  drive_cfg.yaw_tolerance_rad = 0.03;
   drive_cfg.period = std::chrono::milliseconds{20};
   drive_cfg.command_timeout = std::chrono::milliseconds{100};
+  drive_cfg.delay_compensation_s = 0.02;
+  drive_cfg.velocity_lag_compensation_s = 0.05;
   const DriveController controller(drive_cfg);
   const RoutineMotionConfig motion_cfg = controller.BuildRoutineMotionConfig();
+  const frc::trajectory::MpccConfig direct_cfg =
+      frc::trajectory::BuildMpccConfig(frc::trajectory::MpccDriveParams{
+          .max_linear_mps = drive_cfg.max_linear_mps,
+          .max_linear_accel_mps2 = drive_cfg.max_linear_accel_mps2,
+          .max_angular_radps = drive_cfg.max_angular_radps,
+          .max_angular_accel_radps2 = drive_cfg.max_angular_accel_radps2,
+          .position_tolerance_m = drive_cfg.position_tolerance_m,
+          .yaw_tolerance_rad = drive_cfg.yaw_tolerance_rad,
+          .control_period_s = 0.02,
+          .delay_compensation_s = drive_cfg.delay_compensation_s,
+          .velocity_lag_compensation_s = drive_cfg.velocity_lag_compensation_s,
+      });
   EXPECT_DOUBLE_EQ(motion_cfg.mpcc.dt_s, 0.05);
   EXPECT_GE(frc::trajectory::kMpccHorizon * motion_cfg.mpcc.dt_s, 1.0);
   EXPECT_DOUBLE_EQ(motion_cfg.mpcc.max_step_s, 0.04);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.max_linear_mps, direct_cfg.max_linear_mps);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.max_linear_accel_mps2,
+                   direct_cfg.max_linear_accel_mps2);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.max_angular_radps,
+                   direct_cfg.max_angular_radps);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.max_angular_accel_radps2,
+                   direct_cfg.max_angular_accel_radps2);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.position_tolerance_m,
+                   direct_cfg.position_tolerance_m);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.yaw_tolerance_rad,
+                   direct_cfg.yaw_tolerance_rad);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.delay_compensation_s,
+                   direct_cfg.delay_compensation_s);
+  EXPECT_DOUBLE_EQ(motion_cfg.mpcc.velocity_lag_compensation_s,
+                   direct_cfg.velocity_lag_compensation_s);
 }
 
 }  // namespace

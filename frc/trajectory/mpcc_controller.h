@@ -8,13 +8,10 @@
 // corridor and soft circular-obstacle half-spaces:
 // - When `config.dynamics` is unset: fast 4-input field-acceleration
 //   bounded-iteration Riccati-ADMM (`u = [ax, ay, alpha, v_s]`).
-// - When `config.dynamics` is set (the acceleration limits below still hold):
-//   bounded-iteration convex per-wheel-force
-//   Real-Time Iteration (RTI) TV-LQR Riccati-ADMM (`u = [f_0x, f_0y, ...,
-//   f_3x, f_3y, v_s]`, internally normalized by static wheel normal force
-//   `mass_kg * g / module_count`) with per-stage frozen `Disk ∩ Strip`
-//   projection (`ProjectDiskIntersectStrip`), quasi-static `cg_height_m` weight
-//   transfer, and battery sag modeling.
+// - When `config.dynamics` is set (the acceleration limits still hold):
+//   bounded-iteration convex per-wheel-force RTI TV-LQR Riccati-ADMM with
+//   per-stage frozen `Disk ∩ Strip` projection, quasi-static `cg_height_m`
+//   weight transfer, and battery sag modeling.
 
 #include <Eigen/Core>
 #include <array>
@@ -25,6 +22,7 @@
 #include <variant>
 
 #include "frc/trajectory/holonomic_follower.h"
+#include "frc/trajectory/mpcc_types.h"
 #include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "talOS/geometry/se2.h"
@@ -34,164 +32,6 @@ namespace frc::trajectory {
 namespace detail {
 struct AdmmSolveStats;
 }  // namespace detail
-
-// Prediction horizon steps (N * dt_s lookahead; default 20 * 0.05 = 1.0 s).
-inline constexpr int kMpccHorizon = 20;
-
-// Hard upper bound on MpccConfig::max_iterations to guarantee bounded per-tick
-// worst-case compute time inside control loops (REQ-RT-07).
-inline constexpr int kMaxMpccIterations = 100;
-
-// Configuration for MpccController. Validated by the constructor, which throws
-// std::invalid_argument naming any invalid field.
-struct MpccConfig {
-  double dt_s = 0.05;
-  double max_linear_mps = 3.0;
-  double max_linear_accel_mps2 = 4.0;
-  double max_angular_radps = 3.0;
-  double max_angular_accel_radps2 = 6.0;
-  double position_tolerance_m = 0.10;
-  double yaw_tolerance_rad = 0.05;
-  double end_speed_tolerance_mps = 0.10;
-  double end_omega_tolerance_radps = 0.15;
-  double contour_weight = 40.0;
-  double lag_weight = 60.0;
-  double heading_weight = 20.0;
-  double progress_weight = 15.0;
-  double accel_weight = 0.25;
-  double angular_accel_weight = 0.25;
-  double progress_rate_weight = 0.10;
-  double terminal_position_weight = 120.0;
-  double terminal_heading_weight = 60.0;
-  double terminal_velocity_weight = 25.0;
-  double corridor_slack_weight = 250.0;
-  double obstacle_slack_weight = 400.0;
-  double obstacle_margin_m = 0.05;
-  double admm_rho = 10.0;
-  int max_iterations = 30;  // validated in [1, kMaxMpccIterations]
-  double primal_tolerance = 3e-3;
-  double dual_tolerance = 3e-3;
-  // Maximum integration step (s) applied to `cmd_dt_s` inside `step()`. A
-  // stalled caller passing `cmd_dt_s > max_step_s` is clamped to `max_step_s`
-  // so one delayed tick never integrates an unbounded velocity jump. Validated
-  // finite in (0, 1.0].
-  double max_step_s = 0.1;
-  // How far the drivetrain's velocity may trail the command, as seconds of the
-  // stage acceleration limit. The plan starts from the last command, kept
-  // within this window of the measurement: starting from the measurement alone
-  // would lose the part of every planned acceleration the drivetrain still lags
-  // by, and an unbounded command would wind up while the robot is held or
-  // shoved.
-  double velocity_lag_s = 0.06;
-  double fallback_contour_gain = 2.0;
-  double fallback_heading_gain = 2.0;
-
-  // Additional safety scale in (0, 1] applied on top of
-  // `dynamics->traction_margin` inside the per-wheel RTI-ADMM friction circle
-  // (default 0.90 leaves 10% headroom for carpet/tire variation; set 1.0 for
-  // exact 1:1 limit studies).
-  double dynamics_margin = 0.90;
-
-  // Optional non-negative penalty on wheel-force imbalance sum_i ||f_i -
-  // f_mean||^2 (scaled by 1/(m/M)^2 to match `accel_weight`). Default 0.0 lets
-  // the solver shift force freely to loaded wheels under weight transfer.
-  double wheel_force_balance_weight = 0.0;
-
-  // Optional 1:1 swerve dynamic model. When set, solves the bounded-iteration
-  // convex per-wheel-force RTI-ADMM (`Disk ∩ Strip`) across the horizon and
-  // caps speeds to the tighter of config and dynamic limits.
-  std::optional<SwerveDynamicModel> dynamics;
-};
-
-// Convenience input bundle for MpccController::step().
-struct MpccInput {
-  talos::geometry::SE2<double> measured_pose;
-  double measured_vx_mps = 0.0;
-  double measured_vy_mps = 0.0;
-  double measured_omega_radps = 0.0;
-  double cmd_dt_s = 0.02;
-  SpeedsFrame output_frame = SpeedsFrame::kField;
-  // Frame of measured_vx_mps / measured_vy_mps (default field frame, matching
-  // TrajectorySample and PhysicsSimBackend::truth(); pass SpeedsFrame::kRobot
-  // if supplying robot-relative chassis velocity).
-  SpeedsFrame measured_frame = SpeedsFrame::kField;
-  // Measured battery bus voltage in Volts; <= 0 uses battery model resting /
-  // sagged prediction when `config.dynamics` is set.
-  double supply_voltage_v = 0.0;
-};
-
-// Result of one MpccController::step() call.
-//
-// Convergence and fallback contract:
-// - `primal_residual` and `dual_residual` are dimensionless normalized
-//   infinity-norm ADMM ratios:
-//     `primal_residual = r_prim / (1 + norm_prim)`
-//     `dual_residual   = r_dual / (1 + norm_dual)`
-//   evaluated in O(1) solver coordinates (local position/progress error in m,
-//   velocity/progress rate in m/s, yaw rate in rad/s, scalar accelerations in
-//   m/s^2 and rad/s^2, and dynamic wheel forces as dimensionless g-fractions
-//   `f / (mass_kg * g / module_count)`), with dual scale `norm_dual =
-//   max(||M y||_inf, ||Q x + q||_inf, ||R u + r||_inf)`. Both residuals are in
-//   the exact same dimensionless units as `primal_tolerance` and
-//   `dual_tolerance`, so convergence is directly
-//   `primal_residual <= primal_tolerance && dual_residual <= dual_tolerance`.
-// - If bounded-iteration ADMM reaches `max_iterations` first,
-//   `iteration_cap_hit` is true and `primal_residual`/`dual_residual` record
-//   the final normalized residuals; the returned command still uses the
-//   projected feasible iterate `z_u[0]` (`used_fallback = false`), which
-//   satisfies the linearized stage-0 dynamics/force bounds even though the
-//   truncated iterate may be suboptimal relative to the converged QP solution.
-// - `used_fallback` is true only on invalid/non-finite inputs, an empty path,
-//   or numerical breakdown (Cholesky failure / non-finite iterate), in which
-//   case `primal_residual` and `dual_residual` are set to `+inf` (never `0.0`,
-//   so a breakdown is never indistinguishable from zero residual) and the
-//   controller falls back deterministically to the closed-form contouring law
-//   projected into the dynamic envelope (or zero speeds on invalid inputs).
-struct MpccOutput {
-  double vx_mps = 0.0;
-  double vy_mps = 0.0;
-  double omega_radps = 0.0;
-  double progress_s_m = 0.0;
-  double contour_error_m = 0.0;  // signed lateral error (left of path is +)
-  double lag_error_m = 0.0;      // signed longitudinal error along tangent
-  double heading_error_rad =
-      0.0;  // reference minus measured, wrapped (-pi, pi]
-  bool finished = false;
-  bool used_fallback = false;
-  int iterations = 0;
-  double primal_residual = 0.0;
-  double dual_residual = 0.0;
-  bool iteration_cap_hit = false;
-
-  ChassisSpeeds speeds() const noexcept {
-    return {vx_mps, vy_mps, omega_radps};
-  }
-};
-
-// One stage of the feasible predicted horizon computed by `step()`.
-// Stages `0..kMpccHorizon` carry the rolled-out states `x_k` satisfying
-// `x_{k+1} = A x_k + B_k u_k` to machine precision; stages `0..kMpccHorizon-1`
-// also carry the feasible controls and frozen per-wheel `Disk ∩ Strip` bounds.
-struct MpccPredictedStep {
-  double x_m = 0.0;
-  double y_m = 0.0;
-  double heading_rad = 0.0;
-  double vx_mps = 0.0;
-  double vy_mps = 0.0;
-  double omega_radps = 0.0;
-  double s_m = 0.0;
-  double ax_field_mps2 = 0.0;
-  double ay_field_mps2 = 0.0;
-  double alpha_radps2 = 0.0;
-  double vs_mps = 0.0;
-  std::array<WheelForce2D, SwerveDynamicModel::kMaxModules> wheel_forces{};
-  std::array<double, SwerveDynamicModel::kMaxModules> wheel_max_radius_n{};
-  std::array<double, SwerveDynamicModel::kMaxModules> wheel_min_long_n{};
-  std::array<double, SwerveDynamicModel::kMaxModules> wheel_max_long_n{};
-  std::array<double, SwerveDynamicModel::kMaxModules> wheel_dir_x{};
-  std::array<double, SwerveDynamicModel::kMaxModules> wheel_dir_y{};
-  double supply_voltage_v = 0.0;
-};
 
 class MpccController {
  public:
@@ -209,8 +49,8 @@ class MpccController {
 
   const MpccConfig& config() const noexcept { return config_; }
 
-  // Clears warm-start horizon, dual variables, predicted horizon, and progress
-  // projection hint. 0 allocations.
+  // Clears warm-start horizon, dual variables, command history, predicted
+  // horizon, and progress projection hint. 0 allocations.
   void reset() noexcept;
 
   // Computes one MPCC control step.
@@ -245,6 +85,8 @@ class MpccController {
       static_cast<int>(SwerveDynamicModel::kMaxModules) * 2 + 1;  // 9
   static constexpr int kN = kMpccHorizon;
   static constexpr int kMaxStageObstacles = 2;
+  // Covers up to 0.64 s at 100 Hz (> kMaxMpccDelayCompensationS) with 0 allocs.
+  static constexpr std::size_t kCommandHistoryCapacity = 64;
 
   using StateVec = Eigen::Matrix<double, kNx, 1>;
   using ControlVec = Eigen::Matrix<double, kNu, 1>;
@@ -269,7 +111,8 @@ class MpccController {
     double ref_y = 0.0;
     double nx = 0.0;  // unit left normal x
     double ny = 1.0;  // unit left normal y
-    double corridor_m = 0.25;
+    double corridor_left_m = 0.25;
+    double corridor_right_m = 0.25;
     double v_max = 3.0;
     double a_max = 4.0;
     int obs_count = 0;
@@ -293,6 +136,22 @@ class MpccController {
     double ay_b_lin = 0.0;
     double supply_v = 12.6;
     std::array<WheelStageBound, SwerveDynamicModel::kMaxModules> wheels{};
+  };
+
+  struct CommandHistoryEntry {
+    double dt_s = 0.0;
+    double vx_mps = 0.0;
+    double vy_mps = 0.0;
+    double omega_radps = 0.0;
+  };
+
+  struct PredictedKinematicState {
+    double x_m = 0.0;
+    double y_m = 0.0;
+    double yaw_rad = 0.0;
+    double vx_mps = 0.0;
+    double vy_mps = 0.0;
+    double omega_radps = 0.0;
   };
 
   template <int Nu>
@@ -323,6 +182,18 @@ class MpccController {
     std::array<DynStageConstraint, kN> dyn_stage{};
     std::array<DynInputMat, kN> dyn_b{};
   };
+
+  PredictedKinematicState PredictDelayedState(
+      const PredictedKinematicState& measured, double max_linear_accel_mps2,
+      double max_angular_accel_radps2) const noexcept;
+  void RecordCommandHistory(double dt_s, double vx_mps, double vy_mps,
+                            double omega_radps) noexcept;
+  void ClearCommandHistory() noexcept;
+  void ApplyLeadFeedforward(double vx_0, double vy_0, double omega_0,
+                            double ax0, double ay0, double alpha0,
+                            double step_dt_s, double v_max_0,
+                            double w_max_global, ChassisSpeeds& out_plan,
+                            ChassisSpeeds& out_cmd) const noexcept;
 
   StateMat StageRhoXMat(int k) const noexcept;
   StateVec ApplyStageRhoX(int k, const StateVec& v) const noexcept;
@@ -364,8 +235,14 @@ class MpccController {
   DynControlMat dyn_r_mat_ = DynControlMat::Zero();
   double force_scale_n_ = 147.09975;
 
-  // Field-frame velocity of the last command (see MpccConfig::velocity_lag_s).
+  // Field-frame velocity of the last un-leaded planned command
+  // (see MpccConfig::velocity_lag_s).
   std::optional<ChassisSpeeds> last_command_;
+  // Fixed-size ring buffer of recent emitted field-frame commands for opt-in
+  // dead-time transport delay prediction (0 heap allocations, REQ-RT-06).
+  std::array<CommandHistoryEntry, kCommandHistoryCapacity> cmd_history_{};
+  std::size_t cmd_history_head_ = 0;
+  std::size_t cmd_history_count_ = 0;
   double s_hint_ = 0.0;
   std::size_t stop_index_ = 0;
   bool has_warm_start_ = false;

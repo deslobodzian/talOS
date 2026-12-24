@@ -44,8 +44,8 @@ void ProjectOntoLine(double qx, double qy, const HalfSpace2D& line, double& ox,
 // allocations.
 void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
                            double ref_y, double nx, double ny,
-                           double corridor_m, double w_corr,
-                           const std::array<double, 2>& obs_ax,
+                           double corridor_left_m, double corridor_right_m,
+                           double w_corr, const std::array<double, 2>& obs_ax,
                            const std::array<double, 2>& obs_ay,
                            const std::array<double, 2>& obs_rhs, int obs_count,
                            double w_obs, double& out_x,
@@ -54,10 +54,10 @@ void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
     const double e = nx * (px - ref_x) + ny * (py - ref_y);
     const double tau = w_corr / rho;
     double e_star = e;
-    if (e > corridor_m) {
-      e_star = std::max(corridor_m, e - tau);
-    } else if (e < -corridor_m) {
-      e_star = std::min(-corridor_m, e + tau);
+    if (e > corridor_left_m) {
+      e_star = std::max(corridor_left_m, e - tau);
+    } else if (e < -corridor_right_m) {
+      e_star = std::min(-corridor_right_m, e + tau);
     }
     const double shift = e_star - e;
     out_x = px + shift * nx;
@@ -67,8 +67,8 @@ void ProjectPositionSoft2D(double px, double py, double rho, double ref_x,
 
   const double n_dot_ref = nx * ref_x + ny * ref_y;
   std::array<HalfSpace2D, 4> hs{};
-  hs[0] = {-nx, -ny, -(n_dot_ref + corridor_m), w_corr};
-  hs[1] = {nx, ny, n_dot_ref - corridor_m, w_corr};
+  hs[0] = {-nx, -ny, -(n_dot_ref + corridor_left_m), w_corr};
+  hs[1] = {nx, ny, n_dot_ref - corridor_right_m, w_corr};
   for (int j = 0; j < obs_count; ++j) {
     hs[2 + j] = {obs_ax[j], obs_ay[j], obs_rhs[j], w_obs};
   }
@@ -239,10 +239,10 @@ void MpccController::ProjectStates(const StateVec& x0, double s0,
       const double e = (x_hat_n + y_prev_n) - ref_n;
       const double tau = config_.corridor_slack_weight / rho_p;
       double e_star = e;
-      if (e > st.corridor_m) {
-        e_star = std::max(st.corridor_m, e - tau);
-      } else if (e < -st.corridor_m) {
-        e_star = std::min(-st.corridor_m, e + tau);
+      if (e > st.corridor_left_m) {
+        e_star = std::max(st.corridor_left_m, e - tau);
+      } else if (e < -st.corridor_right_m) {
+        e_star = std::min(-st.corridor_right_m, e + tau);
       }
       const double z_n = ref_n + e_star;
       const double y_n_new = y_prev_n + (x_hat_n - z_n);
@@ -259,10 +259,11 @@ void MpccController::ProjectStates(const StateVec& x0, double s0,
         obs_ay[j] = st.obs[j].ay;
         obs_rhs[j] = st.obs[j].rhs;
       }
-      ProjectPositionSoft2D(
-          x_tilde(0), x_tilde(1), rho_p, st.ref_x, st.ref_y, st.nx, st.ny,
-          st.corridor_m, config_.corridor_slack_weight, obs_ax, obs_ay, obs_rhs,
-          st.obs_count, config_.obstacle_slack_weight, zx, zy);
+      ProjectPositionSoft2D(x_tilde(0), x_tilde(1), rho_p, st.ref_x, st.ref_y,
+                            st.nx, st.ny, st.corridor_left_m,
+                            st.corridor_right_m, config_.corridor_slack_weight,
+                            obs_ax, obs_ay, obs_rhs, st.obs_count,
+                            config_.obstacle_slack_weight, zx, zy);
       yx_new = ws_.y_x[k](0) + x_hat(0) - zx;
       yy_new = ws_.y_x[k](1) + x_hat(1) - zy;
     }

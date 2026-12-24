@@ -1085,5 +1085,49 @@ start_yaw_rad = 1.57
   EXPECT_EQ(node.coordinator.selected_routine(), 1u);
 }
 
+// REQ-CONTRACT-29: DriveController::LoadConfig parses opt-in lag compensation
+// parameters, forwards them through BuildMpccConfig, and rejects invalid
+// values fail-closed.
+TEST(DriveControllerDynamicsTest, LoadConfigParsesAndValidatesLagCompensation) {
+  ScopedShmObject shm;
+  auto sim_ok = talos::testing::Sim::FromToml(R"(
+[robot]
+period_us = 5000
+command_timeout_us = 100000
+[subsystems.autonomous]
+period_us = 20000
+delay_compensation_s = 0.02
+velocity_lag_compensation_s = 0.05
+routines = ["r"]
+[subsystems.autonomous.routine.r]
+steps = ["wait 0.1"]
+)");
+  ScopedPhaseTestNodeConfig guard{PhaseTestNodeConfig{
+      .progress_object = shm.name(),
+  }};
+  auto& node = sim_ok.add<CoordinatorFeatureNode>("autonomous");
+  const RoutineMotionConfig mcfg =
+      node.coordinator.drive_controller().BuildRoutineMotionConfig();
+  EXPECT_DOUBLE_EQ(mcfg.mpcc.delay_compensation_s, 0.02);
+  EXPECT_DOUBLE_EQ(mcfg.mpcc.velocity_lag_compensation_s, 0.05);
+
+  for (const char* bad_line :
+       {"delay_compensation_s = -0.01", "delay_compensation_s = 0.75",
+        "velocity_lag_compensation_s = -0.01",
+        "velocity_lag_compensation_s = 0.75"}) {
+    std::string toml =
+        "[robot]\nperiod_us = 5000\ncommand_timeout_us = 100000\n"
+        "[subsystems.autonomous]\nperiod_us = 20000\n";
+    toml += bad_line;
+    toml +=
+        "\nroutines = [\"r\"]\n[subsystems.autonomous.routine.r]\n"
+        "steps = [\"wait 0.1\"]\n";
+    auto sim_bad = talos::testing::Sim::FromToml(toml);
+    EXPECT_THROW((void)sim_bad.add<CoordinatorFeatureNode>("autonomous"),
+                 std::invalid_argument)
+        << bad_line;
+  }
+}
+
 }  // namespace
 }  // namespace frc::autonomous

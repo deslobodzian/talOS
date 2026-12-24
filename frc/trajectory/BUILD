@@ -23,15 +23,19 @@ cc_library(
         "holonomic_follower.cc",
         "json_parse_internal.cc",
         "json_parse_internal.h",
+        "mpcc_config_builder.cc",
         "mpcc_controller.cc",
         "mpcc_controller_admm_internal.h",
         "mpcc_controller_internal.h",
+        "mpcc_controller_lag.cc",
         "mpcc_controller_solver.cc",
         "mpcc_controller_solver_dynamic.cc",
+        "mpcc_rollout.cc",
         "routine_grammar.cc",
         "spatial_path.cc",
         "spatial_path_convert.cc",
         "spatial_path_eval.cc",
+        "spatial_path_gates.cc",
         "spatial_path_internal.cc",
         "spatial_path_internal.h",
         "spatial_path_json.cc",
@@ -44,8 +48,12 @@ cc_library(
     hdrs = [
         "choreo.h",
         "holonomic_follower.h",
+        "mpcc_config_builder.h",
         "mpcc_controller.h",
+        "mpcc_rollout.h",
+        "mpcc_types.h",
         "routine_grammar.h",
+        "spatial_gate.h",
         "spatial_path.h",
         "spatial_path_eval.h",
         "straight_line.h",
@@ -174,6 +182,42 @@ cc_test(
     name = "mpcc_controller_test",
     size = "small",
     srcs = ["mpcc_controller_test.cc"],
+    deps = [
+        ":mpcc_test_support",
+        ":trajectory",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "mpcc_rollout_test",
+    size = "small",
+    srcs = ["mpcc_rollout_test.cc"],
+    deps = [
+        ":mpcc_test_support",
+        ":trajectory",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "mpcc_lag_compensation_test",
+    size = "small",
+    srcs = ["mpcc_lag_compensation_test.cc"],
+    deps = [
+        ":mpcc_test_support",
+        ":trajectory",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "spatial_gate_test",
+    size = "small",
+    srcs = ["spatial_gate_test.cc"],
     deps = [
         ":mpcc_test_support",
         ":trajectory",

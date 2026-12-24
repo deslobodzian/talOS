@@ -114,4 +114,9 @@ void ComputeSpeedHintsAndDuration(std::vector<SpatialSample>& samples,
                                   std::span<const double> interior_stops,
                                   double& out_duration_s);
 
+void ValidateSpatialGates(std::span<const SpatialGate> gates);
+
+std::vector<SpatialGateTraversal> ApplySpatialGates(
+    std::vector<SpatialSample>& samples, std::span<const SpatialGate> gates);
+
 }  // namespace frc::trajectory::detail
