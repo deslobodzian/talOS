@@ -298,7 +298,7 @@ LeafEvalOutcome EvaluateLeafStep(const RoutineEvalContext& ctx,
             {"total_length_m", eval.total_length_m},
             {"samples",
              SubsampleEvalSamples(eval.samples, kMaxRoutineSegmentSamples,
-                                  t_start_s)},
+                                  t_start_s, path.samples())},
             {"markers", std::move(jmarkers)},
         });
         out.duration_s = eval.duration_s;
@@ -527,7 +527,8 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
   }
 
   const StraightLineLimits straight_limits =
-      state.auto_drive_limits.value_or(DeriveStraightLineLimits(model));
+      state.auto_drive_limits ? state.auto_drive_limits->straight_line()
+                              : DeriveStraightLineLimits(model);
   json step_timings = json::array();
   json segments = json::array();
   json discontinuities = json::array();

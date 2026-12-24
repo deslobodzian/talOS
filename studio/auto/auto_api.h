@@ -103,6 +103,7 @@ class AutoApi {
   Response GetProject();
   Response PostReload();
   Response PostEvaluate(std::string_view body);
+  Response PostRollout(std::string_view body);
   Response PostPathSave(std::string_view body);
   Response PostPathDelete(std::string_view body);
   Response PostPathRename(std::string_view body);

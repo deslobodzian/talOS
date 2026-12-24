@@ -269,7 +269,15 @@ void LoadDiskWorkspace(WorkspaceState& state) {
   }
   state.subsystems.assign(sub_names.begin(), sub_names.end());
 
-  if (cfg.field) state.field = {cfg.field->length_m, cfg.field->width_m};
+  if (cfg.field) {
+    state.field = {cfg.field->length_m, cfg.field->width_m};
+    state.field_config = *cfg.field;
+  } else {
+    state.field_config = talos::config::FieldConfig{
+        .length_m = state.field.length_m,
+        .width_m = state.field.width_m,
+    };
+  }
   PopulateDynamicsFromConfig(cfg, state);
 
   const toml::table* chassis_tbl = nullptr;

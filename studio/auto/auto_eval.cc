@@ -22,6 +22,7 @@
 #include "studio/auto/auto_api.h"
 #include "studio/auto/auto_discovery.h"
 #include "studio/auto/auto_http_util.h"
+#include "studio/auto/auto_rollout.h"
 
 namespace studio::auto_builder::internal {
 namespace {
@@ -55,6 +56,7 @@ constexpr double kDefaultFootprintDim_m = 0.88;
 constexpr double kTau = 2.0 * std::numbers::pi;
 
 json EvalSampleToJson(const SpatialEvalSample& s,
+                      const SpatialSample* path_sample = nullptr,
                       std::optional<double> routine_t_s = std::nullopt) {
   json j = {
       {"s_m", s.s_m},
@@ -77,6 +79,10 @@ json EvalSampleToJson(const SpatialEvalSample& s,
         s.module_speeds_mps[3]}},
       {"voltage_v", s.voltage_v},
   };
+  if (path_sample != nullptr) {
+    j["corridor_left_m"] = path_sample->corridor_left_m;
+    j["corridor_right_m"] = path_sample->corridor_right_m;
+  }
   if (routine_t_s) j["routine_t_s"] = *routine_t_s;
   return j;
 }
@@ -430,22 +436,27 @@ void AppendPathEvalWarnings(const SpatialPath& path,
 
 json SubsampleEvalSamples(const std::vector<SpatialEvalSample>& samples,
                           std::size_t max_count,
-                          std::optional<double> t_offset_s) {
+                          std::optional<double> t_offset_s,
+                          std::span<const SpatialSample> path_samples) {
   json out = json::array();
   const std::size_t n = samples.size();
   const std::size_t stride =
       n > max_count ? (n + max_count - 1) / max_count : 1;
+  const auto sample_ptr = [&](std::size_t idx) -> const SpatialSample* {
+    return idx < path_samples.size() ? &path_samples[idx] : nullptr;
+  };
   for (std::size_t i = 0; i < n; i += stride) {
     const auto routine_t =
         t_offset_s ? std::optional<double>(*t_offset_s + samples[i].t_s)
                    : std::nullopt;
-    out.push_back(EvalSampleToJson(samples[i], routine_t));
+    out.push_back(EvalSampleToJson(samples[i], sample_ptr(i), routine_t));
   }
   if (n > 0 && ((n - 1) % stride) != 0) {
     const auto routine_t =
         t_offset_s ? std::optional<double>(*t_offset_s + samples.back().t_s)
                    : std::nullopt;
-    out.push_back(EvalSampleToJson(samples.back(), routine_t));
+    out.push_back(
+        EvalSampleToJson(samples.back(), sample_ptr(n - 1), routine_t));
   }
   return out;
 }
@@ -510,6 +521,25 @@ json SpecToUiJson(const SpatialPathSpec& spec) {
     });
   }
 
+  json gates = json::array();
+  for (std::size_t i = 0; i < spec.gates.size(); ++i) {
+    const frc::trajectory::SpatialGateSpec& g = spec.gates[i];
+    json jg = {
+        {"name", g.name.empty() ? ("gate_" + std::to_string(i + 1)) : g.name},
+        {"entry_x_m", g.entry_x_m},
+        {"entry_y_m", g.entry_y_m},
+        {"exit_x_m", g.exit_x_m},
+        {"exit_y_m", g.exit_y_m},
+        {"corridor_left_m", g.corridor_left_m},
+        {"corridor_right_m", g.corridor_right_m},
+        {"allowed_headings_rad", g.allowed_headings_rad},
+        {"heading_tolerance_rad", g.heading_tolerance_rad},
+    };
+    if (g.max_linear_mps) jg["max_linear_mps"] = *g.max_linear_mps;
+    if (g.pre_entry_align_m) jg["pre_entry_align_m"] = *g.pre_entry_align_m;
+    gates.push_back(std::move(jg));
+  }
+
   return {
       {"version", frc::trajectory::kSpatialPathSchemaVersion},
       {"name", spec.name.empty() ? "unnamed_path" : spec.name},
@@ -521,6 +551,7 @@ json SpecToUiJson(const SpatialPathSpec& spec) {
       {"zones", std::move(zones)},
       {"obstacles", std::move(obstacles)},
       {"events", std::move(events)},
+      {"gates", std::move(gates)},
   };
 }
 
@@ -563,6 +594,39 @@ Response EvaluatePathRequest(const WorkspaceState& state,
     return JsonResponse(kHttpStatusOk, {{"ok", false}, {"error", err}});
   }
 
+  double clearance_margin_m =
+      talos::geometry::kDefaultFootprintClearanceMarginM;
+  if (!ParseOptionalClearanceMargin(req, clearance_margin_m, err)) {
+    return JsonResponse(kHttpStatusBadRequest, {{"ok", false}, {"error", err}});
+  }
+
+  bool include_rollout = false;
+  if (const auto it = req.find("include_rollout");
+      it != req.end() && !it->is_null()) {
+    if (!it->is_boolean()) {
+      return JsonResponse(
+          kHttpStatusBadRequest,
+          {{"ok", false}, {"error", "'include_rollout' must be a boolean"}});
+    }
+    include_rollout = it->get<bool>();
+  }
+
+  RolloutRequestParams rollout_params;
+  if (const auto it = req.find("rollout_options");
+      it != req.end() && !it->is_null()) {
+    if (!it->is_object()) {
+      return JsonResponse(
+          kHttpStatusBadRequest,
+          {{"ok", false}, {"error", "'rollout_options' must be an object"}});
+    }
+    if (!ParseRolloutParams(state, *it, rollout_params, err)) {
+      return JsonResponse(kHttpStatusBadRequest,
+                          {{"ok", false}, {"error", err}});
+    }
+  } else {
+    (void)ParseRolloutParams(state, json::object(), rollout_params, err);
+  }
+
   try {
     // Everything below is what the robot will do, held to autonomous.toml.
     // Only the speed the author asked for comes from the uncapped path.
@@ -575,14 +639,44 @@ Response EvaluatePathRequest(const WorkspaceState& state,
         authored_peak_s_m = s.s_m;
       }
     }
-    SpatialPath path =
+    const bool active_is_red = (alliance == "red");
+    const SpatialPath blue_path =
         SpatialPath::FromSpec(CapToAutoLimits(state, parsed.spec));
-    if (alliance == "red") path = path.flipped(flip, state.field);
+    const SpatialPath red_path = blue_path.flipped(flip, state.field);
+    const SpatialPath& path = active_is_red ? red_path : blue_path;
+    const SpatialPath& opp_path = active_is_red ? blue_path : red_path;
 
     // EvaluateSpatialPath includes stop dwells directly in duration_s and t_s;
     // recompute obstacle clearances against the oriented rectangular footprint.
     SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
     EvaluateFootprintObstacles(path, footprint, eval);
+
+    const DualAllianceClearance wall_clearance =
+        EvaluatePathWallClearance(blue_path, red_path, active_is_red, footprint,
+                                  state.field_config, clearance_margin_m);
+    const std::vector<std::size_t> retained = SelectRetainedIndices(
+        eval.samples.size(), kMaxPathEvalSamples, &wall_clearance.active());
+
+    const std::span<const SpatialSample> raw_samples = path.samples();
+    json jsamples = json::array();
+    for (const std::size_t idx : retained) {
+      const SpatialSample* raw_ptr =
+          idx < raw_samples.size() ? &raw_samples[idx] : nullptr;
+      jsamples.push_back(EvalSampleToJson(eval.samples[idx], raw_ptr));
+    }
+
+    json jgate_traversals = json::array();
+    for (const frc::trajectory::SpatialGateTraversal& gt :
+         path.gate_traversals()) {
+      jgate_traversals.push_back({
+          {"gate_index", gt.gate_index},
+          {"name", gt.name},
+          {"s_enter_m", gt.s_enter_m},
+          {"s_exit_m", gt.s_exit_m},
+          {"forward", gt.forward},
+          {"selected_heading_rad", gt.selected_heading_rad},
+      });
+    }
 
     json jmarkers = json::array();
     for (const auto& m : eval.markers) {
@@ -609,6 +703,16 @@ Response EvaluatePathRequest(const WorkspaceState& state,
     AppendPathEvalWarnings(path, eval, footprint, /*step_index=*/std::nullopt,
                            /*include_budget_warning=*/true,
                            state.autonomous_period_s, jwarnings);
+    std::vector<double> active_s_m;
+    active_s_m.reserve(raw_samples.size());
+    for (const SpatialSample& s : raw_samples) active_s_m.push_back(s.s_m);
+    std::vector<double> opp_s_m;
+    opp_s_m.reserve(opp_path.samples().size());
+    for (const SpatialSample& s : opp_path.samples()) opp_s_m.push_back(s.s_m);
+    AppendWallClearanceWarnings(wall_clearance, active_s_m, opp_s_m,
+                                "wall_collision", "wall_low_clearance",
+                                "Bumper", jwarnings);
+
     if (state.auto_drive_limits &&
         authored_peak_mps >
             state.auto_drive_limits->max_linear_mps + kSpeedClampEps_mps) {
@@ -636,33 +740,38 @@ Response EvaluatePathRequest(const WorkspaceState& state,
     }
     const double hardware_max_module_speed_mps = model.max_linear_speed_mps();
 
-    return JsonResponse(
-        kHttpStatusOk,
-        {
-            {"ok", true},
-            {"duration_s", eval.duration_s},
-            {"total_length_m", eval.total_length_m},
-            {"peak_module_speed_mps", peak_module_speed_mps},
-            {"hardware_max_module_speed_mps", hardware_max_module_speed_mps},
-            {"samples",
-             SubsampleEvalSamples(eval.samples, kMaxPathEvalSamples)},
-            {"markers", std::move(jmarkers)},
-            {"obstacles", std::move(jobstacles)},
-            {"warnings", std::move(jwarnings)},
-            {"requested_vs_actual",
-             {
-                 {"max_requested_speed_mps", authored_peak_mps},
-                 {"max_actual_speed_mps", eval.max_actual_speed_mps},
-                 {"max_wheel_grip", eval.max_wheel_grip},
-                 {"clamped_samples", eval.clamped_samples},
-             }},
-            {"robot_footprint",
-             {
-                 {"length_m", footprint.length_m},
-                 {"width_m", footprint.width_m},
-             }},
-            {"solver_source", "cpp"},
-        });
+    json payload = {
+        {"ok", true},
+        {"duration_s", eval.duration_s},
+        {"total_length_m", eval.total_length_m},
+        {"peak_module_speed_mps", peak_module_speed_mps},
+        {"hardware_max_module_speed_mps", hardware_max_module_speed_mps},
+        {"samples", std::move(jsamples)},
+        {"gate_traversals", std::move(jgate_traversals)},
+        {"wall_clearance", WallClearanceToJson(wall_clearance, retained)},
+        {"markers", std::move(jmarkers)},
+        {"obstacles", std::move(jobstacles)},
+        {"warnings", std::move(jwarnings)},
+        {"requested_vs_actual",
+         {
+             {"max_requested_speed_mps", authored_peak_mps},
+             {"max_actual_speed_mps", eval.max_actual_speed_mps},
+             {"max_wheel_grip", eval.max_wheel_grip},
+             {"clamped_samples", eval.clamped_samples},
+         }},
+        {"robot_footprint",
+         {
+             {"length_m", footprint.length_m},
+             {"width_m", footprint.width_m},
+         }},
+        {"solver_source", "cpp"},
+    };
+    if (include_rollout) {
+      payload["rollout"] =
+          ExecuteRolloutToJson(state, path, active_is_red, flip, model,
+                               footprint, clearance_margin_m, rollout_params);
+    }
+    return JsonResponse(kHttpStatusOk, std::move(payload));
   } catch (const std::exception& e) {
     return JsonResponse(kHttpStatusOk, {{"ok", false}, {"error", e.what()}});
   }

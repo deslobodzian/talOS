@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -79,7 +80,8 @@ void AppendPathEvalWarnings(const frc::trajectory::SpatialPath& path,
 
 nlohmann::json SubsampleEvalSamples(
     const std::vector<frc::trajectory::SpatialEvalSample>& samples,
-    std::size_t max_count, std::optional<double> t_offset_s = std::nullopt);
+    std::size_t max_count, std::optional<double> t_offset_s = std::nullopt,
+    std::span<const frc::trajectory::SpatialSample> path_samples = {});
 
 nlohmann::json RoutinesToJson(const std::vector<LoadedRoutine>& routines);
 

@@ -42,6 +42,8 @@ cc_library(
         "auto_http_util.cc",
         "auto_http_util.h",
         "auto_path_api.cc",
+        "auto_rollout.cc",
+        "auto_rollout.h",
         "auto_routine_api.cc",
         "auto_routine_eval.cc",
         "auto_toml.cc",
@@ -58,6 +60,9 @@ cc_library(
         "//studio/http:toml_editor",
         "//studio/http:toml_text_util",
         "//talOS/configuration",
+        "//talOS/configuration:field_config",
+        "//talOS/geometry",
+        "//talOS/geometry:footprint_clearance",
         "//talOS/launcher:file_digest",
         "@nlohmann_json//:json",
     ],
@@ -175,6 +180,33 @@ cc_test(
     visibility = ["//studio:__pkg__"],
     deps = [
         ":auto_api",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+# Unit + loopback HTTP tests for field keep-out discovery, oriented-bumper wall
+# clearance across both alliances, per-sample corridor widths, spatial gates
+# round-trip & traversals, and closed-loop MPCC /api/rollout (REQ-DEV-51,
+# REQ-DEV-57, REQ-CONTRACT-29).
+cc_test(
+    name = "auto_rollout_test",
+    size = "small",
+    srcs = ["auto_rollout_test.cc"],
+    data = [
+        ":auto_builder",
+        "//talOS/build:bundle_builder",
+    ],
+    env = {
+        "TALOS_AUTO_BUILDER": "$(rlocationpath :auto_builder)",
+        "TALOS_BUNDLE_BUILDER": "$(rlocationpath //talOS/build:bundle_builder)",
+    },
+    visibility = ["//studio:__pkg__"],
+    deps = [
+        ":auto_api",
+        ":auto_test_util",
+        "//studio/http:loopback_test_util",
+        "//talOS/process:test_support",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

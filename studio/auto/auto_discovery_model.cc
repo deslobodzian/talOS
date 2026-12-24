@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "frc/trajectory/mpcc_config_builder.h"
+#include "frc/trajectory/mpcc_types.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "nlohmann/json.hpp"
 #include "studio/auto/auto_discovery.h"
@@ -383,8 +385,7 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
   }
   if (const auto* auto_tbl =
           talos::config::GetSubsystemTable(cfg, "autonomous")) {
-    auto& limits = state.auto_drive_limits.emplace(
-        frc::trajectory::kDefaultAutoDriveLimits);
+    auto& limits = state.auto_drive_limits.emplace();
     const auto read_limit = [auto_tbl](std::string_view key, double& limit) {
       const auto v = (*auto_tbl)[key].value<double>();
       if (v && std::isfinite(*v) && *v > 0.0) limit = *v;
@@ -393,6 +394,42 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
     read_limit("max_linear_accel_mps2", limits.max_linear_accel_mps2);
     read_limit("max_angular_radps", limits.max_angular_radps);
     read_limit("max_angular_accel_radps2", limits.max_angular_accel_radps2);
+    read_limit("position_tolerance_m", limits.position_tolerance_m);
+    read_limit("yaw_tolerance_rad", limits.yaw_tolerance_rad);
+
+    // Match Node::period(): [subsystems.autonomous] period_us, else [robot]
+    // period_us.
+    std::optional<double> control_period_us;
+    if (const auto period_node = (*auto_tbl)["period_us"]) {
+      if (const auto us_i = period_node.value<std::int64_t>();
+          us_i && *us_i > 0) {
+        control_period_us = static_cast<double>(*us_i);
+      } else if (const auto us_d = period_node.value<double>();
+                 us_d && std::isfinite(*us_d) && *us_d > 0.0) {
+        control_period_us = *us_d;
+      }
+    } else if (cfg.hardware.period_us > 0) {
+      control_period_us = static_cast<double>(cfg.hardware.period_us);
+    }
+    if (control_period_us) {
+      const double period_s = *control_period_us / kUsPerS;
+      if (std::isfinite(period_s) &&
+          period_s >= frc::trajectory::kMinMpccMaxStepS &&
+          period_s <= frc::trajectory::kMaxMpccMaxStepS) {
+        limits.period_s = period_s;
+      }
+    }
+    if (const auto v = (*auto_tbl)["delay_compensation_s"].value<double>();
+        v && std::isfinite(*v) && *v >= 0.0 &&
+        *v <= frc::trajectory::kMaxMpccDelayCompensationS) {
+      limits.delay_compensation_s = *v;
+    }
+    if (const auto v =
+            (*auto_tbl)["velocity_lag_compensation_s"].value<double>();
+        v && std::isfinite(*v) && *v >= 0.0 &&
+        *v <= frc::trajectory::kMaxMpccVelocityLagCompensationS) {
+      limits.velocity_lag_compensation_s = *v;
+    }
     if (const auto v = (*auto_tbl)["max_linear_mps"].value<double>();
         v && std::isfinite(*v) && *v > 0.0) {
       state.auto_max_linear_mps = v;

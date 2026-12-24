@@ -11,8 +11,10 @@
 #include "studio/auto/auto_discovery.h"
 #include "studio/auto/auto_eval.h"
 #include "studio/auto/auto_http_util.h"
+#include "studio/auto/auto_rollout.h"
 #include "studio/auto/auto_toml.h"
 #include "studio/http/loopback.h"
+#include "talOS/configuration/field_config.h"
 
 namespace studio::auto_builder {
 namespace {
@@ -58,6 +60,7 @@ Response AutoApi::HandleRequest(std::string_view method, std::string_view url,
   if (method == "GET" && url == "/api/project") return GetProject();
   if (method == "POST" && url == "/api/reload") return PostReload();
   if (method == "POST" && url == "/api/evaluate") return PostEvaluate(body);
+  if (method == "POST" && url == "/api/rollout") return PostRollout(body);
   if (method == "POST" && url == "/api/path/save") return PostPathSave(body);
   if (method == "POST" && url == "/api/path/delete") {
     return PostPathDelete(body);
@@ -170,6 +173,45 @@ Response AutoApi::GetProject() {
     jdynamics["auto_max_angular_radps"] = *state_->auto_max_angular_radps;
   }
 
+  json jkeepouts = json::array();
+  for (const talos::config::FieldKeepout& ko : state_->field_config.keepouts) {
+    if (ko.kind == talos::config::FieldKeepoutKind::kBox) {
+      jkeepouts.push_back({
+          {"name", ko.name},
+          {"kind", "box"},
+          {"x_m", ko.x_m},
+          {"y_m", ko.y_m},
+          {"length_m", ko.length_m},
+          {"width_m", ko.width_m},
+          {"yaw_rad", ko.yaw_rad},
+      });
+    } else if (ko.kind == talos::config::FieldKeepoutKind::kPolygon) {
+      json verts = json::array();
+      for (const talos::config::FieldPoint2d& pt : ko.vertices) {
+        verts.push_back(json::array({pt.x_m, pt.y_m}));
+      }
+      jkeepouts.push_back({
+          {"name", ko.name},
+          {"kind", "polygon"},
+          {"vertices", std::move(verts)},
+      });
+    }
+  }
+
+  const AutoDriveLimits eff_limits =
+      state_->auto_drive_limits.value_or(AutoDriveLimits{});
+  json jauto_limits = {
+      {"max_linear_mps", eff_limits.max_linear_mps},
+      {"max_linear_accel_mps2", eff_limits.max_linear_accel_mps2},
+      {"max_angular_radps", eff_limits.max_angular_radps},
+      {"max_angular_accel_radps2", eff_limits.max_angular_accel_radps2},
+      {"position_tolerance_m", eff_limits.position_tolerance_m},
+      {"yaw_tolerance_rad", eff_limits.yaw_tolerance_rad},
+      {"period_s", eff_limits.period_s},
+      {"delay_compensation_s", eff_limits.delay_compensation_s},
+      {"velocity_lag_compensation_s", eff_limits.velocity_lag_compensation_s},
+  };
+
   return internal::JsonResponse(
       kHttpStatusOk,
       {
@@ -180,6 +222,8 @@ Response AutoApi::GetProject() {
           {"field",
            {{"length_m", state_->field.length_m},
             {"width_m", state_->field.width_m}}},
+          {"field_keepouts", std::move(jkeepouts)},
+          {"auto_drive_limits", std::move(jauto_limits)},
           {"dynamics", std::move(jdynamics)},
           {"robot_footprint",
            {
@@ -220,6 +264,10 @@ Response AutoApi::PostReload() {
 
 Response AutoApi::PostEvaluate(std::string_view body) {
   return internal::EvaluatePathRequest(*state_, body);
+}
+
+Response AutoApi::PostRollout(std::string_view body) {
+  return internal::RolloutPathRequest(*state_, body);
 }
 
 Response AutoApi::PostPathImportChoreo(std::string_view body) {

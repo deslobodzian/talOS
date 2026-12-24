@@ -12,11 +12,13 @@
 #include <string_view>
 #include <vector>
 
+#include "frc/trajectory/mpcc_config_builder.h"
 #include "frc/trajectory/spatial_path.h"
 #include "frc/trajectory/straight_line.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "studio/auto/auto_api.h"
 #include "studio/auto/auto_toml.h"
+#include "talOS/configuration/field_config.h"
 
 namespace studio::auto_builder {
 
@@ -52,6 +54,30 @@ struct RobotFootprint {
   std::vector<RobotModuleFootprint> modules;
 };
 
+// Full autonomous drive limits, tolerances, loop period, and opt-in lag
+// compensation discovered from `autonomous.toml` over defaults
+// (REQ-CONTRACT-29).
+struct AutoDriveLimits {
+  double max_linear_mps =
+      frc::trajectory::kDefaultAutoDriveLimits.max_linear_mps;
+  double max_linear_accel_mps2 =
+      frc::trajectory::kDefaultAutoDriveLimits.max_linear_accel_mps2;
+  double max_angular_radps =
+      frc::trajectory::kDefaultAutoDriveLimits.max_angular_radps;
+  double max_angular_accel_radps2 =
+      frc::trajectory::kDefaultAutoDriveLimits.max_angular_accel_radps2;
+  double position_tolerance_m = frc::trajectory::kDefaultMpccPositionToleranceM;
+  double yaw_tolerance_rad = frc::trajectory::kDefaultMpccYawToleranceRad;
+  double period_s = frc::trajectory::kDefaultMpccControlPeriodS;
+  double delay_compensation_s = 0.0;
+  double velocity_lag_compensation_s = 0.0;
+
+  frc::trajectory::StraightLineLimits straight_line() const noexcept {
+    return {max_linear_mps, max_linear_accel_mps2, max_angular_radps,
+            max_angular_accel_radps2};
+  }
+};
+
 struct WorkspaceState {
   Options options;
   bool demo = false;
@@ -62,13 +88,14 @@ struct WorkspaceState {
   std::string config_sha256;
 
   frc::trajectory::FieldDimensions field{16.5, 8.2};
+  talos::config::FieldConfig field_config{16.5, 8.2, {}, {}};
   frc::trajectory::SwerveDynamicModel dynamics{};
   std::string motor_type{"kraken_x60"};
   std::optional<double> auto_max_linear_mps;
   std::optional<double> auto_max_angular_radps;
   // What the autonomous node drives at: autonomous.toml over its defaults.
   // Empty without an autonomous subsystem.
-  std::optional<frc::trajectory::StraightLineLimits> auto_drive_limits;
+  std::optional<AutoDriveLimits> auto_drive_limits;
   double autonomous_period_s = kDefaultAutonomousPeriodS;
   double non_drive_current_a = 18.0;
   RobotFootprint robot_footprint{};

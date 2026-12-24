@@ -102,6 +102,10 @@ void InitDemoWorkspace(WorkspaceState& state) {
   state.config_path = "demo://configuration/robot.toml";
   state.config_sha256.clear();
   state.field = {kDefaultFieldLength_m, kDefaultFieldWidth_m};
+  state.field_config = talos::config::FieldConfig{
+      .length_m = kDefaultFieldLength_m,
+      .width_m = kDefaultFieldWidth_m,
+  };
 
   state.dynamics = SwerveDynamicModel{};
   state.motor_type = "kraken_x60";
