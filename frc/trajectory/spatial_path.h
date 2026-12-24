@@ -129,6 +129,12 @@ struct SpatialPathSpec {
   std::vector<SpatialEventSpec> events;
 };
 
+// Lowers every speed and acceleration limit in `spec` to at most these, the
+// robot's own limits. A path followed under them takes at least the capped
+// spec's time, so previews must time the capped spec, not the authored one.
+SpatialPathSpec CapSpatialPathSpec(SpatialPathSpec spec, double max_linear_mps,
+                                   double max_linear_accel_mps2);
+
 // Geometry, local constraints, and warm-start speed hint at arc length `s_m`.
 struct SpatialSample {
   double s_m = 0;

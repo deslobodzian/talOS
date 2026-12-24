@@ -315,6 +315,24 @@ SpatialPath SpatialPath::FromWaypoints(
       duration_s};
 }
 
+SpatialPathSpec CapSpatialPathSpec(SpatialPathSpec spec, double max_linear_mps,
+                                   double max_linear_accel_mps2) {
+  spec.default_max_speed_mps =
+      std::min(spec.default_max_speed_mps, max_linear_mps);
+  spec.default_max_accel_mps2 =
+      std::min(spec.default_max_accel_mps2, max_linear_accel_mps2);
+  for (SpatialZoneSpec& zone : spec.zones) {
+    if (zone.max_linear_mps) {
+      zone.max_linear_mps = std::min(*zone.max_linear_mps, max_linear_mps);
+    }
+    if (zone.max_linear_accel_mps2) {
+      zone.max_linear_accel_mps2 =
+          std::min(*zone.max_linear_accel_mps2, max_linear_accel_mps2);
+    }
+  }
+  return spec;
+}
+
 SpatialPath SpatialPath::FromSpec(const SpatialPathSpec& spec) {
   if (!(std::isfinite(spec.default_corridor_m) &&
         spec.default_corridor_m > 0.0)) {

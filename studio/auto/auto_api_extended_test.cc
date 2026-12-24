@@ -139,6 +139,15 @@ TEST(AutoApiExtendedTest, CorridorAndStopDwellLosslessRoundTrip) {
 TEST(AutoApiExtendedTest, EvaluateStopDwellNotDoubleCountedAndTimeAccurate) {
   const ScopedTempDir ws = MakeWorkspace();
   const fs::path& root = ws.path();
+  // Above every speed asked for here, so only the drivetrain model clamps.
+  const fs::path auto_toml = root / "main_processor" / "configuration" /
+                             "subsystems" / "autonomous.toml";
+  std::string auto_text = ReadTextFile(auto_toml);
+  const std::string table = "[subsystem]\n";
+  const std::size_t at = auto_text.find(table);
+  ASSERT_NE(at, std::string::npos);
+  auto_text.insert(at + table.size(), "max_linear_mps = 20.0\n");
+  WriteTextFile(auto_toml, auto_text);
   Options opts;
   opts.robot_dir = root;
   AutoApi api(opts);

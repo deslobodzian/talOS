@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <exception>
 #include <format>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <span>
@@ -26,12 +29,14 @@
 namespace studio {
 namespace {
 
+using frc::trajectory::CapSpatialPathSpec;
 using frc::trajectory::EventMarker;
+using frc::trajectory::kDefaultAutoDriveLimits;
 using frc::trajectory::kStraightLineSamples;
 using frc::trajectory::LoadChoreoFile;
-using frc::trajectory::LoadSpatialPathFile;
 using frc::trajectory::MakeStraightLine;
 using frc::trajectory::ParseRoutineStep;
+using frc::trajectory::ParseSpatialPathSpec;
 using frc::trajectory::RoutineStep;
 using frc::trajectory::RoutineStepKind;
 using frc::trajectory::SpatialEventMarker;
@@ -43,12 +48,6 @@ using frc::trajectory::Trajectory;
 using frc::trajectory::TrajectorySample;
 using talos::geometry::SE2;
 
-// Match frc::autonomous::DriveController defaults so preview timing mirrors
-// runtime drive_to straight-line profiles when autonomous.toml omits overrides.
-constexpr double kDefaultMaxLinearMps = 2.0;
-constexpr double kDefaultMaxLinearAccelMps2 = 4.0;
-constexpr double kDefaultMaxAngularRadps = 3.0;
-constexpr double kDefaultMaxAngularAccelRadps2 = 6.0;
 // Match frc::trajectory::detail::kDurationMinSpeed_mps so spatial path sample
 // timestamps agree with SpatialPath::estimated_duration_s().
 constexpr double kSpatialDurationMinSpeedMps = 0.25;
@@ -674,24 +673,35 @@ LeafEvaluation EvaluateLeaf(const RoutineStep& step, int step_index,
   return out;
 }
 
+std::optional<SpatialPath> LoadCappedPath(const std::string& file,
+                                          const StraightLineLimits& limits) {
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  const std::string text{std::istreambuf_iterator<char>(in), {}};
+  auto parsed = ParseSpatialPathSpec(text, file);
+  if (!parsed.ok()) return std::nullopt;
+  try {
+    return SpatialPath::FromSpec(
+        CapSpatialPathSpec(std::move(parsed.spec), limits.max_linear_mps,
+                           limits.max_linear_accel_mps2));
+  } catch (const std::exception&) {
+    return std::nullopt;  // the runtime refuses this path too
+  }
+}
+
 AutonomousAssets LoadAutonomousAssets(const talos::config::RobotConfig& robot,
                                       const toml::table* auto_tbl) {
   AutonomousAssets assets;
-  assets.straight_limits = StraightLineLimits{
-      .max_linear_mps = kDefaultMaxLinearMps,
-      .max_linear_accel_mps2 = kDefaultMaxLinearAccelMps2,
-      .max_angular_radps = kDefaultMaxAngularRadps,
-      .max_angular_accel_radps2 = kDefaultMaxAngularAccelRadps2,
-  };
+  assets.straight_limits = kDefaultAutoDriveLimits;
   if (auto_tbl != nullptr) {
-    assets.straight_limits.max_linear_mps = ReadPositiveFiniteDouble(
-        *auto_tbl, "max_linear_mps", kDefaultMaxLinearMps);
-    assets.straight_limits.max_linear_accel_mps2 = ReadPositiveFiniteDouble(
-        *auto_tbl, "max_linear_accel_mps2", kDefaultMaxLinearAccelMps2);
-    assets.straight_limits.max_angular_radps = ReadPositiveFiniteDouble(
-        *auto_tbl, "max_angular_radps", kDefaultMaxAngularRadps);
-    assets.straight_limits.max_angular_accel_radps2 = ReadPositiveFiniteDouble(
-        *auto_tbl, "max_angular_accel_radps2", kDefaultMaxAngularAccelRadps2);
+    const auto read = [auto_tbl](std::string_view key, double& limit) {
+      limit = ReadPositiveFiniteDouble(*auto_tbl, key, limit);
+    };
+    StraightLineLimits& limits = assets.straight_limits;
+    read("max_linear_mps", limits.max_linear_mps);
+    read("max_linear_accel_mps2", limits.max_linear_accel_mps2);
+    read("max_angular_radps", limits.max_angular_radps);
+    read("max_angular_accel_radps2", limits.max_angular_accel_radps2);
 
     if (const auto* pose_tbl = (*auto_tbl)["pose"].as_table()) {
       for (const auto& [pname, entry] : *pose_tbl) {
@@ -718,9 +728,10 @@ AutonomousAssets LoadAutonomousAssets(const talos::config::RobotConfig& robot,
       it != robot.trajectories.end()) {
     for (const auto& [tname, tpath] : it->second) {
       if (std::string_view{tpath}.ends_with(".path.json")) {
-        auto loaded = LoadSpatialPathFile(tpath);
-        if (loaded.ok() && !loaded.path.empty()) {
-          assets.spatial_paths.emplace(tname, std::move(loaded.path));
+        // The follower holds a path to autonomous.toml's limits as well.
+        auto path = LoadCappedPath(tpath, assets.straight_limits);
+        if (path && !path->empty()) {
+          assets.spatial_paths.emplace(tname, *std::move(path));
         }
       } else {
         auto loaded = LoadChoreoFile(tpath);

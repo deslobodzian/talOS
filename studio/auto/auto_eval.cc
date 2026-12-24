@@ -27,6 +27,7 @@ namespace studio::auto_builder::internal {
 namespace {
 
 using frc::trajectory::AllianceFlip;
+using frc::trajectory::CapSpatialPathSpec;
 using frc::trajectory::EvaluateSpatialPath;
 using frc::trajectory::ParseChoreo;
 using frc::trajectory::ParseSpatialPathSpec;
@@ -154,19 +155,14 @@ double FindBudgetExceededArcLength(const SpatialPathEvaluation& eval,
   return eval.total_length_m;
 }
 
-double FindPeakSpeedArcLength(const SpatialPathEvaluation& eval) {
-  double best_speed_mps = -1.0;
-  double best_s_m = 0.0;
-  for (const SpatialEvalSample& s : eval.samples) {
-    if (s.speed_mps > best_speed_mps) {
-      best_speed_mps = s.speed_mps;
-      best_s_m = s.s_m;
-    }
-  }
-  return best_s_m;
-}
-
 }  // namespace
+
+SpatialPathSpec CapToAutoLimits(const WorkspaceState& state,
+                                const SpatialPathSpec& spec) {
+  if (!state.auto_drive_limits) return spec;
+  return CapSpatialPathSpec(spec, state.auto_drive_limits->max_linear_mps,
+                            state.auto_drive_limits->max_linear_accel_mps2);
+}
 
 bool ParseAllianceAndFlip(const json& req, std::string& alliance_out,
                           AllianceFlip& flip_out, std::string& flip_str_out,
@@ -568,7 +564,19 @@ Response EvaluatePathRequest(const WorkspaceState& state,
   }
 
   try {
-    SpatialPath path = SpatialPath::FromSpec(parsed.spec);
+    // Everything below is what the robot will do, held to autonomous.toml.
+    // Only the speed the author asked for comes from the uncapped path.
+    const SpatialPath authored = SpatialPath::FromSpec(parsed.spec);
+    double authored_peak_mps = 0.0;
+    double authored_peak_s_m = 0.0;
+    for (const SpatialSample& s : authored.samples()) {
+      if (s.speed_hint_mps > authored_peak_mps) {
+        authored_peak_mps = s.speed_hint_mps;
+        authored_peak_s_m = s.s_m;
+      }
+    }
+    SpatialPath path =
+        SpatialPath::FromSpec(CapToAutoLimits(state, parsed.spec));
     if (alliance == "red") path = path.flipped(flip, state.field);
 
     // EvaluateSpatialPath includes stop dwells directly in duration_s and t_s;
@@ -601,16 +609,17 @@ Response EvaluatePathRequest(const WorkspaceState& state,
     AppendPathEvalWarnings(path, eval, footprint, /*step_index=*/std::nullopt,
                            /*include_budget_warning=*/true,
                            state.autonomous_period_s, jwarnings);
-    if (state.auto_max_linear_mps &&
-        eval.max_actual_speed_mps >
-            *state.auto_max_linear_mps + kSpeedClampEps_mps) {
+    if (state.auto_drive_limits &&
+        authored_peak_mps >
+            state.auto_drive_limits->max_linear_mps + kSpeedClampEps_mps) {
       jwarnings.push_back({
           {"kind", "auto_speed_cap_exceeded"},
-          {"s_m", FindPeakSpeedArcLength(eval)},
-          {"message", "Peak speed " +
-                          FormatFixed(eval.max_actual_speed_mps, 2) +
-                          " m/s exceeds autonomous.toml max_linear_mps (" +
-                          FormatFixed(*state.auto_max_linear_mps, 2) + " m/s)"},
+          {"s_m", authored_peak_s_m},
+          {"message",
+           "Path asks for " + FormatFixed(authored_peak_mps, 2) +
+               " m/s; the robot is held to autonomous.toml max_linear_mps (" +
+               FormatFixed(state.auto_drive_limits->max_linear_mps, 2) +
+               " m/s), and so is this timing"},
       });
     }
 
@@ -642,7 +651,7 @@ Response EvaluatePathRequest(const WorkspaceState& state,
             {"warnings", std::move(jwarnings)},
             {"requested_vs_actual",
              {
-                 {"max_requested_speed_mps", eval.max_requested_speed_mps},
+                 {"max_requested_speed_mps", authored_peak_mps},
                  {"max_actual_speed_mps", eval.max_actual_speed_mps},
                  {"max_wheel_grip", eval.max_wheel_grip},
                  {"clamped_samples", eval.clamped_samples},

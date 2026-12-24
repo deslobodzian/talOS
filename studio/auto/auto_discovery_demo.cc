@@ -106,6 +106,7 @@ void InitDemoWorkspace(WorkspaceState& state) {
   state.dynamics = SwerveDynamicModel{};
   state.motor_type = "kraken_x60";
   state.auto_max_linear_mps = std::nullopt;
+  state.auto_drive_limits.reset();
   state.auto_max_angular_radps = std::nullopt;
   state.autonomous_period_s = kDefaultAutonomousPeriodS;
   state.dynamics.mass_kg = kDemoMass_kg;

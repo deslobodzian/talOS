@@ -18,6 +18,7 @@
 #include "frc/autonomous/field_mirror.h"
 #include "frc/autonomous/routine_runner.h"
 #include "frc/autonomous/swerve_dynamics_config.h"
+#include "frc/trajectory/straight_line.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "geometry/geometry_generated.h"
 #include "talOS/configuration/field_config.h"
@@ -27,10 +28,14 @@ namespace frc::autonomous {
 
 inline constexpr double kDefaultPositionToleranceM = 0.10;
 inline constexpr double kDefaultYawToleranceRad = 0.05;
-inline constexpr double kDefaultMaxLinearMps = 2.0;
-inline constexpr double kDefaultMaxAngularRadps = 3.0;
-inline constexpr double kDefaultMaxLinearAccelMps2 = 4.0;
-inline constexpr double kDefaultMaxAngularAccelRadps2 = 6.0;
+inline constexpr double kDefaultMaxLinearMps =
+    frc::trajectory::kDefaultAutoDriveLimits.max_linear_mps;
+inline constexpr double kDefaultMaxAngularRadps =
+    frc::trajectory::kDefaultAutoDriveLimits.max_angular_radps;
+inline constexpr double kDefaultMaxLinearAccelMps2 =
+    frc::trajectory::kDefaultAutoDriveLimits.max_linear_accel_mps2;
+inline constexpr double kDefaultMaxAngularAccelRadps2 =
+    frc::trajectory::kDefaultAutoDriveLimits.max_angular_accel_radps2;
 inline constexpr double kDefaultReplanStepM = 0.15;
 inline constexpr double kDefaultReplanStepRad = 0.1;
 // Year-agnostic default floor dimensions (REQ-CONTRACT-48); seasonal robots

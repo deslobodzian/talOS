@@ -18,6 +18,15 @@ struct StraightLineLimits {
   double max_angular_accel_radps2 = 0;
 };
 
+// What autonomous drives at when autonomous.toml sets no limit. Shared by the
+// robot and by every tool that predicts its timing.
+inline constexpr StraightLineLimits kDefaultAutoDriveLimits{
+    .max_linear_mps = 2.0,
+    .max_linear_accel_mps2 = 4.0,
+    .max_angular_radps = 3.0,
+    .max_angular_accel_radps2 = 6.0,
+};
+
 // Samples MakeStraightLine() writes at most: one at each acceleration change
 // of either profile, plus the ends. `out` must have reserved this many.
 inline constexpr std::size_t kStraightLineSamples = 6;

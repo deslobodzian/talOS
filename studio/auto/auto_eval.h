@@ -33,6 +33,11 @@ frc::trajectory::SpatialPathSpecLoadResult UiJsonToSpec(
     const nlohmann::json& spec_json, std::string_view source);
 
 // Shared helpers used by both path and routine evaluation.
+// `spec` as the robot drives it: held to autonomous.toml's limits, unchanged
+// without an autonomous subsystem.
+frc::trajectory::SpatialPathSpec CapToAutoLimits(
+    const WorkspaceState& state, const frc::trajectory::SpatialPathSpec& spec);
+
 bool ParseAllianceAndFlip(const nlohmann::json& req, std::string& alliance_out,
                           frc::trajectory::AllianceFlip& flip_out,
                           std::string& flip_str_out, std::string& error_out);

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "frc/trajectory/spatial_path.h"
+#include "frc/trajectory/straight_line.h"
 #include "frc/trajectory/swerve_dynamics.h"
 #include "studio/auto/auto_api.h"
 #include "studio/auto/auto_toml.h"
@@ -65,6 +66,9 @@ struct WorkspaceState {
   std::string motor_type{"kraken_x60"};
   std::optional<double> auto_max_linear_mps;
   std::optional<double> auto_max_angular_radps;
+  // What the autonomous node drives at: autonomous.toml over its defaults.
+  // Empty without an autonomous subsystem.
+  std::optional<frc::trajectory::StraightLineLimits> auto_drive_limits;
   double autonomous_period_s = kDefaultAutonomousPeriodS;
   double non_drive_current_a = 18.0;
   RobotFootprint robot_footprint{};

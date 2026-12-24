@@ -246,6 +246,7 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
   state.dynamics = SwerveDynamicModel{};
   state.motor_type = "kraken_x60";
   state.auto_max_linear_mps = std::nullopt;
+  state.auto_drive_limits.reset();
   state.auto_max_angular_radps = std::nullopt;
   state.autonomous_period_s = kDefaultAutonomousPeriodS;
   if (const auto& ch = cfg.simulation.chassis) {
@@ -376,6 +377,16 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
     }
   }
   if (const auto* auto_tbl = cfg.GetSubsystemTable("autonomous")) {
+    auto& limits = state.auto_drive_limits.emplace(
+        frc::trajectory::kDefaultAutoDriveLimits);
+    const auto read_limit = [auto_tbl](std::string_view key, double& limit) {
+      const auto v = (*auto_tbl)[key].value<double>();
+      if (v && std::isfinite(*v) && *v > 0.0) limit = *v;
+    };
+    read_limit("max_linear_mps", limits.max_linear_mps);
+    read_limit("max_linear_accel_mps2", limits.max_linear_accel_mps2);
+    read_limit("max_angular_radps", limits.max_angular_radps);
+    read_limit("max_angular_accel_radps2", limits.max_angular_accel_radps2);
     if (const auto v = (*auto_tbl)["max_linear_mps"].value<double>();
         v && std::isfinite(*v) && *v > 0.0) {
       state.auto_max_linear_mps = v;

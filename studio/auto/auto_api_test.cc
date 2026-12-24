@@ -746,6 +746,9 @@ TEST(AutoApiWorkspaceTest,
     EXPECT_GT(fast_eval["peak_module_speed_mps"].get<double>(), 2.4);
     EXPECT_LE(fast_eval["peak_module_speed_mps"].get<double>(),
               expected_capped + 1e-3);
+    // the time is the robot's, held to 2.4 m/s, not the author's.
+    EXPECT_GE(fast_eval["duration_s"].get<double>(),
+              fast_eval["total_length_m"].get<double>() / 2.4);
     bool saw_auto_cap_warn = false;
     for (const auto& w : fast_eval["warnings"]) {
       if (w["kind"] == "auto_speed_cap_exceeded") {

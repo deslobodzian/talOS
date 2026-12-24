@@ -266,7 +266,8 @@ LeafEvalOutcome EvaluateLeafStep(const RoutineEvalContext& ctx,
     case RoutineStepKind::kMpcc:
     case RoutineStepKind::kFollow: {
       if (const SpatialPathSpec* spec = FindSpatialSpec(ctx, step.target)) {
-        SpatialPath path = SpatialPath::FromSpec(*spec);
+        SpatialPath path =
+            SpatialPath::FromSpec(CapToAutoLimits(ctx.state, *spec));
         if (ctx.alliance_red) path = path.flipped(ctx.flip, ctx.state.field);
         CheckDiscontinuity(ctx, step_index, step.target, prior_pose,
                            path.initial_pose());
@@ -525,7 +526,8 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
     }
   }
 
-  const StraightLineLimits straight_limits = DeriveStraightLineLimits(model);
+  const StraightLineLimits straight_limits =
+      state.auto_drive_limits.value_or(DeriveStraightLineLimits(model));
   json step_timings = json::array();
   json segments = json::array();
   json discontinuities = json::array();

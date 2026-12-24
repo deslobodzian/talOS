@@ -1462,5 +1462,39 @@ TEST(SpatialPathTest, EvaluateSpatialPathClampsCombinedTranslateRotateWheels) {
   check_cap(0.0);   // Electrical 12 V free-speed cap.
 }
 
+// REQ-DEV-05: a preview must not promise a time the robot's limits forbid.
+TEST(SpatialPathTest, CappedSpecTakesAtLeastTheTimeAtTheCap) {
+  constexpr double kLengthM = 10.0;
+  constexpr double kCapMps = 2.0;
+  constexpr double kCapAccelMps2 = 2.0;
+  SpatialPathSpec spec;
+  spec.default_max_speed_mps = 4.0;
+  spec.default_max_accel_mps2 = 5.0;
+  spec.waypoints = {{.x_m = 0.0}, {.x_m = kLengthM}};
+  spec.zones = {{.name = "fast",
+                 .s_start_m = 4.0,
+                 .s_end_m = 6.0,
+                 .max_linear_mps = 3.5,
+                 .max_linear_accel_mps2 = 9.0},
+                {.name = "slow",
+                 .s_start_m = 7.0,
+                 .s_end_m = 8.0,
+                 .max_linear_mps = 1.0}};
+  const SpatialPathSpec capped =
+      CapSpatialPathSpec(spec, kCapMps, kCapAccelMps2);
+  EXPECT_DOUBLE_EQ(*capped.zones[0].max_linear_mps, kCapMps);
+  EXPECT_DOUBLE_EQ(*capped.zones[0].max_linear_accel_mps2, kCapAccelMps2);
+  EXPECT_DOUBLE_EQ(*capped.zones[1].max_linear_mps, 1.0);
+  EXPECT_FALSE(capped.zones[1].max_linear_accel_mps2.has_value());
+
+  const SpatialPath path = SpatialPath::FromSpec(capped);
+  for (const SpatialSample& s : path.samples()) {
+    EXPECT_LE(s.speed_hint_mps, kCapMps + 1e-9);
+  }
+  EXPECT_GT(path.estimated_duration_s(), kLengthM / kCapMps);
+  EXPECT_LT(SpatialPath::FromSpec(spec).estimated_duration_s(),
+            kLengthM / kCapMps);
+}
+
 }  // namespace
 }  // namespace frc::trajectory
