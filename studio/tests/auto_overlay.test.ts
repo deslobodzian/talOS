@@ -635,6 +635,155 @@ test('AutoOverlayStore handles 409 enabled refusal and selectAndMaybeStage gatin
   assert.ok(calls.includes('POST /api/auto/select'));
 });
 
+// REQ-DEV-05, REQ-SAFE-49: in --sim during a paused mid-run (DRIVE/ACTION) or
+// HOLD, stageAtStartPose polls past all held phases (!autoRunHoldsSelection)
+// until IDLE before calling POST /api/auto/select, and selectAndMaybeStage
+// routes auto-stage switches through stageAtStartPose while refusing unlocked
+// plain selects when autoStage is off or on real hardware.
+test('AutoOverlayStore stageAtStartPose polls past paused DRIVE/ACTION to IDLE and selectAndMaybeStage unlocks sim auto-stage during held runs', async () => {
+  const calls: Array<{url: string; method: string; body: unknown}> = [];
+  let livePhase = 'DRIVE';
+  let postResetProbes = 0;
+  let phaseAtSelect = '';
+  let resetPoseAvailable = true;
+
+  const twoRoutinesPayload = () => makeEnrichedPayload({
+    phase: livePhase,
+    routines: [
+      makeEnrichedPayload().routines[0],
+      {
+        index: 1,
+        name: 'left_score',
+        start_pose: {x_m: 1.5, y_m: 6.0, yaw_rad: 0.5},
+        start_pose_tolerance_m: 0.5,
+        start_heading_tolerance_rad: 0.35,
+        estimated_duration_s: 5.0,
+        steps: [],
+        waypoints: [],
+        trajectory: []
+      },
+      {
+        index: 2,
+        name: 'do_nothing',
+        start_pose: null,
+        start_pose_tolerance_m: 0.5,
+        start_heading_tolerance_rad: 0.35,
+        estimated_duration_s: 0.0,
+        steps: [],
+        waypoints: [],
+        trajectory: []
+      }
+    ]
+  });
+
+  const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({url, method, body});
+
+    if (url.endsWith('/api/auto') && method === 'GET') {
+      if (calls.some(c => c.url.endsWith('/api/sim/reset_pose'))) {
+        postResetProbes++;
+        // First probe still in paused DRIVE, second in ACTION, third settles to IDLE.
+        if (postResetProbes === 1) livePhase = 'DRIVE';
+        else if (postResetProbes === 2) livePhase = 'ACTION';
+        else livePhase = 'IDLE';
+      }
+      return jsonResponse(twoRoutinesPayload());
+    }
+    if (url.endsWith('/api/sim/ds') && method === 'GET') {
+      return jsonResponse({
+        simulation: resetPoseAvailable,
+        sim_ds_enabled: resetPoseAvailable,
+        port_ready: resetPoseAvailable,
+        reset_pose_available: resetPoseAvailable,
+        last_sequence: 1,
+        last_sent_age_ms: 5
+      });
+    }
+    if (url.endsWith('/api/sim/reset_pose') && method === 'POST') {
+      return jsonResponse({
+        ok: true,
+        reset_nonce: 21,
+        sequence: 22,
+        port: 40000,
+        pose: body
+      });
+    }
+    if (url.endsWith('/api/auto/select') && method === 'POST') {
+      phaseAtSelect = livePhase;
+      const req = body as {routine_index: number; seed_pose: boolean};
+      return jsonResponse({
+        ok: true,
+        requested_index: req.routine_index,
+        request_id: 9,
+        seed_pose: req.seed_pose,
+        disabled_gate: makeGate()
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+
+  let sleepCalls = 0;
+  const store = new AutoOverlayStore(
+      'http://127.0.0.1:5800', fakeFetch, 500, async () => { sleepCalls++; });
+  await store.refresh();
+  assert.equal(store.getSnapshot().data?.phase, 'DRIVE');
+
+  // 1. With autoStage = false during paused DRIVE: refuses without POSTing.
+  calls.length = 0;
+  assert.equal(
+      await store.selectAndMaybeStage(1, {autoStage: false, canStageNow: true, alliance: 'Blue'}),
+      false);
+  assert.equal(calls.length, 0);
+  assert.match(store.getSnapshot().feedbackError, /Last run still held/);
+
+  // 2. With autoStage = true for routine without start_pose during paused DRIVE: refuses cleanly.
+  calls.length = 0;
+  assert.equal(
+      await store.selectAndMaybeStage(2, {autoStage: true, canStageNow: true, alliance: 'Blue'}),
+      false);
+  assert.equal(calls.length, 0);
+  assert.match(store.getSnapshot().feedbackError, /has no start pose/);
+
+  // 3. With autoStage = true for routine WITH start_pose during paused DRIVE:
+  //    calls reset_pose for new routine, polls past DRIVE -> ACTION -> IDLE, then selects & seeds.
+  calls.length = 0;
+  sleepCalls = 0;
+  postResetProbes = 0;
+  const ok = await store.selectAndMaybeStage(1, {
+    autoStage: true,
+    canStageNow: true,
+    alliance: 'Blue'
+  });
+  assert.equal(ok, true);
+  const resetIdx = calls.findIndex(c => c.url.endsWith('/api/sim/reset_pose'));
+  const selectIdx = calls.findIndex(c => c.url.endsWith('/api/auto/select'));
+  assert.ok(resetIdx >= 0 && selectIdx > resetIdx);
+  assert.deepEqual(calls[resetIdx].body, {x_m: 1.5, y_m: 6.0, yaw_rad: 0.5});
+  assert.deepEqual(calls[selectIdx].body, {routine_index: 1, seed_pose: true});
+  const probesBetween = calls
+      .slice(resetIdx + 1, selectIdx)
+      .filter(c => c.url.endsWith('/api/auto') && c.method === 'GET');
+  assert.equal(probesBetween.length, 3, 'must poll past DRIVE and ACTION until IDLE');
+  assert.equal(phaseAtSelect, 'IDLE');
+  assert.ok(sleepCalls >= 3);
+
+  // 4. On real robot (resetPoseAvailable = false) during HOLD: refuses even with autoStage = true.
+  resetPoseAvailable = false;
+  livePhase = 'HOLD';
+  calls.length = 0;
+  await store.refresh();
+  assert.equal(store.getSnapshot().resetPoseAvailable, false);
+  assert.equal(store.getSnapshot().data?.phase, 'HOLD');
+  calls.length = 0;
+  assert.equal(
+      await store.selectAndMaybeStage(1, {autoStage: true, canStageNow: true, alliance: 'Blue'}),
+      false);
+  assert.equal(calls.length, 0);
+  assert.match(store.getSnapshot().feedbackError, /Last run still held/);
+});
+
 test('getAutoOverlayStore shares one reactive store instance per bridge URL across panels', () => {
   resetAutoOverlayStoresForTest();
   try {

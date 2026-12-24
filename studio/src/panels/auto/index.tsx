@@ -14,7 +14,10 @@ import {
   useAutoOverlay,
 } from '../../data/auto_overlay';
 import {discoverEstimate} from '../../data/discovery';
-import {autoRunHoldsSelection} from '../../data/disabled_writes';
+import {
+  autoRunHoldsSelection,
+  type DisabledGate,
+} from '../../data/disabled_writes';
 import {
   useBridgeHttpUrl,
   useChannelValue,
@@ -26,6 +29,7 @@ import {
   useSeries,
   useSnapshot,
 } from '../../data/hooks';
+import type {DriverStationMode} from '../../data/types';
 import {phaseFromSeries} from '../robot';
 import type {PanelDefinition, PanelProps} from '../types';
 import {computeAutoRunElapsedS, discoverAutoTelemetry} from './model';
@@ -49,6 +53,20 @@ function parseConfig(raw: unknown): AutoConfig {
   return {
     autoStage: typeof obj.autoStage === 'boolean' ? obj.autoStage : defaultConfig.autoStage
   };
+}
+
+// In --sim, staging via POST /api/sim/reset_pose increments sim_match_number,
+// which resets HOLD/ABORTED/paused runs back to IDLE; therefore sim staging
+// only requires the robot to be disabled and not E-stopped (REQ-DEV-05,
+// REQ-SAFE-49).
+export function canStageSimNow(
+    dsMode: DriverStationMode|null,
+    dsEnabled: boolean|null,
+    gate: DisabledGate|null|undefined): boolean {
+  return dsMode !== 'estop' &&
+      dsEnabled !== true &&
+      !gate?.ds_enabled &&
+      !gate?.hw_enabled;
 }
 
 function AutoPanel({config, setConfig}: PanelProps<AutoConfig>) {
@@ -147,11 +165,10 @@ function AutoPanel({config, setConfig}: PanelProps<AutoConfig>) {
   // Prefer live telemetry phase when present; fall back to /api/auto phase.
   const phase = phaseInfo.current ?? overlay.data?.phase ?? null;
 
-  const canStageNow = robotStatus.ds.mode !== 'estop' &&
-      robotStatus.ds.enabled !== true &&
-      !overlay.data?.disabled_gate.ds_enabled &&
-      !overlay.data?.disabled_gate.hw_enabled &&
-      !autoRunHoldsSelection(overlay.data);
+  const canStageNow = canStageSimNow(
+      robotStatus.ds.mode,
+      robotStatus.ds.enabled,
+      overlay.data?.disabled_gate);
 
   const handleSelectRoutine = (routineIndex: number) => {
     void overlayActions.selectAndMaybeStage(routineIndex, {
@@ -165,10 +182,17 @@ function AutoPanel({config, setConfig}: PanelProps<AutoConfig>) {
   const handleStepRoutine = (delta: -1|1) => {
     const routines = overlay.data?.routines ?? [];
     if (routines.length <= 1) return;
+    const heldAutoStage = autoRunHoldsSelection(overlay.data) &&
+        overlay.resetPoseAvailable && config.autoStage && canStageNow;
+    const candidates = heldAutoStage ?
+        routines.filter(r => r.start_pose !== null) : routines;
+    if (candidates.length === 0) return;
     const pos = selectedRoutine ?
-        routines.findIndex(r => r.index === selectedRoutine.index) : 0;
-    const nextIdx = (pos + delta + routines.length) % routines.length;
-    handleSelectRoutine(routines[nextIdx].index);
+        candidates.findIndex(r => r.index === selectedRoutine.index) : -1;
+    const nextIdx = pos < 0 ?
+        (delta > 0 ? 0 : candidates.length - 1) :
+        (pos + delta + candidates.length) % candidates.length;
+    handleSelectRoutine(candidates[nextIdx].index);
   };
 
   const handleStageAtStartPose = () => {

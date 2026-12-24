@@ -24,7 +24,12 @@ import {
   presetByName,
 } from '../src/layout/presets';
 import {listPanelIds} from '../src/layout/tree';
-import {autoPanel, AutoPanelView, type AutoViewProps} from '../src/panels/auto';
+import {
+  autoPanel,
+  AutoPanelView,
+  type AutoViewProps,
+  canStageSimNow,
+} from '../src/panels/auto';
 import {
   classifyAutoPhase,
   computeAutoRunElapsedS,
@@ -327,13 +332,18 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
   assert.match(mismatchHtml, /MISMATCH ALERT/);
   assert.match(mismatchHtml, /1\.25 m/);
 
-  // The start-pose check belongs before a run; a held run also blocks staging.
+  // The start-pose check belongs only before a run (hidden during held runs).
   assert.match(simHtml, /Start-Pose Check/);
-  const heldHtml = renderToStaticMarkup(
-      <AutoPanelView {...baseViewProps({data: makeAutoResponse({phase: 'DRIVE'})})}/>);
-  assert.doesNotMatch(heldHtml, /Start-Pose Check/);
-  assert.match(heldHtml, /LOCKED — LAST RUN/);
-  assert.match(heldHtml, /staging opens when it returns to IDLE/);
+  const heldRealHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({
+        resetPoseAvailable: false,
+        data: makeAutoResponse({phase: 'HOLD'})
+      })}/>);
+  assert.doesNotMatch(heldRealHtml, /Start-Pose Check/);
+  assert.match(heldRealHtml, /LOCKED — LAST RUN/);
+  assert.match(heldRealHtml, /<select[^>]*disabled=""/);
+  assert.match(heldRealHtml, /<button[^>]*disabled=""[^>]*>Seed Estimator Pose/);
+  assert.doesNotMatch(heldRealHtml, /SIM STAGING|Stage at Start Pose/);
 
   // 6. Recorded mode renders cleanly with RECORDED pill and zero live controls.
   const recordedHtml = renderToStaticMarkup(
@@ -349,6 +359,177 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
   assert.match(recordedHtml, /RECORDED/);
   assert.match(recordedHtml, /center_score/);
   assert.doesNotMatch(recordedHtml, /SIM STAGING|Stage at Start Pose/);
+});
+
+// REQ-DEV-05, REQ-SAFE-49: sim re-staging remains unlocked during HOLD/ABORTED/
+// paused runs (because POST /api/sim/reset_pose increments sim_match_number to
+// unlock IDLE), while real-robot and non-auto-stage selection stay strictly
+// locked (LOCKED — LAST RUN).
+test('AutoPanelView and AutoPanel allow sim re-staging during held runs while preserving real-robot lockout', () => {
+  const twoStageableRoutines = [
+    makeRoutine({index: 0, name: 'center_score'}),
+    makeRoutine({
+      index: 1,
+      name: 'left_score',
+      start_pose: {x_m: 2.0, y_m: 6.0, yaw_rad: 0.0}
+    }),
+    makeRoutine({
+      index: 2,
+      name: 'do_nothing',
+      start_pose: null,
+      estimated_duration_s: 0,
+      steps: [],
+      waypoints: [],
+      trajectory: []
+    })
+  ];
+
+  // canStageSimNow only requires disabled & non-e-stopped (never blocked by held run phase).
+  assert.equal(canStageSimNow('disabled', false, makeGate()), true);
+  assert.equal(canStageSimNow('estop', false, makeGate()), false);
+  assert.equal(canStageSimNow('autonomous', true, makeGate()), false);
+  assert.equal(canStageSimNow('disabled', false, makeGate({ds_enabled: true})), false);
+  assert.equal(canStageSimNow('disabled', false, makeGate({hw_enabled: true})), false);
+
+  for (const heldPhase of ['HOLD', 'ABORTED', 'DRIVE']) {
+    const heldData = makeAutoResponse({phase: heldPhase, routines: twoStageableRoutines});
+
+    // 1. Real robot (resetPoseAvailable = false): strictly locked (LOCKED — LAST RUN).
+    const realHeldHtml = renderToStaticMarkup(
+        <AutoPanelView {...baseViewProps({
+          resetPoseAvailable: false,
+          autoStage: true,
+          phase: heldPhase,
+          data: heldData
+        })}/>);
+    assert.match(realHeldHtml, /LOCKED — LAST RUN/);
+    assert.match(realHeldHtml, /<select[^>]*disabled=""/);
+    assert.match(realHeldHtml, /<button[^>]*disabled=""[^>]*aria-label="Previous routine"/);
+    assert.match(realHeldHtml, /<button[^>]*disabled=""[^>]*aria-label="Next routine"/);
+    assert.match(realHeldHtml, /<button[^>]*disabled=""[^>]*>Seed Estimator Pose/);
+    assert.doesNotMatch(realHeldHtml, /SIM STAGING|Stage at Start Pose/);
+
+    // 2. Sim (resetPoseAvailable = true) + disabled + autoStage = true:
+    //    Reset & Stage at Start Pose AND routine dropdown are ENABLED.
+    const simAutoStageHtml = renderToStaticMarkup(
+        <AutoPanelView {...baseViewProps({
+          resetPoseAvailable: true,
+          autoStage: true,
+          phase: heldPhase,
+          data: heldData
+        })}/>);
+    assert.doesNotMatch(simAutoStageHtml, /Start-Pose Check/);
+    assert.match(simAutoStageHtml, /HELD — STAGE TO RESET/);
+    assert.match(simAutoStageHtml, /Reset &amp; Stage at Start Pose/);
+    assert.doesNotMatch(
+        simAutoStageHtml,
+        /<button[^>]*disabled=""[^>]*>Reset &amp; Stage at Start Pose/);
+    assert.doesNotMatch(simAutoStageHtml, /<select[^>]*disabled=""/);
+    assert.doesNotMatch(
+        simAutoStageHtml,
+        /<button[^>]*disabled=""[^>]*aria-label="Next routine"/);
+    // Routine without start_pose cannot reset a held run, so its option is disabled.
+    assert.match(simAutoStageHtml, /<option value="2" disabled="">do_nothing<\/option>/);
+
+    // 3. Sim (resetPoseAvailable = true) + disabled + autoStage = false:
+    //    Reset & Stage at Start Pose stays ENABLED, while routine dropdown stays LOCKED.
+    const simManualStageHtml = renderToStaticMarkup(
+        <AutoPanelView {...baseViewProps({
+          resetPoseAvailable: true,
+          autoStage: false,
+          phase: heldPhase,
+          data: heldData
+        })}/>);
+    assert.match(simManualStageHtml, /LOCKED — LAST RUN/);
+    assert.match(simManualStageHtml, /Reset &amp; Stage at Start Pose/);
+    assert.doesNotMatch(
+        simManualStageHtml,
+        /<button[^>]*disabled=""[^>]*>Reset &amp; Stage at Start Pose/);
+    assert.match(simManualStageHtml, /<select[^>]*disabled=""/);
+    assert.match(
+        simManualStageHtml,
+        /<button[^>]*disabled=""[^>]*aria-label="Next routine"/);
+  }
+
+  // 4. Sim held run on a routine with no start pose (do_nothing) + autoStage = true:
+  //    Stage button disabled for do_nothing, but dropdown stays enabled to switch & stage.
+  const heldNoStartData = makeAutoResponse({
+    phase: 'HOLD',
+    active_index: 2,
+    routines: twoStageableRoutines
+  });
+  const heldNoStartHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({
+        resetPoseAvailable: true,
+        autoStage: true,
+        phase: 'HOLD',
+        data: heldNoStartData,
+        selectedRoutine: twoStageableRoutines[2],
+        effectiveStartPose: null
+      })}/>);
+  assert.match(heldNoStartHtml, /Selected routine has no configured start pose/);
+  assert.doesNotMatch(heldNoStartHtml, /<select[^>]*disabled=""/);
+
+  // 5. Sim held run while E-stopped: both Stage button and dropdown stay locked.
+  const estopHeldHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({
+        resetPoseAvailable: true,
+        autoStage: true,
+        dsMode: 'estop',
+        phase: 'HOLD',
+        data: makeAutoResponse({phase: 'HOLD', routines: twoStageableRoutines})
+      })}/>);
+  assert.match(estopHeldHtml, /Clear E-stop before staging at start pose/);
+  assert.match(estopHeldHtml, /<button[^>]*disabled=""[^>]*>Stage at Start Pose/);
+  assert.match(estopHeldHtml, /<select[^>]*disabled=""/);
+
+  // 6. Full AutoPanel integration inside StudioProvider confirms wiring from store -> view.
+  const bridgeHttp = 'http://127.0.0.1:5898';
+  const manifest: SessionManifest = {
+    session_id: '1', config_path: '/robot.toml', config_sha256: '', output_dir: '/s',
+    simulation: true, start_wall_ns: '0', end_wall_ns: '0', nodes: [], field: FIELD
+  };
+  const disabledFrame: Snapshot = {
+    stream_id: 's1',
+    sequence_id: '0',
+    timestamp_ns: '1000000000',
+    dictionary_id: 1,
+    chassis: {x: 4.0, y: 2.0, z: 0, roll: 0, pitch: 0, yaw: 0},
+    channels: {
+      'hw/state/driver_station/mode': 0,
+      'hw/state/driver_station/enabled': 0,
+      'hw/state/driver_station/alliance': 0
+    },
+    units: {},
+    labels: {
+      'hw/state/driver_station/mode': ['Disabled', 'Autonomous', 'Teleop', 'Test', 'E-Stop'],
+      'hw/state/driver_station/alliance': ['Blue', 'Red']
+    }
+  };
+  resetAutoOverlayStoresForTest();
+  try {
+    const store = getAutoOverlayStore(bridgeHttp);
+    store.setSnapshotForTest({
+      available: true,
+      resetPoseAvailable: true,
+      data: makeAutoResponse({phase: 'HOLD', routines: twoStageableRoutines}),
+      selectedIndex: 0
+    });
+    const studio = createStaticStudio({
+      frames: [disabledFrame],
+      manifest,
+      bridgeUrl: 'ws://127.0.0.1:5898/telemetry'
+    });
+    const panelSimHtml = renderToStaticMarkup(
+        <StudioProvider studio={studio}>
+          <autoPanel.component config={{autoStage: true}} setConfig={() => {}} instanceId="a-sim"/>
+        </StudioProvider>);
+    assert.match(panelSimHtml, /Reset &amp; Stage at Start Pose/);
+    assert.doesNotMatch(panelSimHtml, /<button[^>]*disabled=""[^>]*>Reset &amp; Stage at Start Pose/);
+    assert.doesNotMatch(panelSimHtml, /<select[^>]*disabled=""/);
+  } finally {
+    resetAutoOverlayStoresForTest();
+  }
 });
 
 // REQ-DEV-51: FieldPanel overlays alliance-flipped planned path polyline,

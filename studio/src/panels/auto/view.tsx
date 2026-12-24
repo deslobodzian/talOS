@@ -14,6 +14,7 @@ import {
 import {
   autoRunHoldsSelection,
   classifyAutoGate,
+  classifyDisabledGate,
   type StartPose,
 } from '../../data/disabled_writes';
 import type {DriverStationMode} from '../../data/types';
@@ -61,7 +62,7 @@ export interface AutoViewProps {
   onRefresh: () => void;
 }
 
-function stageDisabledReason(props: AutoViewProps): string|null {
+function simResetDisabledReason(props: AutoViewProps): string|null {
   if (props.stagingBusy || props.busy) return 'Staging or selection in progress…';
   if (props.offline) return 'Bridge HTTP API unreachable';
   if (props.dsMode === 'estop') return 'Clear E-stop before staging at start pose';
@@ -69,9 +70,12 @@ function stageDisabledReason(props: AutoViewProps): string|null {
       props.data?.disabled_gate.hw_enabled) {
     return 'Disable the robot before staging at start pose';
   }
-  if (autoRunHoldsSelection(props.data)) {
-    return 'Robot still holds its last run; staging opens when it returns to IDLE';
-  }
+  return null;
+}
+
+function stageDisabledReason(props: AutoViewProps): string|null {
+  const simReason = simResetDisabledReason(props);
+  if (simReason !== null) return simReason;
   if (!props.selectedRoutine || props.selectedRoutine.start_pose === null) {
     return 'Selected routine has no configured start pose';
   }
@@ -102,7 +106,12 @@ export function AutoPanelView(props: AutoViewProps) {
   const phaseBadge = classifyAutoPhase(props.phase);
   const beforeRun = !phaseBadge.running && phaseBadge.label !== 'HOLD' &&
       phaseBadge.label !== 'ABORTED';
-  const gate = props.bridgeHttpUrl && !props.recorded ?
+  const baseGate = props.bridgeHttpUrl && !props.recorded ?
+      classifyDisabledGate(props.data?.disabled_gate ?? null, {
+        writesEnabled: props.data?.writes_enabled ?? false,
+        offline: props.offline
+      }) : null;
+  const autoGate = props.bridgeHttpUrl && !props.recorded ?
       classifyAutoGate(props.data?.disabled_gate ?? null, {
         writesEnabled: props.data?.writes_enabled ?? false,
         offline: props.offline,
@@ -112,12 +121,36 @@ export function AutoPanelView(props: AutoViewProps) {
   const routines = props.data?.routines ?? [];
   const selected = props.selectedRoutine;
   const writesEnabled = props.data?.writes_enabled ?? false;
-  const canSelect = Boolean(
-      !props.recorded && props.bridgeHttpUrl && writesEnabled && gate?.canWrite &&
-      !props.busy && !props.stagingBusy && routines.length > 0);
-  const canStep = canSelect && routines.length > 1;
+  const runHeld = autoRunHoldsSelection(props.data);
+  const simResetReason = simResetDisabledReason(props);
   const stageBlockReason = stageDisabledReason(props);
   const canStage = props.resetPoseAvailable && stageBlockReason === null;
+  const stageableCount = routines.filter(r => r.start_pose !== null).length;
+  // On real hardware (or in sim with auto-stage off), a held run strictly locks
+  // routine selection (REQ-SAFE-49). In sim with auto-stage on and disabled,
+  // switching routines calls /api/sim/reset_pose first, resetting the held run
+  // back to IDLE and staging in one click (REQ-DEV-05).
+  const canAutoStageHeldRun = Boolean(
+      runHeld && props.resetPoseAvailable && props.autoStage &&
+      simResetReason === null && baseGate?.canWrite && stageableCount > 0);
+  const gate = autoGate && runHeld && autoGate.kind === 'locked' &&
+      autoGate.label === 'LOCKED — LAST RUN' && props.resetPoseAvailable &&
+      (canStage || canAutoStageHeldRun) ? {
+        ...autoGate,
+        label: canAutoStageHeldRun ? 'HELD — STAGE TO RESET' : autoGate.label,
+        detail: canAutoStageHeldRun ?
+            `Last run still held (${props.data?.phase}) — staging or switching routine resets sim to IDLE` :
+            `Last run still held (${props.data?.phase}) — stage at start pose to reset sim to IDLE`
+      } : autoGate;
+
+  const gateAllowsSelect = Boolean(autoGate?.canWrite || canAutoStageHeldRun);
+  const canSelect = Boolean(
+      !props.recorded && props.bridgeHttpUrl && writesEnabled && gateAllowsSelect &&
+      !props.busy && !props.stagingBusy && routines.length > 0);
+  const canStep = canSelect && (
+      canAutoStageHeldRun ?
+          (selected?.start_pose === null ? stageableCount >= 1 : stageableCount > 1) :
+          routines.length > 1);
 
   const posTolM = selected?.start_pose_tolerance_m ??
       props.data?.start_pose_tolerance_m ?? 0.5;
@@ -251,7 +284,10 @@ export function AutoPanelView(props: AutoViewProps) {
                       if (Number.isInteger(idx)) props.onSelectRoutine(idx);
                     }}>
                   {routines.map(r => (
-                    <option key={r.index} value={String(r.index)}>
+                    <option
+                        key={r.index}
+                        value={String(r.index)}
+                        disabled={canAutoStageHeldRun && r.start_pose === null}>
                       {r.name}
                     </option>
                   ))}
@@ -304,10 +340,13 @@ export function AutoPanelView(props: AutoViewProps) {
                     type="button"
                     className="auto-btn auto-btn-stage"
                     disabled={!canStage}
-                    title={stageBlockReason ??
-                        'Teleport simulated chassis to start pose and seed pose estimator'}
+                    title={stageBlockReason ?? (runHeld ?
+                        'Reset held sim run to IDLE, teleport simulated chassis to start pose, and seed pose estimator' :
+                        'Teleport simulated chassis to start pose and seed pose estimator')}
                     onClick={props.onStageAtStartPose}>
-                  {props.stagingBusy ? 'Staging…' : 'Stage at Start Pose'}
+                  {props.stagingBusy ?
+                      'Staging…' :
+                      (runHeld && canStage ? 'Reset & Stage at Start Pose' : 'Stage at Start Pose')}
                 </button>
                 <label className="auto-checkbox" htmlFor={autoStageId}>
                   <input
@@ -318,9 +357,17 @@ export function AutoPanelView(props: AutoViewProps) {
                   <span>Auto-stage on routine change</span>
                 </label>
               </div>
-              {stageBlockReason && (
+              {stageBlockReason ? (
                 <div className="auto-stage-lock-hint" role="status">
                   {stageBlockReason}
+                </div>
+              ) : runHeld && (
+                <div className="auto-hint" role="status">
+                  {canAutoStageHeldRun ?
+                      `Last run held (${props.data?.phase}) — staging or switching routine resets sim to IDLE.` :
+                      writesEnabled ?
+                      `Last run held (${props.data?.phase}) — click Reset & Stage at Start Pose (or enable Auto-stage) to reset sim to IDLE.` :
+                      `Last run held (${props.data?.phase}) — click Reset & Stage at Start Pose to reset sim to IDLE.`}
                 </div>
               )}
             </div>

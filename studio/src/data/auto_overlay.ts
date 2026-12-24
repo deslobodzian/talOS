@@ -10,6 +10,7 @@ import {useSyncExternalStore} from 'react';
 
 import {
   type AutoRoutineInfo,
+  autoRunHoldsSelection,
   type AutoStateResponse,
   type DisabledGate,
   isRecord,
@@ -824,13 +825,14 @@ export class AutoOverlayStore {
       return true;
     }
 
-    // After a completed or aborted auto (HOLD/ABORTED), POST /api/sim/reset_pose
-    // advances the simulated match number on sim_gateway's next tick so
-    // autonomous resets HOLD/ABORTED -> IDLE (~10-25 ms). Always probe /api/auto
-    // briefly (never trusting the cached poll snapshot, which may still show
-    // IDLE right after disabling) until phase is neither HOLD nor ABORTED before
-    // issuing POST /api/auto/select so the autonomous node accepts the new
-    // selection & pose seed cleanly.
+    // After a completed, aborted, or paused mid-run auto (HOLD/ABORTED/DRIVE/…),
+    // POST /api/sim/reset_pose advances the simulated match number on
+    // sim_gateway's next tick so autonomous resets back to IDLE (~10-25 ms).
+    // Always probe /api/auto briefly (never trusting the cached poll snapshot,
+    // which may still show IDLE right after disabling) until autonomous no
+    // longer holds a prior run (!autoRunHoldsSelection) before issuing
+    // POST /api/auto/select so the autonomous node accepts the new selection &
+    // pose seed cleanly.
     for (let attempt = 0; attempt < RESET_IDLE_MAX_ATTEMPTS; attempt++) {
       await this.sleepFn(RESET_IDLE_POLL_INTERVAL_MS);
       const probe = await fetchJsonResult(`${this.bridgeHttpUrl}/api/auto`, {
@@ -839,7 +841,7 @@ export class AutoOverlayStore {
       });
       if (!probe.ok) continue;
       const parsedProbe = parseEnrichedAutoResponse(probe.body);
-      if (parsedProbe && parsedProbe.phase !== 'HOLD' && parsedProbe.phase !== 'ABORTED') {
+      if (parsedProbe && !autoRunHoldsSelection(parsedProbe)) {
         this.patchState({data: parsedProbe});
         break;
       }
@@ -893,6 +895,14 @@ export class AutoOverlayStore {
     if (options.autoStage && options.canStageNow &&
         this.snapshot.resetPoseAvailable && routine && routine.start_pose !== null) {
       return this.stageAtStartPose(routine, options.alliance, options.fallbackField);
+    }
+    if (autoRunHoldsSelection(this.snapshot.data)) {
+      this.setError(
+          routine && routine.start_pose === null &&
+              options.autoStage && options.canStageNow && this.snapshot.resetPoseAvailable ?
+              `${routine.name} has no start pose — stage a routine with a start pose to reset the held run` :
+              `Last run still held (${this.snapshot.data?.phase ?? 'active'}); cannot select routine until IDLE`);
+      return false;
     }
     return this.selectRoutine(routineIndex, false);
   }
