@@ -14,6 +14,7 @@ import {
   useAutoOverlay,
 } from '../../data/auto_overlay';
 import {discoverEstimate} from '../../data/discovery';
+import {autoRunHoldsSelection} from '../../data/disabled_writes';
 import {
   useBridgeHttpUrl,
   useChannelValue,
@@ -149,7 +150,8 @@ function AutoPanel({config, setConfig}: PanelProps<AutoConfig>) {
   const canStageNow = robotStatus.ds.mode !== 'estop' &&
       robotStatus.ds.enabled !== true &&
       !overlay.data?.disabled_gate.ds_enabled &&
-      !overlay.data?.disabled_gate.hw_enabled;
+      !overlay.data?.disabled_gate.hw_enabled &&
+      !autoRunHoldsSelection(overlay.data);
 
   const handleSelectRoutine = (routineIndex: number) => {
     void overlayActions.selectAndMaybeStage(routineIndex, {

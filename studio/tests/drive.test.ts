@@ -47,8 +47,7 @@ import {
   TELEOP_DISARMED,
   update,
   widgetHtml,
-  WITHOUT_HW_STATUS_ALERTS
-} from './drive_test_helpers';
+  WITHOUT_HW_STATUS_ALERTS, START_POSE_MISMATCH} from './drive_test_helpers';
 
 // REQ-OPS-39: every widget of the competition layout is drawn in its own cell
 // of the layout's grid, with the values the feed carries.
@@ -455,6 +454,35 @@ test('teleop/status/alert_warning_disarmed = 1 draws a disarmed warning', () => 
   h.at(150);
   h.socket().send(...update(3, {[TELEOP_DISARMED]: 0}, false));
   assert.match(widgetHtml(render(h), 'Alerts'), /<h3>Active<\/h3><p class="none">none<\/p>/);
+});
+
+// REQ-SAFE-49: the robot stays IDLE when it refuses a start pose; the routine
+// widget must say why nothing moves.
+test('the routine widget says a routine will not run from the wrong start pose', () => {
+  const h = harness();
+  h.connect(0);
+  assert.doesNotMatch(widgetHtml(render(h), 'Auto routine'), /will not run/);
+  h.at(50);
+  h.socket().send(...update(2, {[START_POSE_MISMATCH]: 1}, false));
+  assert.match(widgetHtml(render(h), 'Auto routine'), /WRONG START POSE.*will not run/);
+});
+
+// REQ-OPS-38: sensor noise on a still robot must not look like motion.
+test('an automatic graph axis does not magnify noise, and zero has no sign', () => {
+  const h = harness();
+  const speed = 'shooter/state/flywheel_velocity_rps';
+  const target = 'shooter/state/target_velocity_rps';
+  h.connect(0, {...NOMINAL, [speed]: 0, [target]: 0});
+  for (let i = 0; i < 6; i++) {
+    h.at(50 * (i + 1));
+    h.socket().send(...update(2 + i, {[speed]: i % 2 ? 1e-10 : -1e-10}, false));
+  }
+  const html = render(h);
+  const ys = [...html.matchAll(/<polyline class="series series-0"[^>]*points="([^"]+)"/g)]
+      .flatMap(m => m[1].split(' ').map(p => Number(p.split(',')[1])));
+  assert.ok(ys.length > 3);
+  assert.ok(Math.max(...ys) - Math.min(...ys) < 1, `noise fills the plot: ${ys}`);
+  assert.doesNotMatch(html, />-0(\.0*)?[ <]/);
 });
 
 // REQ-OPS-38: the routine widget names the routine from the dictionary's

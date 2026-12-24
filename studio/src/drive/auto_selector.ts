@@ -8,7 +8,7 @@ import {
   type AutoRoutineInfo,
   type AutoSelectSuccess,
   type AutoStateResponse,
-  classifyDisabledGate,
+  classifyAutoGate,
   type GatePresentation,
   isRecord,
   parseDisabledGate,
@@ -160,9 +160,10 @@ export function selectedAutoRoutine(state: AutoSelectorViewState): AutoRoutineIn
 }
 
 export function autoGatePresentation(state: AutoSelectorViewState): GatePresentation {
-  return classifyDisabledGate(state.response?.disabled_gate ?? null, {
+  return classifyAutoGate(state.response?.disabled_gate ?? null, {
     writesEnabled: state.writesEnabled,
-    offline: state.offline
+    offline: state.offline,
+    run: state.response
   });
 }
 
@@ -359,6 +360,9 @@ export function patchRoutineElement(previous: Element, nextHtml: string): boolea
   if (prevPhase && nextPhase && prevPhase.innerHTML !== nextPhase.innerHTML) {
     prevPhase.innerHTML = nextPhase.innerHTML;
   }
+  // The refusal line comes and goes: only then is the widget replaced whole.
+  if (Boolean(previous.querySelector('.auto-refusal')) !==
+      Boolean(next.querySelector('.auto-refusal'))) return false;
   if (!syncInner('.auto-status-row')) return false;
   if (!syncInner('.auto-feedback')) return false;
 

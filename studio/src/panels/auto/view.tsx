@@ -12,7 +12,8 @@ import {
   type StartPoseDelta,
 } from '../../data/auto_overlay';
 import {
-  classifyDisabledGate,
+  autoRunHoldsSelection,
+  classifyAutoGate,
   type StartPose,
 } from '../../data/disabled_writes';
 import type {DriverStationMode} from '../../data/types';
@@ -68,6 +69,9 @@ function stageDisabledReason(props: AutoViewProps): string|null {
       props.data?.disabled_gate.hw_enabled) {
     return 'Disable the robot before staging at start pose';
   }
+  if (autoRunHoldsSelection(props.data)) {
+    return 'Robot still holds its last run; staging opens when it returns to IDLE';
+  }
   if (!props.selectedRoutine || props.selectedRoutine.start_pose === null) {
     return 'Selected routine has no configured start pose';
   }
@@ -96,10 +100,13 @@ export function AutoPanelView(props: AutoViewProps) {
   const autoStageId = useId();
 
   const phaseBadge = classifyAutoPhase(props.phase);
+  const beforeRun = !phaseBadge.running && phaseBadge.label !== 'HOLD' &&
+      phaseBadge.label !== 'ABORTED';
   const gate = props.bridgeHttpUrl && !props.recorded ?
-      classifyDisabledGate(props.data?.disabled_gate ?? null, {
+      classifyAutoGate(props.data?.disabled_gate ?? null, {
         writesEnabled: props.data?.writes_enabled ?? false,
-        offline: props.offline
+        offline: props.offline,
+        run: props.data
       }) : null;
 
   const routines = props.data?.routines ?? [];
@@ -320,71 +327,74 @@ export function AutoPanelView(props: AutoViewProps) {
           )}
         </div>
 
-        {/* 2. Start-Pose Verification */}
-        <div className="auto-section">
-          <div className="auto-section-header">
-            <h3 className="auto-section-title">Start-Pose Check</h3>
-            <span className="pill" data-tone={poseStatus.tone} role="status">
-              {poseStatus.label}
-            </span>
-          </div>
-
-          {!props.effectiveStartPose ? (
-            <div className="auto-hint">
-              {selected ?
-                  `${selected.name} does not define a start pose.` :
-                  'Select a routine with a start pose to verify field alignment.'}
+        {/* 2. Start-Pose Verification: only before a run. A robot driving its
+            routine has left the start on purpose. */}
+        {beforeRun && (
+          <div className="auto-section">
+            <div className="auto-section-header">
+              <h3 className="auto-section-title">Start-Pose Check</h3>
+              <span className="pill" data-tone={poseStatus.tone} role="status">
+                {poseStatus.label}
+              </span>
             </div>
-          ) : (
-            <>
-              <div className="auto-pose-deltas">
-                <div className={`auto-delta-card${
-                    props.startPoseDelta ?
-                        (props.startPoseDelta.pos_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
-                        ''}`}>
-                  <span className="auto-delta-label">Position Δ</span>
-                  <span className="auto-delta-val">
-                    {props.startPoseDelta ?
-                        `${props.startPoseDelta.distance_m.toFixed(2)} m` :
-                        '—'}
-                  </span>
-                  <span className="auto-delta-tol">tol ±{posTolM.toFixed(2)} m</span>
-                </div>
-                <div className={`auto-delta-card${
-                    props.startPoseDelta ?
-                        (props.startPoseDelta.heading_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
-                        ''}`}>
-                  <span className="auto-delta-label">Heading Δ</span>
-                  <span className="auto-delta-val">
-                    {props.startPoseDelta ?
-                        formatSignedDeg(props.startPoseDelta.heading_err_deg) :
-                        '—'}
-                  </span>
-                  <span className="auto-delta-tol">tol ±{headingTolDeg.toFixed(1)}°</span>
-                </div>
-              </div>
 
-              <dl className="auto-pose-grid">
-                <div>
-                  <dt>Target ({flipHint})</dt>
-                  <dd>{formatPoseCompact(props.effectiveStartPose)}</dd>
+            {!props.effectiveStartPose ? (
+              <div className="auto-hint">
+                {selected ?
+                    `${selected.name} does not define a start pose.` :
+                    'Select a routine with a start pose to verify field alignment.'}
+              </div>
+            ) : (
+              <>
+                <div className="auto-pose-deltas">
+                  <div className={`auto-delta-card${
+                      props.startPoseDelta ?
+                          (props.startPoseDelta.pos_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
+                          ''}`}>
+                    <span className="auto-delta-label">Position Δ</span>
+                    <span className="auto-delta-val">
+                      {props.startPoseDelta ?
+                          `${props.startPoseDelta.distance_m.toFixed(2)} m` :
+                          '—'}
+                    </span>
+                    <span className="auto-delta-tol">tol ±{posTolM.toFixed(2)} m</span>
+                  </div>
+                  <div className={`auto-delta-card${
+                      props.startPoseDelta ?
+                          (props.startPoseDelta.heading_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
+                          ''}`}>
+                    <span className="auto-delta-label">Heading Δ</span>
+                    <span className="auto-delta-val">
+                      {props.startPoseDelta ?
+                          formatSignedDeg(props.startPoseDelta.heading_err_deg) :
+                          '—'}
+                    </span>
+                    <span className="auto-delta-tol">tol ±{headingTolDeg.toFixed(1)}°</span>
+                  </div>
                 </div>
-                <div>
-                  <dt>Robot Pose</dt>
-                  <dd>
-                    {props.robotPose ?
-                        formatPoseCompact({
-                          x_m: props.robotPose.x,
-                          y_m: props.robotPose.y,
-                          yaw_rad: props.robotPose.yaw
-                        }) :
-                        'Awaiting pose'}
-                  </dd>
-                </div>
-              </dl>
-            </>
-          )}
-        </div>
+
+                <dl className="auto-pose-grid">
+                  <div>
+                    <dt>Target ({flipHint})</dt>
+                    <dd>{formatPoseCompact(props.effectiveStartPose)}</dd>
+                  </div>
+                  <div>
+                    <dt>Robot Pose</dt>
+                    <dd>
+                      {props.robotPose ?
+                          formatPoseCompact({
+                            x_m: props.robotPose.x,
+                            y_m: props.robotPose.y,
+                            yaw_rad: props.robotPose.yaw
+                          }) :
+                          'Awaiting pose'}
+                    </dd>
+                  </div>
+                </dl>
+              </>
+            )}
+          </div>
+        )}
 
         {/* 3. Live Execution & Steps / Events Timeline */}
         <div className="auto-section auto-steps-section">

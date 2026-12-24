@@ -210,6 +210,34 @@ test('disabled-gate LOCKED — ENABLED, STALE, and OFFLINE disable controls (REQ
   assert.match(offlineHtml, /data-auto-action="select"[^>]*disabled/);
 });
 
+// REQ-SAFE-49: after a run is disabled partway the robot drops selections until
+// its phase is IDLE again, so the selector must not pretend to accept one.
+test('a run the robot still holds locks the selector until IDLE', async () => {
+  let payload = autoPayload({phase: 'DRIVE'});
+  let postCount = 0;
+  const ctrl = new AutoSelectorController(
+      async (_url, init) => {
+        if (init?.method === 'POST') postCount++;
+        return jsonResponse(payload);
+      },
+      () => 200, () => {});
+  await ctrl.refresh();
+  const html = renderAutoSelectorControls(ctrl.snapshot, 1, 200);
+  assert.match(html, /LOCKED — LAST RUN/);
+  assert.match(html, /data-auto-action="select"[^>]*disabled/);
+  assert.match(html, /data-auto-action="seed"[^>]*disabled/);
+  assert.equal(await ctrl.select(2), false);
+  assert.equal(postCount, 0);
+
+  payload = autoPayload({phase: 'IDLE'});
+  await ctrl.refresh();
+  assert.match(renderAutoSelectorControls(ctrl.snapshot, 1, 200), /READY — DISABLED/);
+  // An old phase from a robot that went quiet is not evidence of a held run.
+  payload = autoPayload({phase: 'DRIVE', active_fresh: false});
+  await ctrl.refresh();
+  assert.match(renderAutoSelectorControls(ctrl.snapshot, 1, 200), /READY — DISABLED/);
+});
+
 // REQ-SAFE-49: select/step/seed POSTs update Pending #N -> Synced or Mismatch,
 // and 409/405 responses surface errors and update gate/mode cleanly.
 test('AutoSelectorController handles select, step, seed, Pending/Synced/Mismatch, and 409/405 (REQ-SAFE-49)', async () => {

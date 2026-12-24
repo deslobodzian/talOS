@@ -41,7 +41,8 @@ const on = (r: Reading) => r !== null && Number.isFinite(r.value) && r.value !==
 function fixed(r: Reading, precision: number): string {
   if (!r) return ABSENT;
   if (!Number.isFinite(r.value)) return '<span class="absent">—</span>';
-  const text = !r.labelled && !r.exact ? r.value.toFixed(precision) : r.text;
+  // toFixed keeps the sign of a value that rounds to zero ("-0.00").
+  const text = !r.labelled && !r.exact ? r.value.toFixed(precision).replace(/^-(0(?:\.0*)?)$/, '$1') : r.text;
   return esc(text) + (r.unit ? ` <span class="unit">${esc(r.unit)}</span>` : '');
 }
 
@@ -134,7 +135,7 @@ function powerWidget(s: Snapshot|null, w: Widget&{kind: 'power'}): string {
 // below the active readout; when read-only, markup is byte-for-byte unchanged.
 function routineWidget(s: Snapshot|null, c: Readonly<Record<string, string>>,
                        autoState: AutoSelectorViewState|null = null,
-                       now = 0): string {
+                       now = 0, startPoseMismatch = false): string {
   const index = read(s, c.channel);
   const interactive = isInteractiveAutoState(autoState);
   let name = index === null ? ABSENT :
@@ -149,15 +150,19 @@ function routineWidget(s: Snapshot|null, c: Readonly<Record<string, string>>,
   const phase = c.phase ? read(s, c.phase) : null;
   const phaseLabel = phase === null ? ABSENT :
       Number.isFinite(phase.value) ? esc(phase.text) : '<span class="absent">—</span>';
+  // The robot refuses to run a routine from the wrong place and stays IDLE, so
+  // the reason belongs beside the phase.
+  const refusal = startPoseMismatch ?
+      `<div class="row small auto-refusal">${tag('WRONG START POSE', 'bad')} will not run</div>` : '';
   if (!interactive) {
     return `<div class="big routine">${name}</div>` +
-        (c.phase ? `<div class="row small">phase ${phaseLabel}</div>` : '');
+        (c.phase ? `<div class="row small">phase ${phaseLabel}</div>` : '') + refusal;
   }
   const phaseText = phase !== null ? phaseLabel :
       (autoState?.response?.phase ? esc(autoState.response.phase) : ABSENT);
   const snapshotIndex = index !== null && Number.isInteger(index.value) ? index.value : null;
   return `<div class="big routine">${name}</div>` +
-      (c.phase ? `<div class="row small auto-phase">phase ${phaseText}</div>` : '') +
+      (c.phase ? `<div class="row small auto-phase">phase ${phaseText}</div>` : '') + refusal +
       renderAutoSelectorControls(autoState, snapshotIndex, now);
 }
 
@@ -350,6 +355,10 @@ function textWidget(s: Snapshot|null, w: Widget&{kind: 'text'}): string {
 
 const DASHES = ['', '6 3', '2 3', '8 3 2 3'];
 
+// The least an automatic axis spans, in the channel's unit, so sensor noise on
+// a still robot does not fill the plot.
+const MIN_AUTO_SPAN = 0.1;
+
 function graphWidget(model: DriveModel, w: Widget&{kind: 'graph'}): string {
   const s = model.latest;
   const traces = w.series.map(name => model.history(name));
@@ -364,6 +373,11 @@ function graphWidget(model: DriveModel, w: Widget&{kind: 'graph'}): string {
         }
   }
   if (!Number.isFinite(lo) || !Number.isFinite(hi)) lo = 0, hi = 1;
+  if (w.min === null && w.max === null && hi - lo < MIN_AUTO_SPAN) {
+    const middle = lo * 0.5 + hi * 0.5;
+    lo = middle - MIN_AUTO_SPAN / 2;
+    hi = middle + MIN_AUTO_SPAN / 2;
+  }
   if (hi <= lo) {
     const pad = Math.max(1, Math.abs(lo) * 1e-6);
     const nextHi = lo + pad;
@@ -445,7 +459,8 @@ export function renderWidget(w: Widget, model: DriveModel, now: number,
     case 'power': return shell(w, stale, powerWidget(s, w));
     case 'routine': {
       const interactive = isInteractiveAutoState(autoState);
-      return shell(w, stale, routineWidget(s, w.channels, autoState, now), '',
+      return shell(w, stale, routineWidget(s, w.channels, autoState, now,
+          model.alerts.active().some(a => a.channel.endsWith('/status/alert_warning_start_pose_mismatch'))), '',
                    interactive ? 'has-selector' : '');
     }
     case 'alerts': return shell(w, stale, alertsWidget(model));

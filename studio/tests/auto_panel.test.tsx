@@ -207,7 +207,7 @@ test('Auto panel is registered, Auto preset is in DEFAULT_PAGES, and config defa
 
   const autoPreset = presetByName('Auto');
   assert.ok(autoPreset);
-  assert.deepEqual(listPanelIds(buildPresetRoot(autoPreset)), ['field', 'pose3d', 'auto', 'sim_ds']);
+  assert.deepEqual(listPanelIds(buildPresetRoot(autoPreset)), ['field', 'sim_ds', 'auto']);
   assert.ok(DEFAULT_PAGES.includes('Auto'), 'Auto preset must be visible in DEFAULT_PAGES');
 });
 
@@ -326,6 +326,14 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
   assert.match(mismatchHtml, /alert_warning_start_pose_mismatch/);
   assert.match(mismatchHtml, /MISMATCH ALERT/);
   assert.match(mismatchHtml, /1\.25 m/);
+
+  // The start-pose check belongs before a run; a held run also blocks staging.
+  assert.match(simHtml, /Start-Pose Check/);
+  const heldHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({data: makeAutoResponse({phase: 'DRIVE'})})}/>);
+  assert.doesNotMatch(heldHtml, /Start-Pose Check/);
+  assert.match(heldHtml, /LOCKED — LAST RUN/);
+  assert.match(heldHtml, /staging opens when it returns to IDLE/);
 
   // 6. Recorded mode renders cleanly with RECORDED pill and zero live controls.
   const recordedHtml = renderToStaticMarkup(

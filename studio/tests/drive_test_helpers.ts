@@ -21,6 +21,7 @@ export const FIELD: FieldSize = {length_m: 10, width_m: 5};
 export const LINK_LOST = 'hw/status/alert_error_link_lost';
 export const PROTOCOL_MISMATCH = 'hw/status/alert_error_protocol_mismatch';
 export const OWNER_TIMED_OUT = 'hw/status/alert_warning_owner_timed_out';
+export const START_POSE_MISMATCH = 'autonomous/status/alert_warning_start_pose_mismatch';
 export const TELEOP_DISARMED = 'teleop/status/alert_warning_disarmed';
 export const ROUTINES = ['preload', 'none', 'shoot_only', 'taxi'];
 
@@ -51,7 +52,8 @@ export const CHANNELS: ChannelSpec[] = [
   {name: LINK_LOST, unit: '', kind: ChannelKind.Bool, alert: AlertLevel.Error},
   {name: PROTOCOL_MISMATCH, unit: '', kind: ChannelKind.Bool, alert: AlertLevel.Error},
   {name: OWNER_TIMED_OUT, unit: '', kind: ChannelKind.Bool, alert: AlertLevel.Warning},
-  {name: TELEOP_DISARMED, unit: '', kind: ChannelKind.Bool, alert: AlertLevel.Warning}
+  {name: TELEOP_DISARMED, unit: '', kind: ChannelKind.Bool, alert: AlertLevel.Warning},
+  {name: START_POSE_MISMATCH, unit: '', kind: ChannelKind.Bool, alert: AlertLevel.Warning}
 ];
 export const INDEX = new Map(CHANNELS.map((c, i) => [c.name, i]));
 export const DICTIONARY_ID = dictionaryId(CHANNELS);

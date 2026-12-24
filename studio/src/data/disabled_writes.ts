@@ -231,6 +231,33 @@ export function classifyDisabledGate(
   };
 }
 
+export interface AutoRunState {
+  active_fresh: boolean;
+  phase: string;
+}
+
+// The robot takes a routine selection or pose seed only while its autonomous
+// phase is IDLE. After a run is disabled partway it keeps that run latched (so a
+// brief disable can resume) and drops selections without an answer.
+export function autoRunHoldsSelection(run: AutoRunState|null|undefined): boolean {
+  return Boolean(run?.active_fresh) && run?.phase !== 'IDLE' && run?.phase !== 'UNKNOWN';
+}
+
+export function classifyAutoGate(
+    gate: DisabledGate|null,
+    options: {writesEnabled: boolean; offline?: boolean; run: AutoRunState|null}):
+    GatePresentation {
+  const base = classifyDisabledGate(gate, options);
+  if (!base.canWrite || !autoRunHoldsSelection(options.run)) return base;
+  return {
+    kind: 'locked',
+    label: 'LOCKED — LAST RUN',
+    detail: `Last run still held (${options.run?.phase}) until IDLE`,
+    tone: 'warn',
+    canWrite: false
+  };
+}
+
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }

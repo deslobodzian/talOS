@@ -44,10 +44,10 @@ export const PRESETS: WorkspacePreset[] = [
   },
   {
     name: 'Auto',
-    description: 'Autonomous routine selector, sim staging, 2D trajectory overlay, 3D view, and Virtual DS.',
+    description: 'Autonomous routine and its steps, the planned path against the driven one, and the Virtual DS.',
     layout: row([
-      column([panel('field'), panel('pose3d')], [11, 9]),
-      column([panel('auto'), panel('sim_ds')], [11, 9])
+      column([panel('field'), panel('sim_ds')], [11, 9]),
+      panel('auto')
     ], [13, 9])
   },
   {
