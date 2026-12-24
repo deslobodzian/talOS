@@ -1464,12 +1464,15 @@ py_library(
     name = "robot_cli_lib",
     srcs = [
         "robot_cli/__init__.py",
+        "robot_cli/auto.py",
         "robot_cli/config.py",
         "robot_cli/controls.py",
         "robot_cli/deploy.py",
+        "robot_cli/deploy_ui.py",
         "robot_cli/diagnose.py",
         "robot_cli/ops.py",
         "robot_cli/provision.py",
+        "robot_cli/systemcore.py",
         "robot_cli/transport.py",
         "robot_cli/workspace.py",
     ],
@@ -1553,6 +1556,65 @@ py_test(
         ":remote_agent_lib",
         ":robot_cli_lib",
         ":sharded_test_loader",
+        ":test_support",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# tools/robot.py pretty terminal UI and SystemCore health formatting tests (REQ-OPS-56).
+py_test(
+    name = "robot_deploy_ui_test",
+    size = "small",
+    srcs = ["robot_deploy_ui_test.py"],
+    legacy_create_init = False,
+    main = "robot_deploy_ui_test.py",
+    deps = [
+        ":robot_cli_lib",
+    ],
+)
+
+# tools/robot.py universal SystemCore + multi-host companion tests (REQ-OPS-56):
+# platform/companion deploy.toml, --config=systemcore cross-compile push,
+# SystemCore remote-agent probes, Windows SSH options, and tar-over-SSH upload.
+py_test(
+    name = "robot_systemcore_test",
+    size = "small",
+    srcs = [
+        "robot.py",
+        "robot_systemcore_test.py",
+    ],
+    data = [
+        "remote_agent.py",
+        "robot.py",
+    ],
+    legacy_create_init = False,
+    main = "robot_systemcore_test.py",
+    deps = [
+        ":remote_agent_lib",
+        ":robot_cli_lib",
+        ":test_support",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# tools/robot.py `auto` verb tests (REQ-OPS-56): workspace/config/demo mode
+# resolution, port bounds, cross-platform macOS/Linux/Windows app-browser
+# discovery, listening-line readiness gating, and clean Ctrl+C shutdown.
+py_test(
+    name = "robot_auto_test",
+    size = "small",
+    srcs = [
+        "robot.py",
+        "robot_auto_test.py",
+    ],
+    data = [
+        "robot.py",
+    ],
+    legacy_create_init = False,
+    main = "robot_auto_test.py",
+    deps = [
+        ":remote_agent_lib",
+        ":robot_cli_lib",
         ":test_support",
         "@rules_python//python/runfiles",
     ],

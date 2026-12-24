@@ -16,6 +16,12 @@ from . import common, parsers
 USER_OP_TIMEOUT_S = 60.0
 RUN_AS_USER_TIMEOUT_S = 300.0
 LIVE_HTTP_TIMEOUT_S = 1.5
+SYSTEMCORE_MRCCAN_PATH = "/dev/mrccan/enabledro"
+SYSTEMCORE_MRCLIB_CANDIDATES = (
+    "/usr/lib/libMrcLib.so",
+    "/usr/lib/aarch64-linux-gnu/libMrcLib.so",
+    "/usr/local/lib/libMrcLib.so",
+)
 
 
 def host_os() -> str:
@@ -28,6 +34,28 @@ def host_arch() -> str:
     p = common.run_cmd(["uname", "-m"])
     out = p.stdout.strip()
     return out if p.returncode == 0 and out else platform.machine()
+
+
+def systemcore_path(abs_path: str) -> str:
+    """Resolve a SystemCore OS path, honoring TALOS_SYSTEMCORE_ROOT in tests."""
+    root = os.environ.get("TALOS_SYSTEMCORE_ROOT", "")
+    if root:
+        return os.path.join(root, abs_path.lstrip("/"))
+    return abs_path
+
+
+def is_systemcore() -> bool:
+    """Return True when running on a Linux WPILib SystemCore controller."""
+    override = os.environ.get("TALOS_SYSTEMCORE_OVERRIDE", "")
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    if host_os() != "Linux":
+        return False
+    if os.path.exists(systemcore_path(SYSTEMCORE_MRCCAN_PATH)):
+        return True
+    return any(os.path.exists(systemcore_path(p)) for p in SYSTEMCORE_MRCLIB_CANDIDATES)
 
 
 def user_home_dir(user: str) -> str:

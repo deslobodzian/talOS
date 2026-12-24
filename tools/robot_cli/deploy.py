@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Any, Dict
 
-from . import config, transport, workspace
+from . import config, systemcore, transport, workspace
 
 STAGE_TOKEN_BYTES = 6
 RESTART_TIMEOUT_S = 180.0
@@ -21,23 +21,43 @@ REV_DISPLAY_LEN = 12
 SHA_DISPLAY_LEN = 16
 
 
-def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
+def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
+    cleanup = bool(getattr(args, "cleanup", False))
+    build_only = bool(getattr(args, "build_only", False))
+    yes_flag = bool(getattr(args, "yes", False))
+    explicit_sc = bool(getattr(args, "systemcore", False))
+
+    if yes_flag and not cleanup:
+        config.fail("--yes is only valid with --cleanup")
+        return 2
+    if cleanup and (build_only or args.no_restart or args.enable_boot or args.no_studio or args.target is not None):
+        config.fail("--cleanup cannot be combined with --build-only, --no-restart, --enable-boot, --no-studio, or --target")
+        return 2
+    if cleanup:
+        return systemcore.cleanup_systemcore(args, repo_dir, role=role)
+
     if args.enable_boot and args.no_restart:
         config.fail("--enable-boot loads and starts the boot service and cannot be combined with --no-restart")
         return 2
     cfg = config.resolve_config(
         repo_dir, host_override=args.host,
         target_override=args.target, no_studio=args.no_studio,
+        role=role,
     )
+    if build_only or systemcore.is_systemcore_config(cfg, explicit_flag=explicit_sc):
+        return systemcore.deploy_systemcore(args, repo_dir, role=role)
 
+    host_label = "Companion" if role == "companion" else "Main processor"
+    bundle_sec = "companion" if role == "companion" else "bundles"
+    bundle_key = "bundle" if role == "companion" else "default"
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     if not cfg["bundle"]:
         cfg["bundle"] = config.require_fact(
-            cfg, "bundles", "default", "Bazel bundle target (e.g. //main_processor:robot_bundle_studio)",
+            cfg, bundle_sec, bundle_key, "Bazel bundle target (e.g. //main_processor:robot_bundle_studio)",
             "--target", config.validate_target,
         )
 
@@ -55,15 +75,23 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
 
     target = config._ssh_target(cfg)
     local_os, local_arch = platform.system(), platform.machine()
+    declared_sc = (cfg["platform"] == "systemcore")
 
     with transport.SshSession(target, dry_run=args.dry_run) as ssh:
         if args.dry_run:
-            mode_desc = (
-                args.mode
-                if args.mode != "auto"
-                else f"auto (push if remote matches {local_os}/{local_arch}, else remote-build)"
-            )
-            config.say(config._bold("Plan:"))
+            if declared_sc and args.mode == "remote-build":
+                config.fail(
+                    "SystemCore does not support --mode remote-build; "
+                    "use --mode push (cross-compiles locally with --config=systemcore)"
+                )
+                return 1
+            if declared_sc:
+                mode_desc = "cross-compile push (--config=systemcore)"
+            elif args.mode != "auto":
+                mode_desc = args.mode
+            else:
+                mode_desc = f"auto (push if remote matches {local_os}/{local_arch} or is SystemCore, else remote-build)"
+            config.say(config._bold(f"Plan ({role}):"))
             config.say(f"  - Target: {target} (prefix {cfg['prefix']})")
             config.say(f"  - Mode: {mode_desc}, bundle: {cfg['bundle']}")
             config.say("  - Pre-flight enabled-robot safety gate (blocks build & symlink flip if enabled)")
@@ -82,13 +110,34 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             config.fail("Command Line Tools missing on target; run `./robot provision` first")
             return 1
 
-        mode = args.mode
-        if mode == "auto":
-            mode = "push" if (local_os == s0["os"] and local_arch == s0["arch"]) else "remote-build"
+        if declared_sc and not (s0["os"] == "Linux" and s0["arch"] in ("aarch64", "arm64")):
+            config.fail(
+                f"{role}.platform = 'systemcore' requires a Linux aarch64 target, "
+                f"but {target} reported {s0['os']} {s0['arch']}"
+            )
+            return 1
+        is_systemcore = declared_sc or (cfg["platform"] == "auto" and bool(s0.get("systemcore")))
 
-        config.say(config._bold("Plan:"))
-        config.say(f"  - Target: {target} ({s0['os']} {s0['arch']}, prefix {cfg['prefix']})")
-        config.say(f"  - Mode: {mode}, bundle: {cfg['bundle']}")
+        mode = args.mode
+        if is_systemcore and mode == "remote-build":
+            config.fail(
+                "SystemCore is an embedded controller and does not support --mode remote-build; "
+                "use --mode push (cross-compiles locally with --config=systemcore)"
+            )
+            return 1
+        if mode == "auto":
+            if is_systemcore or (local_os == s0["os"] and local_arch == s0["arch"]):
+                mode = "push"
+            else:
+                mode = "remote-build"
+
+        bazel_configs = ["--config=release"] + (["--config=systemcore"] if is_systemcore else [])
+        plat_tag = " [SystemCore]" if is_systemcore else ""
+        mode_tag = "push (--config=systemcore)" if (mode == "push" and is_systemcore) else mode
+
+        config.say(config._bold(f"Plan ({role}):"))
+        config.say(f"  - Target: {target} ({s0['os']} {s0['arch']}{plat_tag}, prefix {cfg['prefix']})")
+        config.say(f"  - Mode: {mode_tag}, bundle: {cfg['bundle']}")
         if not args.no_restart:
             config.say(
                 "  - [sudo] atomic enabled-robot gate + "
@@ -120,13 +169,16 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
         workspace._ensure_studio_web_built(repo_abs, siblings, no_studio=is_no_studio)
 
         if mode == "push":
-            config.say(f"building {cfg['bundle']} locally (--config=release)")
-            p = subprocess.run(["bazel", "build", "--config=release", cfg["bundle"]], cwd=repo_abs)
+            cfg_str = " ".join(bazel_configs)
+            config.say(f"building {cfg['bundle']} locally ({cfg_str})")
+            p = subprocess.run(["bazel", "build"] + bazel_configs + [cfg["bundle"]], cwd=repo_abs)
             if p.returncode != 0:
                 config.fail("local bazel build failed")
                 return 1
-            cq = subprocess.run(["bazel", "cquery", "--config=release", "--output=files", cfg["bundle"]],
-                                cwd=repo_abs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            cq = subprocess.run(
+                ["bazel", "cquery"] + bazel_configs + ["--output=files", cfg["bundle"]],
+                cwd=repo_abs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
             rel_out = cq.stdout.splitlines()[0].strip() if cq.stdout.strip() else ""
             bundle_dir = os.path.join(repo_abs, rel_out) if rel_out else ""
             if not (bundle_dir and os.path.isfile(os.path.join(bundle_dir, "run.sh"))
@@ -134,10 +186,12 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
                 config.fail(f"built target {cfg['bundle']} produced no valid bundle at {bundle_dir!r}")
                 return 1
             workspace.verify_launcher_binary(os.path.join(bundle_dir, "launcher"), s0["os"], s0["arch"])
+            if is_systemcore:
+                systemcore.verify_systemcore_bundle(bundle_dir)
             stage_rel = f".cache/talos-remote-build/stage_{secrets.token_hex(STAGE_TOKEN_BYTES)}"
             ssh.run_const(["mkdir", "-p", stage_rel], check=True)
             config.say(f"uploading bundle -> {target}:{stage_rel}")
-            ssh.rsync_cmd(["-a", "--delete", "--", bundle_dir + "/", f"{target}:{stage_rel}/"])
+            ssh.upload_dir(bundle_dir, stage_rel, chmod_u_w=is_systemcore)
             ires = ssh.call_agent("install", {
                 "prefix": cfg["prefix"],
                 "stage_rel": stage_rel,
@@ -216,3 +270,23 @@ def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
             f"revision {rev}, config_sha256 {vres.get('config_sha256', '')[:SHA_DISPLAY_LEN]} matches"
         )
         return 0
+
+
+def cmd_deploy(args: argparse.Namespace, repo_dir: str) -> int:
+    use_all = bool(getattr(args, "all_hosts", False))
+    use_companion = bool(getattr(args, "companion", False))
+    if use_all and use_companion:
+        raise ValueError("--all and --companion cannot be combined")
+    if use_all:
+        if args.host or args.target:
+            raise ValueError("--all cannot be combined with an explicit host or --target override")
+        raw, toml_path = config.load_deploy_toml(repo_dir)
+        if "companion" not in raw:
+            raise ValueError(f"--all requires a [companion] section in {toml_path}")
+        for role in config.HOST_ROLES:
+            config.say(config._bold(f"=== {role} ==="))
+            rc = _deploy_one(args, repo_dir, role)
+            if rc != 0:
+                return rc
+        return 0
+    return _deploy_one(args, repo_dir, "companion" if use_companion else "main_processor")

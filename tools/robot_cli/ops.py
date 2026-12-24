@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
-from . import config, transport, workspace
+from . import config, deploy_ui, systemcore, transport, workspace
 
 RESTART_TIMEOUT_S = 180.0
 VERIFY_TIMEOUT_S = 20
@@ -26,23 +26,67 @@ DEFAULT_THEIA_PORT = 5806
 TAILSCALE_IP_TIMEOUT_S = 1.0
 
 
-def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = config.resolve_config(repo_dir, host_override=args.host)
+def _host_role(args: argparse.Namespace) -> str:
+    return "companion" if getattr(args, "companion", False) else "main_processor"
+
+
+def _selected_roles(args: argparse.Namespace, repo_dir: str) -> List[str]:
+    use_all = bool(getattr(args, "all_hosts", False))
+    use_companion = bool(getattr(args, "companion", False))
+    if use_all and use_companion:
+        raise ValueError("--all and --companion cannot be combined")
+    if use_all:
+        if getattr(args, "host", None):
+            raise ValueError("--all cannot be combined with an explicit host override")
+        raw, toml_path = config.load_deploy_toml(repo_dir)
+        if "companion" not in raw:
+            raise ValueError(f"--all requires a [companion] section in {toml_path}")
+        return list(config.HOST_ROLES)
+    return ["companion" if use_companion else "main_processor"]
+
+
+def _status_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
+    host_label = "Companion" if role == "companion" else "Main processor"
+    is_sc_cfg = systemcore.is_systemcore_config(cfg)
+    if is_sc_cfg and "studio_port" not in cfg["raw"].get(role, {}):
+        cfg["studio_port"] = systemcore.SYSTEMCORE_DEFAULT_STUDIO_PORT
+    if is_sc_cfg:
+        cfg["address"], disc_note = systemcore.resolve_systemcore_address(
+            cfg["address"], args.host, cfg.get("team"), bool(args.dry_run)
+        )
+        if disc_note:
+            config.say(f"discover: {disc_note}")
+        if not cfg["ssh_user"] and "@" not in cfg["address"]:
+            cfg["ssh_user"] = systemcore.SYSTEMCORE_DEFAULT_USER
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)
     if args.dry_run:
         config.say(
-            f"[dry-run] would read main-processor service, live manifest, "
+            f"[dry-run] would read {host_label.lower()} service, live manifest, "
             f"protocol version, and boot-check on {target}"
         )
         return 0
-    with transport.SshSession(target) as ssh:
+    eff_user, _ = config._split_user_host(target, cfg["ssh_user"])
+    ssh_password = (
+        systemcore.resolve_ssh_password(eff_user)
+        if is_sc_cfg
+        else None
+    )
+    ssh_ctx = (
+        systemcore.open_systemcore_ssh(target)
+        if is_sc_cfg
+        else transport.SshSession(target)
+    )
+    with systemcore.ssh_askpass_env(ssh_password), ssh_ctx as ssh:
         s0 = ssh.stage0_probe()
-        config.say(f"host:     {target} ({s0['os']} {s0['arch']})")
+        sc_live = is_sc_cfg or bool(s0.get("systemcore"))
+        sc_tag = " [SystemCore]" if sc_live else ""
+        config.say(f"host:     {target} ({s0['os']} {s0['arch']}{sc_tag})")
         if s0["os"] == "Darwin" and not s0["clt_ok"]:
             config.warn("Xcode Command Line Tools missing; run `./robot provision`")
             return 1
@@ -87,20 +131,43 @@ def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
                 )
         bc = res.get("boot_check") or {}
         config.say(f"boot:     {'ok' if bc.get('ok') else 'FAIL'}")
+        if sc_live:
+            health = deploy_ui.probe_systemcore_health(
+                ssh, cfg["prefix"], str(lm.get("session_id") or "")
+            )
+            h_rows, h_notices = deploy_ui.format_health_rows(health)
+            for key, val, _tone in h_rows:
+                config.say(f"{key.lower() + ':':<10}{val}")
+            for notice in h_notices:
+                config.warn(notice)
         return 0 if bc.get("ok") else 1
 
 
-def cmd_check(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = config.resolve_config(repo_dir, host_override=args.host)
+def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
+    roles = _selected_roles(args, repo_dir)
+    rc = 0
+    for role in roles:
+        if len(roles) > 1:
+            config.say(config._bold(f"=== {role} ==="))
+        one_rc = _status_one(args, repo_dir, role)
+        if one_rc != 0:
+            rc = one_rc
+    return rc
+
+
+def _check_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
+    host_label = "Companion" if role == "companion" else "Main processor"
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)
     with transport.SshSession(target) as ssh:
         s0 = ssh.stage0_probe()
-        config.say(f"auditing {target} ({s0['os']} {s0['arch']}, read-only)")
+        sc_tag = " [SystemCore]" if s0.get("systemcore") else ""
+        config.say(f"auditing {target} ({s0['os']} {s0['arch']}{sc_tag}, read-only)")
         if s0["os"] == "Darwin" and not s0["clt_ok"]:
             config.fail("Xcode Command Line Tools missing; fix: ./robot provision")
             return 1
@@ -151,11 +218,25 @@ def cmd_check(args: argparse.Namespace, repo_dir: str) -> int:
         return 1
 
 
+def cmd_check(args: argparse.Namespace, repo_dir: str) -> int:
+    roles = _selected_roles(args, repo_dir)
+    rc = 0
+    for role in roles:
+        if len(roles) > 1:
+            config.say(config._bold(f"=== {role} ==="))
+        one_rc = _check_one(args, repo_dir, role)
+        if one_rc != 0:
+            rc = one_rc
+    return rc
+
+
 def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    role = _host_role(args)
+    host_label = "Companion" if role == "companion" else "Main processor"
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)
@@ -245,10 +326,12 @@ def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
     elif node is not None:
         tail = config.DEFAULT_LOG_TAIL_LINES
 
-    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    role = _host_role(args)
+    host_label = "Companion" if role == "companion" else "Main processor"
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)
@@ -294,10 +377,12 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
         raise ValueError(f"invalid --last count {last_n!r}: must be >= 1")
     count = 1 if latest else last_n
 
-    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    role = _host_role(args)
+    host_label = "Companion" if role == "companion" else "Main processor"
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)
@@ -342,10 +427,14 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
 
 
 def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    role = _host_role(args)
+    if bool(getattr(args, "systemcore", False)):
+        return systemcore.cleanup_systemcore(args, repo_dir, role=role)
+    host_label = "Companion" if role == "companion" else "Main processor"
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)

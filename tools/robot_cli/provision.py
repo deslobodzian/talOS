@@ -23,24 +23,32 @@ TX_ID_BYTES = 12
 
 
 def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
-    cfg = config.resolve_config(repo_dir, host_override=args.host)
+    role = "companion" if getattr(args, "companion", False) else "main_processor"
+    host_label = "Companion" if role == "companion" else "Main processor"
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
     build_host = bool(args.build_host or cfg["build_host"])
+    if build_host and cfg["platform"] == "systemcore":
+        config.fail(
+            "SystemCore does not support --build-host; "
+            "cross-compile bundles from your workstation via ./robot deploy"
+        )
+        return 1
     do_network = bool(args.network)
     if do_network and not (cfg["static_ip"] or cfg["hostname"]):
-        config.fail("--network requires an IPv4 [main_processor].address and/or hostname in deploy.toml")
+        config.fail(f"--network requires an IPv4 [{role}].address and/or hostname in deploy.toml")
         return 1
     if do_network and cfg["static_ip"]:
         config._check_local_subnet_reachable(cfg["static_ip"], cfg["mask"])
     target = config._ssh_target(cfg)
 
     plan = [
-        f"Target main processor: {target} (prefix {cfg['prefix']})",
-        "Stage 0: constant-command preflight (OS, arch, Xcode CLT, FileVault)",
+        f"Target {host_label.lower()}: {target} (prefix {cfg['prefix']})",
+        "Stage 0: constant-command preflight (OS, arch, SystemCore/macOS probes)",
     ]
     if build_host:
         plan.append("Stage 1 [user TTY, streaming]: install build toolchain via tools/setup.sh --yes")
@@ -69,10 +77,17 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
 
     with transport.SshSession(target, dry_run=False) as ssh:
         s0 = ssh.stage0_probe()
+        sc_tag = " [SystemCore]" if s0.get("systemcore") else ""
         config.say(
-            f"connected: {s0['os']} {s0['arch']}"
+            f"connected: {s0['os']} {s0['arch']}{sc_tag}"
             + (f" macOS {s0.get('macos_version', '')}" if s0["os"] == "Darwin" else "")
         )
+        if build_host and s0.get("systemcore"):
+            config.fail(
+                "SystemCore does not support --build-host; "
+                "cross-compile bundles from your workstation via ./robot deploy"
+            )
+            return 1
 
         if s0["os"] == "Darwin":
             manual_items: List[str] = []

@@ -7,12 +7,18 @@ import os
 import re
 import shutil
 import stat
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from . import common, host, parsers
 
 DEFAULT_MIN_FREE_GIB = 30
 CRITICAL_MIN_FREE_GIB = 10
+SYSTEMCORE_MIN_FREE_GIB = 4
+SYSTEMCORE_CRITICAL_FREE_GIB = 1
+SYSTEMCORE_CAN_SERVICES = (
+    "limelight_canbusprocess.service",
+    "limelight_canbusconfig.service",
+)
 MIN_MACOS_VERSION = (13, 4)
 MACOS_INTERACTIVE_UID_MIN = 500
 MACOS_INTERACTIVE_UID_MAX = 65534
@@ -79,12 +85,15 @@ def _mac_probe_platform(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, A
 
 
 def _probe_disk(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
-    min_gib = int(req.get("min_free_gib") or DEFAULT_MIN_FREE_GIB)
+    is_sc = bool(ctx.get("systemcore"))
+    default_min = SYSTEMCORE_MIN_FREE_GIB if is_sc else DEFAULT_MIN_FREE_GIB
+    crit_gib = SYSTEMCORE_CRITICAL_FREE_GIB if is_sc else CRITICAL_MIN_FREE_GIB
+    min_gib = int(req.get("min_free_gib") or default_min)
     df = common.run_cmd(["df", "-k", "/"])
     free_gib = parsers.parse_df_free_gib(df.stdout)
     if free_gib is None:
         return _item_res("disk.free_gib", "warn", "unknown", f">= {min_gib} GiB")
-    if free_gib < CRITICAL_MIN_FREE_GIB:
+    if free_gib < crit_gib:
         return _item_res("disk.free_gib", "fail", f"{free_gib} GiB", f">= {min_gib} GiB",
                          "critically low free disk space", "run: ./robot clean")
     if free_gib < min_gib:
@@ -584,15 +593,63 @@ def _mac_probe_cameras(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, An
                      detail="verify headless LaunchDaemon AVFoundation TCC after reboot (DEPLOY-1)")
 
 
-def _linux_build_ctx(req: Dict[str, Any]) -> Dict[str, Any]:
+def _linux_build_ctx(req: Dict[str, Any], is_sc: bool = False) -> Dict[str, Any]:
     return {
         "user": host.resolve_robot_user(req),
         "prefix": common.validate_prefix(req.get("prefix") or "/opt/talos"),
+        "systemcore": is_sc,
     }
 
 
 def _linux_probe_platform(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
-    return _item_res("platform.os", "ok", f"Linux {host.host_arch()}")
+    arch = host.host_arch()
+    if ctx.get("systemcore"):
+        if arch not in ("aarch64", "arm64"):
+            return _item_res("platform.os", "fail", f"Linux {arch} (SystemCore)", "Linux aarch64 (SystemCore)",
+                             "SystemCore bundles target aarch64")
+        return _item_res("platform.os", "ok", f"Linux {arch} (SystemCore)", "Linux aarch64 (SystemCore)")
+    return _item_res("platform.os", "ok", f"Linux {arch}")
+
+
+def _sc_probe_mrccan(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    path = host.systemcore_path(host.SYSTEMCORE_MRCCAN_PATH)
+    if os.path.exists(path):
+        return _item_res("systemcore.mrccan", "ok", host.SYSTEMCORE_MRCCAN_PATH)
+    return _item_res(
+        "systemcore.mrccan", "fail", "missing", host.SYSTEMCORE_MRCCAN_PATH,
+        "kernel enable gate /dev/mrccan/enabledro is absent",
+        "verify SystemCore OS image and limelight_canbusprocess.service",
+    )
+
+
+def _sc_probe_mrclib(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    for cand in host.SYSTEMCORE_MRCLIB_CANDIDATES:
+        if os.path.exists(host.systemcore_path(cand)):
+            return _item_res("systemcore.mrclib", "ok", cand)
+    return _item_res(
+        "systemcore.mrclib", "fail", "missing", "libMrcLib.so",
+        "system libMrcLib.so required by hardware_node was not found",
+        "reinstall or update the WPILib SystemCore OS image",
+    )
+
+
+def _sc_probe_can_services(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    states: List[str] = []
+    inactive: List[str] = []
+    for svc in SYSTEMCORE_CAN_SERVICES:
+        p = common.run_cmd(["systemctl", "is-active", svc])
+        st = (p.stdout or "").strip() or f"exit={p.returncode}"
+        states.append(f"{svc}={st}")
+        if p.returncode != 0 or st not in ("active", "activating"):
+            inactive.append(svc)
+    summary = ", ".join(states)
+    if not inactive:
+        return _item_res("systemcore.can_services", "ok", summary, "active")
+    return _item_res(
+        "systemcore.can_services", "warn", summary, "active",
+        "CAN bus daemon(s) not active",
+        f"check: sudo systemctl status {' '.join(inactive)}",
+    )
 
 
 def _linux_probe_account(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
@@ -652,14 +709,31 @@ LINUX_ITEMS: List[Item] = [
 ]
 
 
-def verb_probe(req: Dict[str, Any]) -> Dict[str, Any]:
+SYSTEMCORE_ITEMS: List[Item] = [
+    Item("platform.os", _linux_probe_platform, None, ""),
+    Item("systemcore.mrccan", _sc_probe_mrccan, None, ""),
+    Item("systemcore.mrclib", _sc_probe_mrclib, None, ""),
+    Item("systemcore.can_services", _sc_probe_can_services, None, ""),
+    Item("disk.free_gib", _probe_disk, None, ""),
+    Item("account.single", _linux_probe_account, None, ""),
+    Item("boot.deploy_sh", _probe_boot_check, None, ""),
+    Item("ssh.authorized_keys", _linux_probe_ssh_keys, _apply_authorized_key, ""),
+    Item("storage.prefix", _probe_storage, _apply_storage, ""),
+    Item("linux.network", _linux_unmanaged("linux.network", "configure static Ethernet via SystemCore UI/network manager"), None, ""),
+]
+
+
+def _select_platform_items(req: Dict[str, Any]) -> Tuple[str, Dict[str, Any], List[Item]]:
     sysname = host.host_os()
     if sysname == "Darwin":
-        ctx = build_macos_ctx(req)
-        items = MACOS_ITEMS
-    else:
-        ctx = _linux_build_ctx(req)
-        items = LINUX_ITEMS
+        return sysname, build_macos_ctx(req), MACOS_ITEMS
+    if host.is_systemcore():
+        return sysname, _linux_build_ctx(req, is_sc=True), SYSTEMCORE_ITEMS
+    return sysname, _linux_build_ctx(req, is_sc=False), LINUX_ITEMS
+
+
+def verb_probe(req: Dict[str, Any]) -> Dict[str, Any]:
+    sysname, ctx, items = _select_platform_items(req)
     results = [it.probe(req, ctx) for it in items]
     ok = all(r["status"] != "fail" for r in results)
     port = int(req.get("studio_port", DEFAULT_STUDIO_PORT))
@@ -667,6 +741,7 @@ def verb_probe(req: Dict[str, Any]) -> Dict[str, Any]:
         "ok": ok,
         "platform": sysname,
         "arch": host.host_arch(),
+        "systemcore": bool(ctx.get("systemcore")),
         "items": results,
         "boot_check": ctx.get("boot_check"),
         "runtime": host._service_and_live_status(ctx["prefix"], port),
@@ -674,13 +749,7 @@ def verb_probe(req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def verb_apply(req: Dict[str, Any]) -> Dict[str, Any]:
-    sysname = host.host_os()
-    if sysname == "Darwin":
-        ctx = build_macos_ctx(req)
-        items = MACOS_ITEMS
-    else:
-        ctx = _linux_build_ctx(req)
-        items = LINUX_ITEMS
+    sysname, ctx, items = _select_platform_items(req)
 
     errors: List[str] = []
     applied: List[str] = []

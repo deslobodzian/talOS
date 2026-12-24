@@ -93,8 +93,10 @@ class SshSession:
         config.validate_host(target)
         self.target = target
         self.dry_run = dry_run
+        self._use_control_master = (sys.platform != "win32")
         self._ctl_dir = tempfile.mkdtemp(prefix="talos-ssh-")
-        os.chmod(self._ctl_dir, 0o700)
+        if os.name != "nt":
+            os.chmod(self._ctl_dir, 0o700)
         self._ctl_path = os.path.join(self._ctl_dir, "ctl")
         self._opened = False
 
@@ -105,7 +107,7 @@ class SshSession:
         self.close()
 
     def close(self) -> None:
-        if self._opened and not self.dry_run:
+        if self._opened and self._use_control_master and not self.dry_run:
             self._opened = False
             try:
                 subprocess.run(
@@ -123,10 +125,13 @@ class SshSession:
             "-o", "ConnectTimeout=10",
             "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=3",
-            "-o", "ControlMaster=auto",
-            "-o", "ControlPersist=120",
-            "-o", f"ControlPath={self._ctl_path}",
         ]
+        if self._use_control_master:
+            opts.extend([
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPersist=120",
+                "-o", f"ControlPath={self._ctl_path}",
+            ])
         if batch:
             opts.extend(["-o", "BatchMode=yes"])
         return opts
@@ -155,6 +160,75 @@ class SshSession:
         if p.returncode != 0:
             raise RuntimeError(f"rsync failed (exit {p.returncode})")
 
+    def upload_dir(self, local_dir: str, remote_rel: str,
+                   timeout: float = RSYNC_TIMEOUT_S,
+                   chmod_u_w: bool = False) -> None:
+        """Upload `local_dir` to `remote_rel` using rsync, falling back to tar-over-SSH.
+
+        Supports Windows workstations and minimal SystemCore images that may
+        lack `rsync`. When `chmod_u_w` is True, ensures uploaded staging files
+        are user-writable (needed for read-only Bazel output bundles).
+        """
+        if (not config.SAFE_PATH_RE.match(remote_rel) or remote_rel.startswith("/")
+                or remote_rel.startswith("-")
+                or "/../" in ("/" + remote_rel + "/") or remote_rel in (".", "..")):
+            raise ValueError(f"invalid remote staging path {remote_rel!r}")
+        if self.dry_run:
+            config.say(f"[dry-run] upload {local_dir} -> {self.target}:{remote_rel}")
+            return
+        has_local_rsync = shutil.which("rsync") is not None
+        has_remote_rsync = (
+            has_local_rsync
+            and self.run_const(["sh", "-c", "command -v rsync >/dev/null 2>&1"]).returncode == 0
+        )
+        if has_remote_rsync:
+            rsync_args = ["-a"]
+            if chmod_u_w:
+                rsync_args.append("--chmod=u+w")
+            rsync_args.extend(["--delete", "--", local_dir + "/", f"{self.target}:{remote_rel}/"])
+            self.rsync_cmd(rsync_args, timeout=timeout)
+            return
+
+        # Streaming tar-over-SSH fallback (works with Windows bsdtar + OpenSSH
+        # and minimal Linux/SystemCore targets without rsync).
+        self._opened = True
+        extract_cmd = (
+            'rm -rf -- "$1" && mkdir -p -- "$1" && tar -xf - -C "$1"'
+            + (' && chmod -R u+w -- "$1"' if chmod_u_w else "")
+        )
+        remote_argv = ["sh", "-c", extract_cmd, "_", remote_rel]
+        ssh_cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
+        tar_proc = subprocess.Popen(
+            ["tar", "-cf", "-", "-C", local_dir, "."],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            ssh_proc = subprocess.Popen(
+                ssh_cmd,
+                stdin=tar_proc.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if tar_proc.stdout is not None:
+                tar_proc.stdout.close()
+            _, ssh_err = ssh_proc.communicate(timeout=timeout)
+            _, tar_err = tar_proc.communicate(timeout=timeout)
+            if tar_proc.returncode != 0:
+                raise RuntimeError(
+                    f"local tar archive failed (exit {tar_proc.returncode}): "
+                    f"{(tar_err or b'').decode('utf-8', 'replace').strip()}"
+                )
+            if ssh_proc.returncode != 0:
+                raise RuntimeError(
+                    f"remote tar extract over SSH failed (exit {ssh_proc.returncode}): "
+                    f"{(ssh_err or b'').decode('utf-8', 'replace').strip()}"
+                )
+        finally:
+            if tar_proc.poll() is None:
+                tar_proc.kill()
+                tar_proc.wait()
+
     def stage0_probe(self) -> Dict[str, Any]:
         """Constant-command Stage 0 probe that runs BEFORE /usr/bin/python3 exists."""
         p = self.run_const(["uname", "-s"])
@@ -178,6 +252,7 @@ class SshSession:
             "ssh_connection": ssh_conn,
             "clt_ok": True,
             "filevault": "",
+            "systemcore": False,
         }
         if os_name == "Darwin":
             sv = self.run_const(["sw_vers", "-productVersion"])
@@ -187,6 +262,13 @@ class SshSession:
             fv = self.run_const(["fdesetup", "status"])
             fv_lines = fv.stdout.decode("utf-8", "replace").splitlines()
             out["filevault"] = fv_lines[0].strip() if fv_lines else ""
+        elif os_name == "Linux":
+            sc = self.run_const([
+                "sh", "-c",
+                "test -e /dev/mrccan/enabledro -o -e /usr/lib/libMrcLib.so "
+                "-o -e /usr/lib/aarch64-linux-gnu/libMrcLib.so",
+            ])
+            out["systemcore"] = (sc.returncode == 0)
         return out
 
     def _stage_user_setup_scripts(self) -> str:

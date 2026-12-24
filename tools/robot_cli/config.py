@@ -58,12 +58,18 @@ HOSTNAME_RE = _agent_common.HOSTNAME_RE
 TARGET_RE = _agent_common.TARGET_RE
 IFACE_RE = _agent_common.IFACE_RE
 
+VALID_PLATFORMS = frozenset({"auto", "systemcore", "linux", "macos"})
+HOST_ROLES = ("main_processor", "companion")
+
+_HOST_COMMON_KEYS = {
+    "address", "ssh_user", "hostname", "prefix", "interface", "mask",
+    "router", "studio_port", "build_host", "disk_cache_max_gb", "platform",
+}
+
 ALLOWED_DEPLOY_TOML = {
     "robot": {"team"},
-    "main_processor": {
-        "address", "ssh_user", "hostname", "prefix", "interface", "mask",
-        "router", "studio_port", "build_host", "disk_cache_max_gb",
-    },
+    "main_processor": set(_HOST_COMMON_KEYS),
+    "companion": set(_HOST_COMMON_KEYS) | {"bundle", "no_studio"},
     "bundles": {"default", "no_studio"},
 }
 
@@ -111,6 +117,13 @@ def is_ipv4_literal(s: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def validate_platform(raw: Any) -> str:
+    if not isinstance(raw, str) or raw not in VALID_PLATFORMS:
+        allowed = ", ".join(sorted(VALID_PLATFORMS))
+        raise ValueError(f"invalid platform {raw!r}: must be one of {allowed}")
+    return raw
 
 
 def validate_team(team: Any) -> int:
@@ -220,10 +233,18 @@ def load_deploy_toml(repo_dir: str) -> Tuple[Dict[str, Any], str]:
 
 def resolve_config(repo_dir: str, host_override: Optional[str] = None,
                    target_override: Optional[str] = None,
-                   no_studio: bool = False) -> Dict[str, Any]:
+                   no_studio: bool = False,
+                   role: str = "main_processor") -> Dict[str, Any]:
+    if role not in HOST_ROLES:
+        raise ValueError(f"unknown host role {role!r}")
     raw, toml_path = load_deploy_toml(repo_dir)
     r_sec = raw.get("robot", {})
-    m_sec = raw.get("main_processor", {})
+    if role == "companion" and "companion" not in raw and not host_override:
+        raise ValueError(
+            f"no [companion] section in {toml_path} "
+            "(add [companion] to deploy.toml or pass an explicit host)"
+        )
+    m_sec = raw.get(role, {})
     b_sec = raw.get("bundles", {})
 
     team = validate_team(r_sec["team"]) if "team" in r_sec else None
@@ -237,11 +258,12 @@ def resolve_config(repo_dir: str, host_override: Optional[str] = None,
         try:
             validate_hostname(hostname)
         except ValueError as exc:
-            raise ValueError(f"{toml_path}: invalid main_processor.hostname {hostname!r}") from exc
+            raise ValueError(f"{toml_path}: invalid {role}.hostname {hostname!r}") from exc
     prefix = validate_prefix(str(m_sec.get("prefix") or "/opt/talos"))
     iface = str(m_sec.get("interface") or "Ethernet")
     if not IFACE_RE.match(iface) or iface.startswith("-"):
-        raise ValueError(f"{toml_path}: invalid main_processor.interface {iface!r}")
+        raise ValueError(f"{toml_path}: invalid {role}.interface {iface!r}")
+    host_platform = validate_platform(str(m_sec.get("platform") or "auto"))
 
     # No silent talOS IP defaults: static_ip and router come only from deploy.toml.
     static_ip = configured_addr if (configured_addr and is_ipv4_literal(configured_addr)) else ""
@@ -251,19 +273,28 @@ def resolve_config(repo_dir: str, host_override: Optional[str] = None,
         validate_ipv4_host(router, "router")
     studio_port = int(m_sec.get("studio_port", DEFAULT_STUDIO_PORT))
     if not (0 <= studio_port <= MAX_TCP_PORT):
-        raise ValueError(f"{toml_path}: invalid main_processor.studio_port {studio_port}")
+        raise ValueError(f"{toml_path}: invalid {role}.studio_port {studio_port}")
     build_host = bool(m_sec.get("build_host", False))
     disk_cache_max_gb = int(m_sec.get("disk_cache_max_gb", DEFAULT_DISK_CACHE_MAX_GB))
 
+    if role == "companion":
+        default_bundle = str(m_sec.get("bundle") or "")
+        no_studio_bundle = str(m_sec.get("no_studio") or "")
+    else:
+        default_bundle = str(b_sec.get("default") or "")
+        no_studio_bundle = str(b_sec.get("no_studio") or "")
     bundle = target_override or ""
     if not bundle:
-        bundle = str(b_sec.get("no_studio") or "") if no_studio else str(b_sec.get("default") or "")
+        bundle = no_studio_bundle if no_studio else default_bundle
     if bundle:
         validate_target(bundle)
 
     return {
         "toml_path": toml_path,
         "raw": raw,
+        "role": role,
+        "has_companion": "companion" in raw,
+        "platform": host_platform,
         "team": team,
         "address": address,
         "static_ip": static_ip,
@@ -277,7 +308,7 @@ def resolve_config(repo_dir: str, host_override: Optional[str] = None,
         "build_host": build_host,
         "disk_cache_max_gb": disk_cache_max_gb,
         "bundle": bundle,
-        "no_studio_bundle": str(b_sec.get("no_studio") or ""),
+        "no_studio_bundle": no_studio_bundle,
         "updated_toml": False,
     }
 

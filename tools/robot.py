@@ -15,19 +15,24 @@ Verbs:
   logs [host]        Inspect remote session logs (--node, --tail, --session)
   fetch <dest> [h]   Fetch remote session directories (--latest, --last N)
   diagnose [dir]     One-command pit triage (nodes, alerts, gaps, crash logs)
-  clean [host]       Show sizes and prune old bundles (via deploy.sh) & build caches
+  clean [host]       Show sizes and prune old bundles (or --systemcore to restore stock WPILib)
+  systemcore-cleanup Remove talOS service/artifacts from SystemCore and restore stock WPILib
   sim [args...]      Run //:sim locally (with Studio unless --headless)
   review [dir]       Open Studio review over recorded sessions (./logs or /tmp/talos_logs)
+  auto [dir]         Open the Autonomous & Spatial Path Builder locally (app window)
   controls           Print operator controls map by joystick port and check for collisions
 
 Implementation is organized into cohesive, acyclic modules under
 `tools/robot_cli/`:
 - `config.py`: formatting, validators, `deploy.toml` parsing/editing, gate/subnet helpers.
-- `transport.py`: SSH ControlMaster + stdin-framed `python3 -I` remote-agent RPC.
+- `transport.py`: SSH ControlMaster session management, OpenSSH fixed-argv quoting, tar fallback.
 - `workspace.py`: sibling deps, git clean check, Mach-O/ELF check, rsync, SSH config.
+- `deploy_ui.py`: pretty terminal UI cards, spinners, timers, and SystemCore CAN/Phoenix health formatting.
+- `systemcore.py`: WPILib SystemCore auto-discovery, cross-compile deploy, handover, and cleanup engine.
 - `provision.py`: `provision` verb.
-- `deploy.py`: `deploy` verb (main-processor push/remote-build).
+- `deploy.py`: `deploy` verb (SystemCore cross-compile push + companion push/remote-build).
 - `ops.py`: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and `review` verbs.
+- `auto.py`: `auto` verb (local `auto_builder` launcher and cross-platform app window).
 - `diagnose.py`: `diagnose` verb.
 - `controls.py`: `controls` verb (operator controls map and collision detection).
 
@@ -50,12 +55,14 @@ if not __package__:
             break
 
 from tools.robot_cli import (
+    auto as _auto,
     config as _config,
     controls as _controls,
     deploy as _deploy,
     diagnose as _diagnose,
     ops as _ops,
     provision as _provision,
+    systemcore as _systemcore,
 )
 
 
@@ -64,10 +71,12 @@ from tools.robot_cli import (
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="robot", description="Universal talOS provisioning and deployment front door")
     p.add_argument("--repo", default="", help="Robot repository root (defaults to BUILD_WORKSPACE_DIRECTORY or cwd)")
+    p.add_argument("--companion", action="store_true", default=False, help="Target [companion] host (e.g. Mac Mini vision) instead of [main_processor]")
     sub = p.add_subparsers(dest="verb", required=True)
 
     p_prov = sub.add_parser("provision", help="Harden main processor, SSH key, build host, and optional static network")
-    p_prov.add_argument("host", nargs="?", default=None, help="Override main_processor.address")
+    p_prov.add_argument("host", nargs="?", default=None, help="Override host address")
+    p_prov.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Target [companion] host from deploy.toml")
     p_prov.add_argument("--dry-run", action="store_true")
     p_prov.add_argument("--build-host", action="store_true", help="Install Bazel/C++/Python toolchain via setup.sh")
     p_prov.add_argument("--network", action="store_true", help="Apply static Ethernet IP/hostname from deploy.toml (45s rollback)")
@@ -76,25 +85,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov.add_argument("--write-ssh-config", action="store_true", help="Write ~/.ssh/config.d/talos-<host>.conf")
     p_prov.add_argument("--yes", action="store_true", help="Accept non-destructive prompts (e.g. headless CLT)")
 
-    p_dep = sub.add_parser("deploy", help="Build, gate, install, restart and verify bundle")
-    p_dep.add_argument("host", nargs="?", default=None, help="Override main_processor.address")
+    p_dep = sub.add_parser("deploy", help="Build (cross-compiling SystemCore automatically), gate, install, restart and verify bundle")
+    p_dep.add_argument("host", nargs="?", default=None, help="Override host address")
+    p_dep.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Deploy [companion] host from deploy.toml")
+    p_dep.add_argument("--all", dest="all_hosts", action="store_true", help="Deploy both [main_processor] and [companion] hosts")
+    p_dep.add_argument("--systemcore", action="store_true", help="Force WPILib SystemCore cross-compile deploy pipeline")
     p_dep.add_argument("--no-studio", action="store_true", help="Use bundles.no_studio target")
     p_dep.add_argument("--target", default=None, help="Override Bazel bundle target")
     p_dep.add_argument("--mode", choices=("auto", "push", "remote-build"), default="auto")
+    p_dep.add_argument("--build-only", action="store_true", help="Cross-compile and verify SystemCore ELF binaries without SSH")
     p_dep.add_argument("--enable-boot", action="store_true", help="Enable/update boot service via deploy.sh enable-boot")
     p_dep.add_argument("--no-restart", action="store_true", help="Install bundle without restarting service")
     p_dep.add_argument("--no-warm-up", action="store_true", help="Pass --no-warm-up to deploy.sh install")
+    p_dep.add_argument("--no-default-password", action="store_true", help="Disable WPILib SystemCore default password SSH_ASKPASS fallback")
+    p_dep.add_argument("--strict-host-key", action="store_true", help="Enforce OpenSSH known_hosts checks on SystemCore")
     p_dep.add_argument("--allow-dirty", action="store_true", help="Allow deploying from dirty working tree")
     p_dep.add_argument("--allow-unknown-enabled", action="store_true", help="Confirm restart when enabled state is unknown")
     p_dep.add_argument("--force", action="store_true", help="Override confirmed ENABLED/STALE/503/UNREACHABLE refusal")
+    p_dep.add_argument("--cleanup", "--restore-wpilib", action="store_true", dest="cleanup", help="Remove talOS from SystemCore and restore stock WPILib robot.service")
+    p_dep.add_argument("--yes", action="store_true", help="Confirm non-interactive --cleanup")
     p_dep.add_argument("--dry-run", action="store_true")
+    p_dep.add_argument("--no-color", action="store_true", help="Disable ANSI colors and animated spinners")
 
-    p_st = sub.add_parser("status", help="Inspect main processor, live session, protocol version, and boot-check")
+    p_st = sub.add_parser("status", help="Inspect main processor (or companion), live session, protocol version, and boot-check")
     p_st.add_argument("host", nargs="?", default=None)
+    p_st.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Inspect [companion] host from deploy.toml")
+    p_st.add_argument("--all", dest="all_hosts", action="store_true", help="Inspect both [main_processor] and [companion] hosts")
     p_st.add_argument("--dry-run", action="store_true")
 
     p_chk = sub.add_parser("check", help="Read-only host audit with exact fix commands")
     p_chk.add_argument("host", nargs="?", default=None)
+    p_chk.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Audit [companion] host from deploy.toml")
+    p_chk.add_argument("--all", dest="all_hosts", action="store_true", help="Audit both [main_processor] and [companion] hosts")
     p_chk.add_argument("--qualify", action="store_true", help="Also run tools/mac_qualify.sh")
     p_chk.add_argument("--radios-off", action="store_true")
     p_chk.add_argument("--cameras", action="store_true")
@@ -102,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rb = sub.add_parser("rollback", help="Safe pre-gated rollback to previous bundle + live verify")
     p_rb.add_argument("host", nargs="?", default=None)
+    p_rb.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Roll back [companion] host from deploy.toml")
     p_rb.add_argument("--no-restart", action="store_true")
     p_rb.add_argument("--no-warm-up", action="store_true")
     p_rb.add_argument("--allow-unknown-enabled", action="store_true")
@@ -110,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_logs = sub.add_parser("logs", help="List and summarize remote session logs, or inspect one node's .log")
     p_logs.add_argument("host", nargs="?", default=None)
+    p_logs.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Read logs from [companion] host")
     p_logs.add_argument("--node", default=None, help="Print <node>.log from the latest or --session session")
     p_logs.add_argument(
         "--tail",
@@ -125,6 +149,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fetch = sub.add_parser("fetch", help="Fetch remote session directories to local destination")
     p_fetch.add_argument("dest", help="Local destination directory")
     p_fetch.add_argument("host", nargs="?", default=None)
+    p_fetch.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Fetch logs from [companion] host")
     p_fetch_sel = p_fetch.add_mutually_exclusive_group()
     p_fetch_sel.add_argument("--latest", action="store_true", help="Fetch only the newest session directory")
     p_fetch_sel.add_argument("--last", type=int, default=None, metavar="N", help="Fetch only the newest N sessions")
@@ -140,8 +165,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Local session directory (or 'latest' / omit to fetch latest remote session)",
     )
-    p_diag.add_argument("--remote", action="store_true", help="Fetch the latest session from the remote main processor")
-    p_diag.add_argument("--host", default=None, help="Override main_processor.address when fetching remotely")
+    p_diag.add_argument("--remote", action="store_true", help="Fetch the latest session from the remote host")
+    p_diag.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Fetch/diagnose [companion] host")
+    p_diag.add_argument("--host", default=None, help="Override host address when fetching remotely")
     p_diag.add_argument("--dest", default=None, help="Keep fetched remote session in this directory")
     p_diag.add_argument(
         "--full",
@@ -156,11 +182,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_diag.add_argument("--dry-run", action="store_true")
 
-    p_clean = sub.add_parser("clean", help="Preview sizes and prune old bundles & build caches (never logs)")
+    p_clean = sub.add_parser("clean", help="Preview sizes and prune old bundles & build caches (or --systemcore to restore stock WPILib)")
     p_clean.add_argument("host", nargs="?", default=None)
+    p_clean.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Clean [companion] host")
+    p_clean.add_argument("--systemcore", action="store_true", help="Remove talOS from SystemCore and restore stock WPILib robot.service")
     p_clean.add_argument("--keep", type=int, default=3, help="Number of newest bundles to keep (default: 3)")
+    p_clean.add_argument("--no-default-password", action="store_true", help="Disable WPILib SystemCore default password SSH_ASKPASS fallback")
+    p_clean.add_argument("--strict-host-key", action="store_true", help="Enforce OpenSSH known_hosts checks on SystemCore")
     p_clean.add_argument("--yes", action="store_true")
     p_clean.add_argument("--dry-run", action="store_true")
+    p_clean.add_argument("--no-color", action="store_true", help="Disable ANSI colors and animated spinners")
+
+    p_sc_clean = sub.add_parser(
+        "systemcore-cleanup",
+        aliases=["cleanup-systemcore"],
+        help="Remove talOS service/artifacts from SystemCore and restore stock WPILib robot.service",
+    )
+    p_sc_clean.add_argument("host", nargs="?", default=None)
+    p_sc_clean.add_argument("--no-default-password", action="store_true", help="Disable WPILib SystemCore default password SSH_ASKPASS fallback")
+    p_sc_clean.add_argument("--strict-host-key", action="store_true", help="Enforce OpenSSH known_hosts checks on SystemCore")
+    p_sc_clean.add_argument("--yes", action="store_true")
+    p_sc_clean.add_argument("--dry-run", action="store_true")
+    p_sc_clean.add_argument("--no-color", action="store_true", help="Disable ANSI colors and animated spinners")
 
     p_sim = sub.add_parser("sim", help="Run //:sim locally (builds Studio/Theia UIs and starts bridge unless --headless)")
     p_sim.add_argument("--headless", action="store_true", help="Omit --start-studio-bridge and skip Studio/Theia UI builds")
@@ -170,6 +213,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev = sub.add_parser("review", help="Open Studio review over recorded session logs")
     p_rev.add_argument("dir", nargs="?", default=None, help="Session log library directory (default: ./logs or /tmp/talos_logs)")
     p_rev.add_argument("--port", type=int, default=None, help="HTTP port for studio_review (default: 5805)")
+
+    p_auto = sub.add_parser("auto", help="Open the Autonomous & Spatial Path Builder locally (app window by default)")
+    p_auto.add_argument("dir", nargs="?", default=None, help="Robot workspace directory containing robot.toml (defaults to current repo)")
+    p_auto.add_argument("--config", default=None, help="Explicit path to robot.toml (overrides workspace discovery)")
+    p_auto.add_argument("--demo", action="store_true", help="Start in read-only demo workspace mode (no robot.toml required)")
+    p_auto.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"Loopback HTTP port for auto_builder (default: {_auto.DEFAULT_AUTO_PORT}; 0 = ephemeral)",
+    )
+    p_auto_open = p_auto.add_mutually_exclusive_group()
+    p_auto_open.add_argument(
+        "--browser",
+        action="store_true",
+        help="Open in the default web browser tab instead of a standalone app window",
+    )
+    p_auto_open.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Start the local server without opening a browser or app window",
+    )
 
     p_ctrl = sub.add_parser("controls", help="Print operator controls map grouped by joystick port and detect collisions")
     p_ctrl.add_argument("--config", default=None, help="Path to robot.toml (defaults to deploy.toml bundle or workspace discovery)")
@@ -186,6 +251,9 @@ def _parse_args(parser: argparse.ArgumentParser, argv: Optional[List[str]]) -> a
             idx += 2
             continue
         if tok.startswith("--repo="):
+            idx += 1
+            continue
+        if tok == "--companion":
             idx += 1
             continue
         break
@@ -225,8 +293,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "fetch": _ops.cmd_fetch,
         "diagnose": _diagnose.cmd_diagnose,
         "clean": _ops.cmd_clean,
+        "systemcore-cleanup": _systemcore.cleanup_systemcore,
+        "cleanup-systemcore": _systemcore.cleanup_systemcore,
         "sim": _ops.cmd_sim,
         "review": _ops.cmd_review,
+        "auto": _auto.cmd_auto,
         "controls": _controls.cmd_controls,
     }
     try:

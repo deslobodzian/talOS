@@ -492,6 +492,8 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
     host_override = args.host
     local_target: Optional[str] = None
 
+    role = "companion" if getattr(args, "companion", False) else "main_processor"
+    host_label = "Companion" if role == "companion" else "Main processor"
     if use_remote:
         if host_override is None and raw_session and raw_session != "latest":
             host_override = raw_session
@@ -502,7 +504,7 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
         if raw_session == "latest" and os.path.isdir(latest_local):
             local_target = latest_local
         else:
-            cfg_probe = config.resolve_config(repo_dir)
+            cfg_probe = config.resolve_config(repo_dir, role=role)
             if cfg_probe["address"]:
                 use_remote = True
             else:
@@ -515,7 +517,7 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
                     local_target = DEFAULT_LOCAL_LOG_DIR
                 else:
                     raise ValueError(
-                        "no session directory given, no [main_processor].address in deploy.toml, "
+                        f"no session directory given, no [{role}].address in deploy.toml, "
                         f"and no local sessions in ./latest, $TALOS_LOG_DIR, or {DEFAULT_LOCAL_LOG_DIR}; "
                         "pass a local session dir or `--remote --host <host>`"
                     )
@@ -532,10 +534,10 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
             return 0
         return _print_triage_report(session_dir, repo_abs, siblings, tail_lines)
 
-    cfg = config.resolve_config(repo_dir, host_override=host_override)
+    cfg = config.resolve_config(repo_dir, host_override=host_override, role=role)
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
-            cfg, "main_processor", "address", "Main processor IP or SSH host",
+            cfg, role, "address", f"{host_label} IP or SSH host",
             "--host", config.validate_host,
         )
     target = config._ssh_target(cfg)

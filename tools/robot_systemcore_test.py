@@ -1,0 +1,455 @@
+"""Unit and integration tests for universal SystemCore + companion support (REQ-OPS-56).
+
+Verifies:
+- `deploy.toml` `[main_processor].platform` validation and optional `[companion]`
+  section parsing/resolution (`--companion` and `--all`).
+- SystemCore auto-detection (`stage0_probe`), automatic local cross-compile +
+  push with `--config=release --config=systemcore` and `AARCH64` ELF check, and
+  fail-closed refusal of `--mode remote-build` / `--build-host` on SystemCore.
+- SystemCore remote-agent probes (`systemcore.mrccan`, `systemcore.mrclib`,
+  `systemcore.can_services`, embedded 4 GiB / 1 GiB disk thresholds) while
+  keeping generic Linux probes unchanged.
+- Windows-safe `SshSession` options (no Unix `ControlMaster` sockets on `win32`)
+  and streaming `tar`-over-SSH upload fallback when `rsync` is unavailable.
+- Python 3.9 AST compliance across every modified CLI and remote_agent module.
+"""
+
+import ast
+import io
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from python.runfiles import runfiles
+from tools import remote_agent as ra_mod, robot as robot_main
+from tools.remote_agent_lib import (
+    host as ra_host,
+    items as ra_items,
+)
+from tools.robot_cli import (
+    config as robot_config,
+    deploy as robot_deploy,
+    ops as robot_ops,
+    systemcore as robot_systemcore,
+    transport as robot_transport,
+)
+from tools.test_support import ScratchGitRepo, write_tree
+
+
+def _elf_aarch64():
+    return b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + struct.pack("<H", 183) + b"\x00" * 44
+
+
+class RobotSystemCoreTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rf = runfiles.Create()
+        cls.robot_py = rf.Rlocation("_main/tools/robot.py")
+        cls.agent_py = rf.Rlocation("_main/tools/remote_agent.py")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+
+    def _make_dual_host_repo(self, *, main_platform="systemcore", with_companion=True):
+        toml_lines = [
+            "[robot]\n",
+            "team = 1234\n\n",
+            "[main_processor]\n",
+            'address = "10.12.34.2"\n',
+            'ssh_user = "systemcore"\n',
+            f'platform = "{main_platform}"\n',
+            "studio_port = 5800\n\n",
+            "[bundles]\n",
+            'default = "//main_processor:robot_bundle"\n',
+            'no_studio = "//main_processor:robot_bundle_no_studio"\n',
+        ]
+        if with_companion:
+            toml_lines += [
+                "\n[companion]\n",
+                'address = "10.12.34.11"\n',
+                'ssh_user = "vision"\n',
+                'platform = "macos"\n',
+                "studio_port = 5800\n",
+                'bundle = "//vision:vision_bundle"\n',
+                'no_studio = "//vision:vision_bundle_no_studio"\n',
+            ]
+        files = {
+            ".gitignore": "bazel-*\n",
+            "MODULE.bazel": 'module(name = "sc_robot")\n',
+            "deploy.toml": "".join(toml_lines),
+        }
+        scratch = ScratchGitRepo(files)
+        self.addCleanup(scratch.close)
+        return os.path.realpath(str(scratch.path))
+
+    # REQ-OPS-56: all robot_cli and remote_agent_lib modules parse under Python 3.9.
+    def test_python_3_9_syntax_and_standalone_bundle(self):
+        for root_file, subdir in ((self.robot_py, "robot_cli"), (self.agent_py, "remote_agent_lib")):
+            with open(root_file, encoding="utf-8") as fh:
+                ast.parse(fh.read(), filename=root_file, feature_version=(3, 9))
+            pkg_dir = os.path.join(os.path.dirname(os.path.realpath(root_file)), subdir)
+            for fn in sorted(os.listdir(pkg_dir)):
+                if fn.endswith(".py"):
+                    p = os.path.join(pkg_dir, fn)
+                    with open(p, encoding="utf-8") as fh:
+                        ast.parse(fh.read(), filename=p, feature_version=(3, 9))
+        standalone = ra_mod.build_standalone_source()
+        ast.parse(standalone, filename="<standalone_remote_agent>", feature_version=(3, 9))
+        self.assertIn("SYSTEMCORE_ITEMS", standalone)
+
+    # REQ-OPS-56: deploy.toml parses platform and [companion] and rejects invalid values.
+    def test_deploy_toml_platform_and_companion_resolution(self):
+        repo = self._make_dual_host_repo()
+        main_cfg = robot_config.resolve_config(repo, role="main_processor")
+        self.assertEqual(main_cfg["role"], "main_processor")
+        self.assertEqual(main_cfg["platform"], "systemcore")
+        self.assertEqual(main_cfg["address"], "10.12.34.2")
+        self.assertEqual(main_cfg["bundle"], "//main_processor:robot_bundle")
+        self.assertTrue(main_cfg["has_companion"])
+
+        comp_cfg = robot_config.resolve_config(repo, role="companion")
+        self.assertEqual(comp_cfg["role"], "companion")
+        self.assertEqual(comp_cfg["platform"], "macos")
+        self.assertEqual(comp_cfg["address"], "10.12.34.11")
+        self.assertEqual(comp_cfg["ssh_user"], "vision")
+        self.assertEqual(comp_cfg["bundle"], "//vision:vision_bundle")
+
+        comp_ns = robot_config.resolve_config(repo, role="companion", no_studio=True)
+        self.assertEqual(comp_ns["bundle"], "//vision:vision_bundle_no_studio")
+
+        # Missing [companion] fails closed when role='companion'.
+        repo_single = self._make_dual_host_repo(with_companion=False)
+        with self.assertRaises(ValueError):
+            robot_config.resolve_config(repo_single, role="companion")
+
+        # Unknown platform fails closed.
+        bad_repo = tempfile.mkdtemp(dir=self.tmp, prefix="bad_plat_")
+        write_tree(bad_repo, {"deploy.toml": '[main_processor]\nplatform = "roborio"\n'})
+        with self.assertRaises(ValueError):
+            robot_config.resolve_config(bad_repo)
+
+    # REQ-OPS-56: SystemCore auto mode cross-compiles locally with --config=systemcore and pushes ELF aarch64.
+    def test_deploy_systemcore_cross_compile_push_and_refusals(self):
+        repo = self._make_dual_host_repo(main_platform="auto", with_companion=False)
+        bazel_calls = []
+        upload_calls = []
+        agent_calls = []
+
+        real_subproc_run = subprocess.run
+
+        def fake_bazel(cmd, cwd=None, **kw):
+            if cmd and cmd[0] != "bazel":
+                return real_subproc_run(cmd, cwd=cwd, **kw)
+            bazel_calls.append(list(cmd))
+            out_dir = os.path.join(cwd, "bazel-bin", "main_processor", "robot_bundle")
+            if cmd[:2] == ["bazel", "build"]:
+                os.makedirs(os.path.join(out_dir, "bin"), exist_ok=True)
+                with open(os.path.join(out_dir, "run.sh"), "w", encoding="utf-8") as fh:
+                    fh.write("#!/usr/bin/env bash\nexit 0\n")
+                with open(os.path.join(out_dir, "launcher"), "wb") as fh:
+                    fh.write(_elf_aarch64())
+                with open(os.path.join(out_dir, "bin", "hardware_node"), "wb") as fh:
+                    fh.write(_elf_aarch64())
+                with open(os.path.join(out_dir, "bundle_manifest.toml"), "w", encoding="utf-8") as fh:
+                    fh.write('bundle_version = 1\nconfig_sha256 = "aaaa"\n')
+                return subprocess.CompletedProcess(cmd, 0)
+            if cmd[:2] == ["bazel", "cquery"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="bazel-bin/main_processor/robot_bundle\n", stderr="")
+            raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+        class _FakeSsh:
+            def __init__(self, target, dry_run=False):
+                self.target = target
+                self.dry_run = dry_run
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return None
+
+            def stage0_probe(self):
+                return {
+                    "os": "Linux",
+                    "arch": "aarch64",
+                    "home": "/home/systemcore",
+                    "ssh_connection": "",
+                    "clt_ok": True,
+                    "filevault": "",
+                    "systemcore": True,
+                }
+
+            def run_const(self, argv, **_kw):
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            def upload_dir(self, local_dir, remote_rel, **_kw):
+                upload_calls.append((self.target, local_dir, remote_rel))
+
+            def call_agent(self, verb, req, use_sudo=False, **_kw):
+                agent_calls.append((verb, use_sudo, req))
+                if verb == "gate-and-restart" and req.get("action") == "none":
+                    return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "DISABLED"}}
+                if verb == "install":
+                    return {"ok": True}
+                if verb == "gate-and-restart":
+                    return {"ok": True, "action_taken": "restarted"}
+                if verb == "verify-session":
+                    return {
+                        "ok": True,
+                        "bundle": "2026-12-23",
+                        "session_id": "s1",
+                        "git_revision": "abcdef123456",
+                        "config_sha256": "a" * 64,
+                    }
+                raise AssertionError(f"unexpected agent verb: {verb}")
+
+        out = io.StringIO()
+        with mock.patch.object(robot_systemcore, "open_systemcore_ssh", side_effect=lambda t, **_kw: _FakeSsh(t)), \
+             mock.patch.object(robot_systemcore.subprocess, "run", side_effect=fake_bazel), \
+             mock.patch.object(robot_systemcore.deploy_ui, "probe_systemcore_health", return_value={
+                 "can": [{"name": "can_s2", "fd": True, "state": "ERROR-ACTIVE", "bitrate": 1000000, "dbitrate": 10000000, "errors": 0}],
+                 "phoenix": {"total": 13, "pro": 13, "fd": 13, "unlicensed": []},
+                 "hardware_log": {"error_count": 0, "samples": []},
+             }), \
+             mock.patch.object(sys, "stdout", out):
+            rc = robot_main.main(["--repo", repo, "deploy", "--no-color"])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(
+            bazel_calls,
+            [
+                ["bazel", "build", "--config=release", "--config=systemcore", "//main_processor:robot_bundle"],
+                ["bazel", "cquery", "--config=release", "--config=systemcore", "--output=files", "//main_processor:robot_bundle"],
+            ],
+        )
+        self.assertEqual(len(upload_calls), 1)
+        self.assertEqual(upload_calls[0][0], "systemcore@10.12.34.2")
+        rendered = out.getvalue()
+        self.assertIn("talOS SystemCore Deploy", rendered)
+        self.assertIn("SystemCore deployed and verified", rendered)
+        self.assertIn("can_s2 (CAN FD 1M/10M, ERROR-ACTIVE, 0 err)", rendered)
+        self.assertIn("13/13 Pro licensed, 13/13 CAN FD", rendered)
+
+        # --mode remote-build on SystemCore fails closed without touching Bazel.
+        bazel_calls.clear()
+        err = io.StringIO()
+        with mock.patch.object(robot_systemcore, "open_systemcore_ssh", side_effect=lambda t, **_kw: _FakeSsh(t)), \
+             mock.patch.object(robot_systemcore.subprocess, "run", side_effect=fake_bazel), \
+             mock.patch.object(sys, "stderr", err):
+            rc_rb = robot_main.main(["--repo", repo, "deploy", "--mode", "remote-build", "--no-color"])
+        self.assertEqual(rc_rb, 1)
+        self.assertEqual(bazel_calls, [])
+        self.assertIn("remote-build", err.getvalue())
+
+        # --build-host on SystemCore provision fails closed.
+        err_p = io.StringIO()
+        with mock.patch.object(robot_deploy.transport, "SshSession", _FakeSsh), \
+             mock.patch.object(sys, "stderr", err_p):
+            rc_p = robot_main.main(["--repo", repo, "provision", "--build-host", "--dry-run"])
+        self.assertEqual(rc_p, 0)  # platform="auto" dry-run hasn't probed yet
+        repo_sc = self._make_dual_host_repo(main_platform="systemcore", with_companion=False)
+        err_p2 = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_p2):
+            rc_p2 = robot_main.main(["--repo", repo_sc, "provision", "--build-host", "--dry-run"])
+        self.assertEqual(rc_p2, 1)
+        self.assertIn("--build-host", err_p2.getvalue())
+
+    # REQ-OPS-56: --companion and --all route status/deploy across SystemCore + companion hosts.
+    def test_multi_host_companion_and_all_routing(self):
+        repo = self._make_dual_host_repo()
+        # Both `./robot --companion status --dry-run` and `./robot status --companion --dry-run` work.
+        for argv in (
+            ["--repo", repo, "--companion", "status", "--dry-run"],
+            ["--repo", repo, "status", "--companion", "--dry-run"],
+        ):
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                rc = robot_main.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertIn("vision@10.12.34.11", out.getvalue())
+            self.assertNotIn("10.12.34.2", out.getvalue())
+
+        # `--all` visits main_processor (pretty SystemCore card) then companion.
+        out_all = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_all):
+            rc_all = robot_main.main(["--repo", repo, "deploy", "--all", "--dry-run", "--no-color"])
+        self.assertEqual(rc_all, 0)
+        text = out_all.getvalue()
+        self.assertIn("=== main_processor ===", text)
+        self.assertIn("talOS SystemCore Deploy", text)
+        self.assertIn("--config=systemcore", text)
+        self.assertIn("=== companion ===", text)
+        self.assertIn("vision@10.12.34.11", text)
+        self.assertIn("//vision:vision_bundle", text)
+
+        # `--all` and `--companion` cannot be combined.
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            rc_bad = robot_main.main(["--repo", repo, "status", "--all", "--companion", "--dry-run"])
+        self.assertEqual(rc_bad, 1)
+
+    # REQ-OPS-56: SystemCore remote-agent probes verify mrccan, mrclib, CAN services, and embedded disk bounds.
+    def test_remote_agent_systemcore_probes(self):
+        sc_root = tempfile.mkdtemp(dir=self.tmp, prefix="sc_root_")
+        prefix = os.path.join(self.tmp, "opt_talos")
+        home_dir = os.path.join(self.tmp, "home_sc")
+        write_tree(sc_root, {
+            "dev/mrccan/enabledro": "0\n",
+            "usr/lib/aarch64-linux-gnu/libMrcLib.so": "ELF\n",
+        })
+        write_tree(home_dir, {".ssh/authorized_keys": "ssh-ed25519 AAAA sc@pit\n"})
+        write_tree(prefix, {"bundles/.keep": "", "logs/.keep": ""})
+
+        def fake_run_cmd(argv, **_kw):
+            if argv[:2] == ["uname", "-s"]:
+                return subprocess.CompletedProcess(argv, 0, "Linux\n", "")
+            if argv[:2] == ["uname", "-m"]:
+                return subprocess.CompletedProcess(argv, 0, "aarch64\n", "")
+            if argv[:2] == ["df", "-k"]:
+                # 5 GiB free: passes SystemCore (>= 4 GiB) though it would fail Mac Mini (< 10 GiB).
+                kib = 5 * 1024 * 1024
+                return subprocess.CompletedProcess(
+                    argv, 0, f"Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/mmcblk0p2 16777216 11534336 {kib} 69% /\n", ""
+                )
+            if argv[:2] == ["systemctl", "is-active"]:
+                return subprocess.CompletedProcess(argv, 0, "active\n", "")
+            if argv[:2] == ["systemctl", "show"]:
+                return subprocess.CompletedProcess(argv, 0, "LoadState=loaded\nActiveState=active\nMainPID=123\n", "")
+            if argv[:2] == ["id", "-u"]:
+                return subprocess.CompletedProcess(argv, 0, "1000\n", "")
+            if argv[:2] == ["bash", "/fake/deploy.sh"]:
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "checks": []}), "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        env_patch = {
+            "TALOS_SYSTEMCORE_ROOT": sc_root,
+            "TALOS_HOME_OVERRIDE": home_dir,
+            "TALOS_CURRENT_USER_OVERRIDE": "systemcore",
+        }
+        with mock.patch.dict(os.environ, env_patch, clear=False), \
+             mock.patch.object(ra_items.common, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(ra_host.common, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(ra_items.os.path, "isfile", side_effect=lambda p: True if p == "/fake/deploy.sh" else os.path.exists(p)):
+            res = ra_items.verb_probe({
+                "prefix": prefix,
+                "user": "systemcore",
+                "studio_port": 0,
+                "deploy_sh": "/fake/deploy.sh",
+            })
+        self.assertTrue(res["systemcore"])
+        by_id = {it["id"]: it for it in res["items"]}
+        self.assertEqual(by_id["platform.os"]["status"], "ok")
+        self.assertIn("SystemCore", by_id["platform.os"]["actual"])
+        self.assertEqual(by_id["systemcore.mrccan"]["status"], "ok")
+        self.assertEqual(by_id["systemcore.mrclib"]["status"], "ok")
+        self.assertEqual(by_id["systemcore.can_services"]["status"], "ok")
+        self.assertEqual(by_id["disk.free_gib"]["status"], "ok")
+        self.assertEqual(by_id["disk.free_gib"]["expected"], ">= 4 GiB")
+
+        # Missing /dev/mrccan/enabledro fails systemcore.mrccan.
+        os.remove(os.path.join(sc_root, "dev", "mrccan", "enabledro"))
+        with mock.patch.dict(os.environ, env_patch, clear=False), \
+             mock.patch.object(ra_items.common, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(ra_host.common, "run_cmd", side_effect=fake_run_cmd), \
+             mock.patch.object(ra_items.os.path, "isfile", side_effect=lambda p: True if p == "/fake/deploy.sh" else os.path.exists(p)):
+            res_missing = ra_items.verb_probe({
+                "prefix": prefix,
+                "user": "systemcore",
+                "studio_port": 0,
+                "deploy_sh": "/fake/deploy.sh",
+            })
+        by_id_missing = {it["id"]: it for it in res_missing["items"]}
+        self.assertEqual(by_id_missing["systemcore.mrccan"]["status"], "fail")
+
+    # REQ-OPS-56: Windows SshSession omits Unix ControlMaster opts and upload_dir falls back to tar-over-SSH.
+    def test_windows_ssh_opts_and_tar_upload_fallback(self):
+        with mock.patch.object(robot_transport.sys, "platform", "win32"):
+            with robot_transport.SshSession("systemcore@10.12.34.2", dry_run=True) as sess:
+                opts = sess.ssh_opts()
+                self.assertFalse(any("ControlMaster" in o or "ControlPath" in o for o in opts))
+
+        src_dir = tempfile.mkdtemp(dir=self.tmp, prefix="bundle_src_")
+        write_tree(src_dir, {"run.sh": "#!/bin/sh\nexit 0\n"})
+        popen_cmds = []
+
+        class _StubTarProc:
+            def __init__(self, cmd, **_kw):
+                popen_cmds.append(list(cmd))
+                self.stdout = io.BytesIO(b"tar-stream")
+                self.returncode = 0
+
+            def communicate(self, timeout=None):
+                del timeout
+                return (b"", b"")
+
+            def poll(self):
+                return 0
+
+            def kill(self):
+                pass
+
+            def wait(self):
+                return 0
+
+        with robot_transport.SshSession("systemcore@10.12.34.2", dry_run=False) as sess:
+            with mock.patch.object(robot_transport.shutil, "which", return_value=None), \
+                 mock.patch.object(robot_transport.subprocess, "Popen", side_effect=_StubTarProc):
+                sess.upload_dir(src_dir, ".cache/talos-remote-build/stage_abc")
+        self.assertEqual(len(popen_cmds), 2)
+        self.assertEqual(popen_cmds[0][:3], ["tar", "-cf", "-"])
+        self.assertEqual(popen_cmds[1][0], "ssh")
+        self.assertIn("tar -xf -", popen_cmds[1][-1])
+
+    # REQ-OPS-56: SystemCore auto-discovery, --build-only, systemcore-cleanup, and clean --systemcore.
+    def test_systemcore_discovery_build_only_and_cleanup_verbs(self):
+        self.assertEqual(
+            robot_systemcore.systemcore_discovery_candidates(1234),
+            ["robot.local", "10.12.34.2", "172.27.0.1", "172.26.0.1"],
+        )
+        addr, note = robot_systemcore.resolve_systemcore_address(
+            "robot.local", None, 1234, dry_run=False,
+            probe_fn=lambda h, _t: h == "10.12.34.2",
+        )
+        self.assertEqual(addr, "10.12.34.2")
+        self.assertIn("discovered SystemCore at 10.12.34.2", note or "")
+
+        repo = self._make_dual_host_repo(main_platform="systemcore", with_companion=False)
+        out_bo = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_bo):
+            rc_bo = robot_main.main(["--repo", repo, "deploy", "--build-only", "--dry-run", "--no-color"])
+        self.assertEqual(rc_bo, 0)
+        self.assertIn("SystemCore build-only", out_bo.getvalue())
+        self.assertIn("--config=systemcore", out_bo.getvalue())
+
+        for argv in (
+            ["--repo", repo, "systemcore-cleanup", "--dry-run", "--no-color"],
+            ["--repo", repo, "clean", "--systemcore", "--dry-run", "--no-color"],
+            ["--repo", repo, "deploy", "--cleanup", "--dry-run", "--no-color"],
+        ):
+            out_cl = io.StringIO()
+            with mock.patch.object(sys, "stdout", out_cl):
+                rc_cl = robot_main.main(argv)
+            self.assertEqual(rc_cl, 0, argv)
+            self.assertIn("SystemCore Cleanup & WPILib Restore", out_cl.getvalue())
+
+        # Verify bundle ELF checker rejects non-aarch64 binaries.
+        bad_bundle = tempfile.mkdtemp(dir=self.tmp, prefix="bad_elf_")
+        write_tree(bad_bundle, {
+            "run.sh": "#!/bin/sh\nexit 0\n",
+            "bundle_manifest.toml": "bundle_version = 1\n",
+        })
+        with open(os.path.join(bad_bundle, "launcher"), "wb") as fh:
+            fh.write(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)  # Mach-O, not ELF
+        with self.assertRaisesRegex(RuntimeError, "not a Linux ELF"):
+            robot_systemcore.verify_systemcore_bundle(bad_bundle)
+
+
+if __name__ == "__main__":
+    unittest.main()

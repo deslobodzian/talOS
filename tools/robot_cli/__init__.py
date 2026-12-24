@@ -12,10 +12,12 @@ Modules (acyclic bottom-up dependency order):
   workspace rsync.
 - provision: `provision` verb (Stage 0 CLT preflight, build-host setup,
   hardening apply, offline `--nofetch` proof, transactional static Ethernet).
-- deploy: `deploy` verb (main-processor push/remote-build with pre-flight,
-  post-build, and atomic in-sudo enabled-robot gates).
+- deploy: `deploy` verb (SystemCore cross-compile push + companion push/remote-build).
+- deploy_ui: pretty terminal UI cards, spinners, timers, and SystemCore health formatting.
+- systemcore: WPILib SystemCore auto-discovery, ELF check, handover, deploy, and cleanup.
 - ops: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and
   `review` verbs.
+- auto: `auto` verb (local `auto_builder` launcher and cross-platform app window).
 - diagnose: `diagnose` verb (1-command pit triage over fetched or local sessions).
 - controls: `controls` verb (operator controls map by port and collision check).
 
