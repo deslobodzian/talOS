@@ -6,7 +6,7 @@
 // assignment, and 6-state damped constant-velocity Joseph-form Kalman filtering
 // (//frc/perception/world_tracker:world_tracker).
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <array>
 #include <cstddef>
 #include <cstdint>

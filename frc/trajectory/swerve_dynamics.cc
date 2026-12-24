@@ -1,6 +1,7 @@
 #include "frc/trajectory/swerve_dynamics.h"
 
-#include <Eigen/Dense>
+#include <Eigen/Cholesky>
+#include <Eigen/Core>
 #include <algorithm>
 #include <array>
 #include <cmath>

@@ -1,10 +1,21 @@
-# toml++ build shim for the http_archive in MODULE.bazel: the single-header
-# library, consumed as @tomlplusplus//:toml++ with `#include "toml.hpp"`.
+# toml++ build shim for the http_archive in MODULE.bazel: compiled once into
+# a static library (TOML_HEADER_ONLY=0) from the patched single-header toml.hpp
+# so downstream TUs skip parsing and optimizing 7,500+ lines of parser and
+# formatter implementation. Consumed as @tomlplusplus//:toml++ with
+# `#include "toml.hpp"`.
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
+genrule(
+    name = "toml_impl_cc",
+    outs = ["toml_impl.cc"],
+    cmd = "printf '#define TOML_IMPLEMENTATION\\n#include \"toml.hpp\"\\n' > $@",
+)
+
 cc_library(
     name = "toml++",
+    srcs = [":toml_impl_cc"],
     hdrs = ["toml.hpp"],
+    defines = ["TOML_HEADER_ONLY=0"],
 )

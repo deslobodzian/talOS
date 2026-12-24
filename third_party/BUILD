@@ -1,3 +1,5 @@
+load("//third_party:flatc.bzl", "flatc_binary")
+
 # Marks third_party as a package so http_archive build_file labels like
 # //third_party:eigen.BUILD.bazel resolve. Third-party shims only; no
 # first-party code here.
@@ -18,4 +20,36 @@ exports_files([
 alias(
     name = "tomlplusplus",
     actual = "@tomlplusplus//:toml++",
+)
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+flatc_binary(
+    name = "flatc_linux_x86_64",
+    src = "@flatc_linux_x86_64//:flatc",
+    visibility = ["//visibility:private"],
+)
+
+flatc_binary(
+    name = "flatc_macos",
+    src = "@flatc_macos//:flatc",
+    visibility = ["//visibility:private"],
+)
+
+# Host FlatBuffers compiler (25.9.23): prebuilt binary on Linux x86_64 and
+# macOS (universal arm64/x86_64), source fallback on other hosts.
+alias(
+    name = "flatc",
+    actual = select({
+        ":linux_x86_64": ":flatc_linux_x86_64",
+        "@platforms//os:macos": ":flatc_macos",
+        "//conditions:default": "@flatbuffers//:flatc",
+    }),
 )

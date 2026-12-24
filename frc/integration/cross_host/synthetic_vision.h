@@ -9,7 +9,7 @@
 // (world::ObjectDetectionFrame) at the configured tick rate with zero heap
 // allocations in update() (REQ-RT-06).
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstdint>
 
 #include "drivetrain/drive_message_generated.h"

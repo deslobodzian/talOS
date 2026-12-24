@@ -11,7 +11,7 @@
 // - Camera optical frame: +X forward, +Y left, +Z up.
 // - Image pixels: top-left (0, 0), +u right, +v down.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstddef>
 #include <cstdint>
 #include <optional>

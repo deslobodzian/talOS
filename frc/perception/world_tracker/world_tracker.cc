@@ -1,5 +1,7 @@
 #include "frc/perception/world_tracker/world_tracker.h"
 
+#include <Eigen/Cholesky>
+#include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
 #include <limits>

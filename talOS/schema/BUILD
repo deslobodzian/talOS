@@ -154,8 +154,8 @@ genrule(
         for t in _REFLECTION_TYPES
         for ext in ("py", "pyi")
     ],
-    cmd = "$(execpath @flatbuffers//:flatc) -p --python-typing -o $(RULEDIR) $(SRCS)",
-    tools = ["@flatbuffers//:flatc"],
+    cmd = "$(execpath //third_party:flatc) -p --python-typing -o $(RULEDIR) $(SRCS)",
+    tools = ["//third_party:flatc"],
     visibility = ["//visibility:private"],
 )
 
@@ -217,9 +217,9 @@ genrule(
     outs = ["variants/%s.bfbs" % v for v in _VARIANTS],
     cmd = "tmp=$$(mktemp -d) && trap 'rm -rf $$tmp' EXIT && " +
           "mkdir $$tmp/variants && cp $(SRCS) $$tmp/variants && " +
-          "$(execpath @flatbuffers//:flatc) --binary --schema " +
+          "$(execpath //third_party:flatc) --binary --schema " +
           "--bfbs-filenames $$tmp -o $(RULEDIR)/variants $$tmp/variants/*.fbs",
-    tools = ["@flatbuffers//:flatc"],
+    tools = ["//third_party:flatc"],
     # rtms_test attaches the float/int variants to prove the attach check.
     visibility = ["//talOS/rtms:__pkg__"],
 )
@@ -278,11 +278,11 @@ py_test(
     srcs = ["schema_hash_differential_test.py"],
     data = [
         "//talOS/build:descriptor_gen",
-        "@flatbuffers//:flatc",
+        "//third_party:flatc",
     ],
     env = {
         "TALOS_DESCRIPTOR_GEN": "$(rlocationpath //talOS/build:descriptor_gen)",
-        "TALOS_FLATC": "$(rlocationpath @flatbuffers//:flatc)",
+        "TALOS_FLATC": "$(rlocationpath //third_party:flatc)",
     },
     legacy_create_init = False,
     main = "schema_hash_differential_test.py",

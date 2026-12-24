@@ -15,7 +15,8 @@
 //     with Huber robust IRLS weighting and exact Mahalanobis chi-squared gating
 //     against Takahashi O(K) marginal covariances at the target keyframe.
 
-#include <Eigen/Dense>
+#include <Eigen/Cholesky>
+#include <Eigen/Core>
 #include <array>
 #include <cstddef>
 #include <cstdint>

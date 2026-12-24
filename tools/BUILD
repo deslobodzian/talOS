@@ -952,10 +952,10 @@ py_test(
         "//studio:package.json",
         "//studio:pnpm-lock.yaml",
         "//talOS/python:requirements.txt",
-        "@flatbuffers//:flatc",
+        "//third_party:flatc",
     ],
     env = {
-        "FLATC": "$(rootpath @flatbuffers//:flatc)",
+        "FLATC": "$(rootpath //third_party:flatc)",
         "MODULE_BAZEL": "$(rootpath //:MODULE.bazel)",
         "PYTHON_REQUIREMENTS": "$(rootpath //talOS/python:requirements.txt)",
         "STUDIO_PACKAGE_JSON": "$(rootpath //studio:package.json)",

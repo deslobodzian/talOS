@@ -9,7 +9,7 @@
 // via geometry) plus the C++ standard library. All runtime queries are
 // noexcept and perform zero heap allocations.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <algorithm>
 #include <array>
 #include <cmath>

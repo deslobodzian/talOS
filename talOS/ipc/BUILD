@@ -17,7 +17,7 @@ cc_library(
     name = "concepts",
     hdrs = ["concepts.h"],
     visibility = ["//visibility:public"],
-    deps = ["@flatbuffers"],
+    deps = ["@flatbuffers//:runtime_cc"],
 )
 
 cc_library(
@@ -36,7 +36,7 @@ cc_library(
         ":concepts",
         "//talOS/rtms",
         "//talOS/schema:identity",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 

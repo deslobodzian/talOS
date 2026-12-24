@@ -1,5 +1,4 @@
 load("@aspect_bazel_lib//lib:copy_to_bin.bzl", "copy_to_bin")
-load("@flatbuffers//:build_defs.bzl", "flatbuffer_cc_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("//talOS/build:contract.bzl", "talos_cc_node", "talos_messages")
@@ -21,10 +20,23 @@ exports_files(
 # slot-geometry wire header. Its only dependency is flatbuffers, so robot
 # nodes produce telemetry and Studio consumes it without either depending on
 # the other.
-flatbuffer_cc_library(
-    name = "schema",
+genrule(
+    name = "schema_srcs",
     srcs = ["telemetry.fbs"],
+    outs = ["telemetry_generated.h"],
+    cmd = "$(execpath //third_party:flatc) --gen-object-api --gen-compare " +
+          "--no-includes --gen-mutable --reflect-names " +
+          "--cpp-ptr-type flatbuffers::unique_ptr -c -o $(RULEDIR) $(SRCS)",
+    tools = ["//third_party:flatc"],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "schema",
+    hdrs = [":schema_srcs"],
+    features = ["-parse_headers"],
     visibility = ["//visibility:public"],
+    deps = ["@flatbuffers//:runtime_cc"],
 )
 
 # The slot geometry is a contract between the bridge and whatever produces

@@ -24,8 +24,10 @@ cc_library(
         "json_parse_internal.cc",
         "json_parse_internal.h",
         "mpcc_controller.cc",
+        "mpcc_controller_admm_internal.h",
         "mpcc_controller_internal.h",
         "mpcc_controller_solver.cc",
+        "mpcc_controller_solver_dynamic.cc",
         "routine_grammar.cc",
         "spatial_path.cc",
         "spatial_path_convert.cc",
@@ -50,12 +52,14 @@ cc_library(
         "swerve_dynamics.h",
         "trajectory.h",
     ],
+    implementation_deps = [
+        "@nlohmann_json//:json",
+    ],
     deps = [
         ":alliance_flip",
         "//talOS/dynamics:dc_motor_model",
         "//talOS/geometry",
         "@eigen3//:eigen",
-        "@nlohmann_json//:json",
     ],
 )
 

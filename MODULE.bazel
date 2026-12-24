@@ -28,6 +28,12 @@ bazel_dep(name = "platforms", version = "1.1.0")
 # Message schemas, flatc compiler, and C++ runtime for topics and telemetry.
 bazel_dep(name = "flatbuffers", version = "25.9.23")
 
+# Hermetic prebuilt flatc 25.9.23 binaries for Linux x86_64 and macOS
+# (fetched lazily per host OS/arch; falls back to @flatbuffers//:flatc on
+# other host architectures).
+flatc_ext = use_extension("//third_party:flatc.bzl", "flatc_ext")
+use_repo(flatc_ext, "flatc_linux_x86_64", "flatc_macos")
+
 # Build helpers (copy_to_bin and build stamping for bundles and Studio).
 bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
 

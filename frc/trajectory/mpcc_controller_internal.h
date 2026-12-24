@@ -4,7 +4,7 @@
 // `mpcc_controller.cc` and `mpcc_controller_solver.cc`. Not part of the
 // public `//frc/trajectory` header surface.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <algorithm>
 #include <cmath>
 

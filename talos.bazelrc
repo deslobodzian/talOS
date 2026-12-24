@@ -43,12 +43,23 @@ build --test_env=PYTHONDONTWRITEBYTECODE=1
 # unoptimised. Matches both root-module (`+mujoco_ext+mujoco`, `ccd+`, ...)
 # and dependent-module (`talos++mujoco_ext+mujoco`, ...) canonical repo names.
 build --per_file_copt=external/(?:.*[+~])?(mujoco|ccd|qhull|miniz)[+]?/.*[.]c$@-O2
+# Build tools (flatc compiles 25+ unused language generators) and the unit-test
+# harness (GoogleTest) run for milliseconds per build; compiling them at -O0
+# cuts cold build CPU cost dramatically with zero robot runtime impact.
+# -U_FORTIFY_SOURCE avoids glibc's "#warning _FORTIFY_SOURCE requires -O".
+build --host_per_file_copt=external/(?:.*[+~])?flatbuffers[+]?/.*[.]cpp$@-O0,-U_FORTIFY_SOURCE
+build --per_file_copt=external/(?:.*[+~])?(flatbuffers|googletest)[+]?/.*[.](cc|cpp)$@-O0,-U_FORTIFY_SOURCE
 
-build:linux --cxxopt=-std=c++23 --cxxopt=-O3
-# Build tools (the config resolver run inside bundle/manifest actions) compile
-# in the exec configuration, which ignores --cxxopt.
-build:linux --host_cxxopt=-std=c++23 --host_cxxopt=-O3
-build:macos --cxxopt=-std=c++23 --cxxopt=-O3
+# Default local/student builds use -O1 for fast C++23 compilation while keeping
+# Eigen, MPCC, and simulation tests fast (MuJoCo C stays at -O2 above).
+# Deployment (--config=release, --config=systemcore) and benchmarks
+# (--config=perf, --config=opt) enable full -O3.
+build:linux --cxxopt=-std=c++23 --cxxopt=-O1
+# Build tools (the config resolver and descriptor generator run inside
+# bundle/manifest/schema actions) compile in the exec configuration, which
+# ignores --cxxopt. -O1 builds them fast while keeping actions sub-10ms.
+build:linux --host_cxxopt=-std=c++23 --host_cxxopt=-O1
+build:macos --cxxopt=-std=c++23 --cxxopt=-O1
 # Two things Apple's libc++ needs before talOS compiles on macOS at all.
 #
 # std::jthread and std::stop_token, which every node's shutdown path uses, are
@@ -58,7 +69,7 @@ build:macos --cxxopt=-std=c++23 --cxxopt=-O3
 # than both, so without these the whole C++ tree fails to build here while
 # building fine on Linux CI.
 build:macos --cxxopt=-fexperimental-library --linkopt=-fexperimental-library
-build:macos --host_cxxopt=-std=c++23 --host_cxxopt=-O3
+build:macos --host_cxxopt=-std=c++23 --host_cxxopt=-O1
 build:macos --host_cxxopt=-fexperimental-library --host_linkopt=-fexperimental-library
 build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 
@@ -84,7 +95,8 @@ test:tsan --test_tag_filters=-no_tsan,-perf
 # workspace sets beside its import (a path from its own root): talOS's
 # tools/workspace_status.sh prints the revision of the git checkout Bazel
 # runs in. Without one, the bundle records no revision.
-build:release --stamp
+build:release --stamp --cxxopt=-O3
+build:opt --cxxopt=-O3
 
 # Test lanes (fast, heavy, integration, e2e, perf). A test's lane is its tag: `heavy`,
 # `integration`, `e2e` or `perf` (talos_sim_test tags its test `e2e`); an
@@ -100,6 +112,7 @@ test:fast --test_tag_filters=-heavy,-integration,-e2e,-perf
 test:heavy --test_tag_filters=heavy
 test:integration --test_tag_filters=integration
 test:e2e --test_tag_filters=e2e
+build:perf --cxxopt=-O3
 test:perf --test_tag_filters=perf
 # Deterministic CI suites: exclude host-timing `perf` tests (run locally on a
 # quiet workstation/bench via `--config=perf` or `bazel test //...`). macOS CI
@@ -109,10 +122,9 @@ test:ci_macos --test_tag_filters=-e2e,-perf
 # Every lane but e2e.
 test:no_e2e --test_tag_filters=-e2e
 
-# Fast local iteration: lower C++ optimization (-O1 over default -O3) and run
-# only the fast test lane. Uses separate analysis and action cache keys from
-# the default -O3 build (alternating discards and rebuilds the analysis cache).
-build:dev --cxxopt=-O1
+# Fast local iteration: runs the fast test lane and shares the default -O1
+# analysis/action cache (no extra --cxxopt, so alternating with `bazel build`
+# or `bazel test --config=fast` never discards the analysis cache).
 test:dev --config=fast
 
 # Hermetic cross-compilation to WPILib SystemCore (aarch64 Linux, GCC 14.3.0).

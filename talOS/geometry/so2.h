@@ -3,7 +3,7 @@
 // SO(2): planar rotations. Angle storage keeps composition a single add;
 // rotationMatrix() materializes the 2x2 for batch point transforms.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cmath>
 #include <limits>
 #include <numbers>

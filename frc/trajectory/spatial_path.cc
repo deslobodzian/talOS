@@ -1,6 +1,6 @@
 #include "frc/trajectory/spatial_path.h"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <algorithm>
 #include <atomic>
 #include <cmath>

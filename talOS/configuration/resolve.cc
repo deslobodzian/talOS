@@ -1,5 +1,6 @@
 // Build-time view of the runtime configuration resolver.
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <stdexcept>

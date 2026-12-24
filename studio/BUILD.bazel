@@ -33,8 +33,8 @@ genrule(
         "src/generated/talos/telemetry/frame.ts",
         "src/generated/talos/telemetry/pose.ts",
     ],
-    cmd = "$(execpath @flatbuffers//:flatc) --ts -o $(RULEDIR)/src/generated $(execpath //talOS/telemetry:telemetry.fbs)",
-    tools = ["@flatbuffers//:flatc"],
+    cmd = "$(execpath //third_party:flatc) --ts -o $(RULEDIR)/src/generated $(execpath //talOS/telemetry:telemetry.fbs)",
+    tools = ["//third_party:flatc"],
 )
 
 # Shared TypeScript and CSS layer consumed by both Studio (`studio/src/`) and

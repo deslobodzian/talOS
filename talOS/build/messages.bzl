@@ -1,6 +1,6 @@
 """FlatBuffers message rules, schema linting, and topic grammar for talOS."""
 
-load("@flatbuffers//:build_defs.bzl", "DEFAULT_INCLUDE_PATHS", "flatbuffer_cc_library")
+load("@flatbuffers//:build_defs.bzl", "flatbuffer_library_public")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_python//python:defs.bzl", "py_library")
 load("@rules_python//python:py_info.bzl", "PyInfo")
@@ -53,6 +53,8 @@ _TalosBfbsInfo = provider(
     },
 )
 
+_FLATC = Label("//third_party:flatc")
+_FLATC_INCLUDE_PATHS = ["./", "$(GENDIR)", "$(BINDIR)"]
 _DESCRIPTOR_GEN = Label("//talOS/build:descriptor_gen")
 
 def _talos_bfbs_impl(ctx):
@@ -102,7 +104,7 @@ _talos_bfbs = rule(
         "schemas": attr.label(mandatory = True, providers = [_TalosMessagesInfo]),
         "include_prefix": attr.string(mandatory = True),
         "_flatc": attr.label(
-            default = Label("@flatbuffers//:flatc"),
+            default = _FLATC,
             executable = True,
             cfg = "exec",
         ),
@@ -216,7 +218,7 @@ _flatc_py_tree = rule(
         "topics": attr.label(allow_single_file = [".py"]),
         "namespace": attr.string(),
         "_flatc": attr.label(
-            default = Label("@flatbuffers//:flatc"),
+            default = _FLATC,
             executable = True,
             cfg = "exec",
         ),
@@ -499,11 +501,19 @@ def talos_messages(
             "--cpp-ptr-type flatbuffers::unique_ptr",
             "--scoped-enums",
         ] + descriptor_includes
-    flatbuffer_cc_library(
-        name = fbs_name,
+    fbs_srcs = fbs_name + "_srcs"
+    output_headers = [
+        "%s_generated.h" % s.replace(".fbs", "").split("/")[-1].split(":")[-1]
+        for s in srcs
+    ]
+    flatbuffer_library_public(
+        name = fbs_srcs,
         srcs = srcs,
+        outs = output_headers,
+        language_flag = "-c",
         includes = [":" + schemas_name] if deps else [],
-        include_paths = DEFAULT_INCLUDE_PATHS + ["$(location :%s)" % schemas_name] if deps else None,
+        include_paths = _FLATC_INCLUDE_PATHS + (["$(location :%s)" % schemas_name] if deps else []),
+        flatc_path = _FLATC,
         # flatbuffers' DEFAULT_FLATC_ARGS plus --scoped-enums: a schema enum
         # `enum IntakeCommand : ubyte { Idle, Intake }` is a C++ enum class,
         # spelled IntakeCommand::Intake.
@@ -516,12 +526,19 @@ def talos_messages(
         messages_label = label,
         visibility = ["//visibility:private"],
     )
+    # Depend on @flatbuffers//:runtime_cc (header-only) rather than
+    # flatbuffer_cc_library's default @flatbuffers//:flatbuffers, which drags
+    # the full flatc IDL parser into every target build.
     cc_library(
         name = name,
-        hdrs = hdrs + [":" + fbs_name + "_srcs", ":" + name + "_descriptors"],
+        hdrs = hdrs + [":" + fbs_srcs, ":" + name + "_descriptors"],
+        features = ["-parse_headers"],
         strip_include_prefix = ".",
         include_prefix = include_prefix,
-        deps = [":" + fbs_name, str(Label("//talOS/schema:descriptor"))] + list(deps),
+        deps = [
+            Label("@flatbuffers//:runtime_cc"),
+            str(Label("//talOS/schema:descriptor")),
+        ] + list(deps),
         visibility = visibility,
     )
 

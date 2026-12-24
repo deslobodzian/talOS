@@ -8,7 +8,7 @@
 // error O(|tau|^4): direction-exact for optimizer steps, where |tau| << 1.
 // For the exact rotation-only Jacobian see SO3::RightJacobianOfExp.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cmath>
 
 #include "talOS/geometry/so3.h"

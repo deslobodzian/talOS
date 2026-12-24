@@ -4,7 +4,7 @@
 // Uses std::variant so PoseEstimatorNode dispatches without virtual heap
 // allocation and stays strictly REQ-RT-06 compliant.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cstdint>
 #include <optional>
 #include <variant>

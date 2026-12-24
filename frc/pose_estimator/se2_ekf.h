@@ -14,7 +14,8 @@
 // All buffers are fixed-capacity so AddOdometry, AddObservationChecked, Reset,
 // and PoseAt never allocate on the heap (REQ-RT-06).
 
-#include <Eigen/Dense>
+#include <Eigen/Cholesky>
+#include <Eigen/Core>
 #include <array>
 #include <cstddef>
 #include <optional>

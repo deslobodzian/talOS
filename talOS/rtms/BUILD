@@ -1,10 +1,22 @@
-load("@flatbuffers//:build_defs.bzl", "flatbuffer_cc_library")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 
-flatbuffer_cc_library(
-    name = "test_message_fbs",
+genrule(
+    name = "test_message_fbs_srcs",
     srcs = ["test_message.fbs"],
+    outs = ["test_message_generated.h"],
+    cmd = "$(execpath //third_party:flatc) --gen-object-api --gen-compare " +
+          "--no-includes --gen-mutable --reflect-names " +
+          "--cpp-ptr-type flatbuffers::unique_ptr -c -o $(RULEDIR) $(SRCS)",
+    tools = ["//third_party:flatc"],
+    visibility = ["//visibility:private"],
+)
+
+cc_library(
+    name = "test_message_fbs",
+    hdrs = [":test_message_fbs_srcs"],
+    features = ["-parse_headers"],
+    deps = ["@flatbuffers//:runtime_cc"],
 )
 
 _TRANSPORT_VISIBILITY = [
@@ -110,7 +122,7 @@ cc_test(
         ":test_message_fbs",
         ":wake",
         "//talOS/schema:schema_hash",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",

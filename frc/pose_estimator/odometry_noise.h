@@ -16,7 +16,8 @@
 //   6. Impact acceleration:    slip_accel_gain_s * max(0, dv - accel_thresh *
 //   dt)
 
-#include <Eigen/Dense>
+#include <Eigen/Cholesky>
+#include <Eigen/Core>
 #include <array>
 #include <cstddef>
 #include <cstdint>

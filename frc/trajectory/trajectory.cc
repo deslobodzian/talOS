@@ -1,6 +1,6 @@
 #include "frc/trajectory/trajectory.h"
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>

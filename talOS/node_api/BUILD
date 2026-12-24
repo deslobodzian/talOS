@@ -68,6 +68,9 @@ cc_library(
         "target_api.cc",
     ],
     hdrs = _NODE_API_HDRS,
+    implementation_deps = [
+        "@nlohmann_json//:json",
+    ],
     visibility = ["//talOS:__subpackages__"],
     deps = [
         ":internal",
@@ -79,7 +82,6 @@ cc_library(
         "//talOS/msgs:control",
         "//talOS/node",
         "//talOS/node:access",
-        "@nlohmann_json//:json",
     ],
     # Every exported symbol must reach the shared objects below, even though
     # nothing in them references them.
@@ -114,8 +116,9 @@ cc_library(
 # sources in that closure: a hosted node may call any of their functions
 # (Gateway::Reconfigure, say) that node_api never does. A library missing
 # here fails the hosted library's link (an undefined symbol), not its load.
-# The third-party closure is header-only except @flatbuffers//src:flatbuffers
-# (reflection, the schema parser), linked only as far as the framework uses it.
+# The third-party closure is header-only except @tomlplusplus//:toml++
+# (compiled once with TOML_HEADER_ONLY=0), linked whole below so any hosted
+# library using TOML symbols resolves them from this image.
 #
 # The soname (Linux; macOS sets the install name @rpath/libtalos_node.so
 # already) is how the loader matches a hosted library's DT_NEEDED to the image
@@ -151,6 +154,7 @@ cc_shared_library(
         "//talOS/rtms:process_liveness",
         "//talOS/schema:field_path",
         "//talOS/schema:schema_hash",
+        "@tomlplusplus//:toml++",
     ],
 )
 

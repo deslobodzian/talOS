@@ -453,10 +453,10 @@ genrule(
     ],
     cmd = "tmp=$$(mktemp -d) && trap 'rm -rf $$tmp' EXIT && " +
           "mkdir $$tmp/lint_test && cp $(SRCS) $$tmp/lint_test && " +
-          "$(execpath @flatbuffers//:flatc) --binary --schema " +
+          "$(execpath //third_party:flatc) --binary --schema " +
           "--bfbs-filenames $$tmp -I $$tmp -o $(RULEDIR)/lint_fixtures " +
           "$$tmp/lint_test/bad.fbs $$tmp/lint_test/good.fbs $$tmp/lint_test/included.fbs",
-    tools = ["@flatbuffers//:flatc"],
+    tools = ["//third_party:flatc"],
     visibility = ["//visibility:private"],
 )
 
@@ -479,12 +479,12 @@ py_test(
         ":descriptor_gen",
         "//tools:sync_manifest",
         "//tools:sync_manifest.bzl",
-        "@flatbuffers//:flatc",
+        "//third_party:flatc",
     ],
     env = {
         "TALOS_CONTRACT_BZL": "$(rlocationpath contract.bzl)",
         "TALOS_DESCRIPTOR_GEN": "$(rlocationpath :descriptor_gen)",
-        "TALOS_FLATC": "$(rlocationpath @flatbuffers//:flatc)",
+        "TALOS_FLATC": "$(rlocationpath //third_party:flatc)",
         "TALOS_LINT_BAD": "$(rlocationpath lint_fixtures/bad.bfbs)",
         "TALOS_LINT_BAD_FBS": "$(rlocationpath testdata/lint_test/bad.fbs)",
         "TALOS_LINT_GOOD": "$(rlocationpath lint_fixtures/good.bfbs)",

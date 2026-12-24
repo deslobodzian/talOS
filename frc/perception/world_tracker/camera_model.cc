@@ -1,5 +1,6 @@
 #include "frc/perception/world_tracker/camera_model.h"
 
+#include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
 #include <numbers>

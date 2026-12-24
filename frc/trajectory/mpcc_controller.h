@@ -16,7 +16,7 @@
 //   projection (`ProjectDiskIntersectStrip`), quasi-static `cg_height_m` weight
 //   transfer, and battery sag modeling.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <array>
 #include <cstddef>
 #include <cstdint>

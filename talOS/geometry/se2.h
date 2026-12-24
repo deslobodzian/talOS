@@ -4,7 +4,7 @@
 // one add plus a 2x2 action. V and V^-1 below are exact; near zero angle a
 // Taylor branch keeps them division-free.
 
-#include <Eigen/Dense>
+#include <Eigen/Core>
 #include <cmath>
 
 #include "talOS/geometry/so2.h"

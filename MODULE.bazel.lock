@@ -424,6 +424,50 @@
         "recordedRepoMappingEntries": []
       }
     },
+    "//third_party:flatc.bzl%flatc_ext": {
+      "general": {
+        "bzlTransitiveDigest": "P61E4ihDWgnHcfjZIQwoucriRWf8xJuvocjkXKsnYPA=",
+        "usagesDigest": "xcD6jbnnOhc53SgY5Vt9mRFsXIOIadAfQ9Pq+HlXWBU=",
+        "recordedFileInputs": {},
+        "recordedDirentsInputs": {},
+        "envVariables": {},
+        "generatedRepoSpecs": {
+          "flatc_linux_x86_64": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\n\nexports_files([\"flatc\"])\n",
+              "patch_cmds": [
+                "chmod +x flatc"
+              ],
+              "sha256": "de0c6ad114a5a686ecf64322528c602c7d4512446a93f290f54f00ee5abea487",
+              "urls": [
+                "https://github.com/google/flatbuffers/releases/download/v25.9.23/Linux.flatc.binary.g%2B%2B-13.zip"
+              ]
+            }
+          },
+          "flatc_macos": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\n\nexports_files([\"flatc\"])\n",
+              "patch_cmds": [
+                "chmod +x flatc"
+              ],
+              "sha256": "1e14d2feade6d109fa9c102e6e5ead68f325ed3da1d3022ce08d3222f828d983",
+              "urls": [
+                "https://github.com/google/flatbuffers/releases/download/v25.9.23/Mac.flatc.binary.zip"
+              ]
+            }
+          }
+        },
+        "recordedRepoMappingEntries": [
+          [
+            "",
+            "bazel_tools",
+            "bazel_tools"
+          ]
+        ]
+      }
+    },
     "//third_party:mujoco.bzl%mujoco_ext": {
       "general": {
         "bzlTransitiveDigest": "CjOJjNEKPH6m4uVvKuPDORo7H3Zl6sm2k3nfnVt8/gg=",

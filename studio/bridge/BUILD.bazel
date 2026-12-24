@@ -60,7 +60,7 @@ cc_library(
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
         "//talOS/telemetry:wire",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
@@ -90,7 +90,7 @@ cc_test(
         "//talOS/hardware:sim_messages",
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",
     ],
 )
@@ -315,7 +315,7 @@ cc_test(
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
         "//talOS/telemetry:wire",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],
@@ -332,7 +332,7 @@ cc_library(
         "//talOS/introspection:registry",
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
         "@googletest//:gtest",
     ],
 )
@@ -346,7 +346,7 @@ cc_test(
         ":telemetry_test_support",
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
         "@googletest//:gtest_main",
     ],
 )
@@ -450,7 +450,7 @@ cc_binary(
         "//talOS/telemetry:frames",
         "//talOS/telemetry:schema",
         "//talOS/telemetry:wire",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
     ],
 )
 
@@ -492,7 +492,7 @@ cc_binary(
         "//talOS/telemetry:dashboard_layout",
         "//talOS/telemetry:schema",
         "//talOS/telemetry:wire",
-        "@flatbuffers",
+        "@flatbuffers//:runtime_cc",
         "@nlohmann_json//:json",
         "@studio_uws//:uws",
         # internal/internal.h: the callback poll that puts the wake channel's

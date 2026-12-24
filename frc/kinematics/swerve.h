@@ -2,6 +2,8 @@
 
 // Robot-relative swerve kinematics. Chassis units are meters and radians;
 // module units are mechanism rotations and rotations per second.
+#include <Eigen/Cholesky>
+#include <Eigen/Core>
 #include <algorithm>
 #include <array>
 #include <bit>
