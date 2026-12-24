@@ -24,6 +24,7 @@
 #include "studio/auto/auto_eval.h"
 #include "studio/auto/auto_http_util.h"
 #include "studio/auto/auto_toml.h"
+#include "talOS/configuration/config_toml.h"
 
 namespace studio::auto_builder {
 namespace {

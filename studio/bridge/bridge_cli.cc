@@ -24,6 +24,7 @@
 #include "studio/http/static_files.h"
 #include "studio/http/uws_loopback.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/introspection/names.h"
@@ -461,7 +462,8 @@ void ConfigureBridge(Bridge& bridge, const BridgeCliOptions& options) {
       // the launcher's own; otherwise it takes only `critical` from here.
       bridge.config_roster.push_back(
           {std::string{talos::introspect::naming::kHardwareBridgeNode}, true});
-      if (const auto* subsystems = robot.toml_data["subsystems"].as_table()) {
+      if (const auto* subsystems =
+              talos::config::TomlData(robot)["subsystems"].as_table()) {
         bridge.config_roster.reserve(subsystems->size() + 1);
         for (auto&& [key, value] : *subsystems) {
           const auto* table = value.as_table();

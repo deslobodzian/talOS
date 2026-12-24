@@ -26,6 +26,7 @@
 #include "studio/auto/auto_test_util.h"
 #include "studio/auto/auto_toml.h"
 #include "studio/http/loopback_test_util.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/process/test_support.h"
 
 namespace studio::auto_builder {

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/config.h"
 #include "talOS/launcher/describe_graph.h"
 #include "talOS/schema/unit_suffix.h"
@@ -241,7 +242,7 @@ std::vector<naming::Diagnostic> LintParameterUnits(
     const config::RobotConfig& robot_config) {
   std::vector<naming::Diagnostic> findings;
   const toml::table* subsystems =
-      robot_config.toml_data["subsystems"].as_table();
+      talos::config::TomlData(robot_config)["subsystems"].as_table();
   if (subsystems == nullptr) return findings;
   for (const auto& [subsystem, table] : *subsystems) {
     const toml::table* params = table.as_table();
@@ -264,7 +265,7 @@ std::vector<naming::Diagnostic> LintParameterKeys(
     const std::string& config_path) {
   std::vector<naming::Diagnostic> findings;
   const toml::table* subsystems =
-      robot_config.toml_data["subsystems"].as_table();
+      talos::config::TomlData(robot_config)["subsystems"].as_table();
   if (subsystems == nullptr) return findings;
 
   std::map<std::string, std::vector<std::string>, std::less<>> reads;
@@ -374,8 +375,8 @@ std::vector<naming::Diagnostic> LintRemapEntries(
   std::vector<naming::Diagnostic> findings;
   for (const auto& node : described) {
     if (!node.answered || node.roster_name == kHardwareNodeName) continue;
-    const toml::table* remap =
-        robot_config.GetSubsystemTable(node.roster_name, "remap");
+    const toml::table* remap = talos::config::GetSubsystemTable(
+        robot_config, node.roster_name, "remap");
     if (remap == nullptr) continue;
     for (const auto& [key, value] : *remap) {
       const auto* to = value.as_string();
@@ -412,7 +413,7 @@ std::vector<naming::Diagnostic> LintPythonActuatorPeriods(
     // already refused a period_us that is not an integer.
     std::int64_t period_us = robot_config.hardware.period_us;
     if (const toml::table* table =
-            robot_config.GetSubsystemTable(node.roster_name)) {
+            talos::config::GetSubsystemTable(robot_config, node.roster_name)) {
       period_us = (*table)["period_us"].value_or(period_us);
     }
     if (period_us >= kMinPythonActuatorPeriodUs) continue;
@@ -461,7 +462,7 @@ std::vector<naming::Diagnostic> LintTelemetryConfig(
   std::vector<naming::Diagnostic> findings;
   std::vector<std::string> telemetry_subsystems;
   if (const toml::table* subsystems =
-          robot_config.toml_data["subsystems"].as_table()) {
+          talos::config::TomlData(robot_config)["subsystems"].as_table()) {
     for (const auto& [key, value] : *subsystems) {
       const auto* table = value.as_table();
       if (table == nullptr) continue;

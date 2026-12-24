@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/launcher/file_digest.h"
 #include "toml.hpp"
 
@@ -622,7 +623,8 @@ std::vector<NodeSpec> DiscoverNodes(const config::RobotConfig& robot_config,
       options.repo_mapping ? *options.repo_mapping : LoadRepoMapping();
   std::vector<NodeSpec> specs;
   const auto robot_string = [&](std::string_view key) {
-    return robot_config.toml_data["robot"][key].value<std::string>();
+    return talos::config::TomlData(robot_config)["robot"][key]
+        .value<std::string>();
   };
 
   // 1. The hardware bridge.
@@ -634,7 +636,7 @@ std::vector<NodeSpec> DiscoverNodes(const config::RobotConfig& robot_config,
 
   // 2. Subsystems.
   if (const auto* subsystems =
-          robot_config.toml_data["subsystems"].as_table()) {
+          talos::config::TomlData(robot_config)["subsystems"].as_table()) {
     for (auto&& [key, value] : *subsystems) {
       if (const auto* table = value.as_table()) {
         if (auto node = (*table)["node"].value<std::string>()) {

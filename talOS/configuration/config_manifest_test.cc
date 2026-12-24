@@ -12,6 +12,7 @@
 
 #include "talOS/configuration/config_parser.h"
 #include "talOS/configuration/config_test_support.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/config.h"
 
 namespace talos::config {
@@ -498,7 +499,7 @@ can_id = 1
   EXPECT_EQ(cfg.studio.http_port, 9000);
   EXPECT_EQ(cfg.GetDevices("intake")->motors, (std::vector<uint16_t>{1}));
   EXPECT_EQ(cfg.GetDevices("shooter")->motors, (std::vector<uint16_t>{2}));
-  const auto* shooter = cfg.GetSubsystemTable("shooter");
+  const auto* shooter = talos::config::GetSubsystemTable(cfg, "shooter");
   ASSERT_NE(shooter, nullptr);
   EXPECT_EQ((*shooter)["topic"].value_or(std::string{}), "/shooter/state");
   EXPECT_FALSE(shooter->contains("name"));
@@ -529,13 +530,13 @@ path = "subsystems/planner.toml"
 node = "//py:planner"
 )");
   const auto cfg = ParseRobotConfig(Robot());
-  const auto* intake = cfg.GetSubsystemTable("intake");
+  const auto* intake = talos::config::GetSubsystemTable(cfg, "intake");
   ASSERT_NE(intake, nullptr);
   EXPECT_EQ((*intake)["node"].value_or(std::string{}), "//py:intake");
   EXPECT_EQ((*intake)["period_us"].value_or(0), 20000);
   EXPECT_EQ(cfg.GetDevices("intake")->motors, (std::vector<uint16_t>{1}));
   // The file has no `node`; the entry supplies it.
-  const auto* planner = cfg.GetSubsystemTable("planner");
+  const auto* planner = talos::config::GetSubsystemTable(cfg, "planner");
   ASSERT_NE(planner, nullptr);
   EXPECT_EQ((*planner)["node"].value_or(std::string{}), "//py:planner");
   EXPECT_EQ((*planner)["gain"].value_or(0.0), 2.0);
@@ -544,10 +545,9 @@ node = "//py:planner"
   Write(
       "robot.toml",
       "[[subsystems]]\nname = \"intake\"\npath = \"subsystems/intake.toml\"\n");
-  EXPECT_EQ(
-      (*ParseRobotConfig(Robot()).GetSubsystemTable("intake"))["node"].value_or(
-          std::string{}),
-      "//cpp:intake");
+  EXPECT_EQ((*GetSubsystemTable(ParseRobotConfig(Robot()), "intake"))["node"]
+                .value_or(std::string{}),
+            "//cpp:intake");
 }
 
 TEST_F(ManifestTest, TopLevelIncludeMergesTablesAndSubsystemOverrides) {
@@ -616,15 +616,15 @@ node = "//py:extra"
   EXPECT_EQ(cfg.controller_port, 5804);
   EXPECT_EQ(cfg.studio.http_port, 9090);
   EXPECT_EQ(cfg.studio.webroot, "base/dist");
-  EXPECT_FALSE(cfg.toml_data.contains("include"));
+  EXPECT_FALSE(talos::config::TomlData(cfg).contains("include"));
 
-  const auto* intake = cfg.GetSubsystemTable("intake");
+  const auto* intake = talos::config::GetSubsystemTable(cfg, "intake");
   ASSERT_NE(intake, nullptr);
   EXPECT_EQ((*intake)["node"].value_or(std::string{}), "//py:intake");
-  const auto* elevator = cfg.GetSubsystemTable("elevator");
+  const auto* elevator = talos::config::GetSubsystemTable(cfg, "elevator");
   ASSERT_NE(elevator, nullptr);
   EXPECT_EQ((*elevator)["node"].value_or(std::string{}), "//cpp:elevator");
-  const auto* extra = cfg.GetSubsystemTable("extra");
+  const auto* extra = talos::config::GetSubsystemTable(cfg, "extra");
   ASSERT_NE(extra, nullptr);
   EXPECT_EQ((*extra)["node"].value_or(std::string{}), "//py:extra");
 
@@ -654,10 +654,10 @@ TEST_F(ManifestTest, IncludeKeepsBaseSubsystemTablesUnderAManifest) {
         "include = \"robot.toml\"\n[[subsystems]]\nname = \"probe\"\n"
         "path = \"subsystems/probe.toml\"\n");
   const auto cfg = ParseRobotConfig((dir_ / "robot_bench.toml").string());
-  const auto* arm = cfg.GetSubsystemTable("arm");
+  const auto* arm = talos::config::GetSubsystemTable(cfg, "arm");
   ASSERT_NE(arm, nullptr) << "the base's [subsystems.arm] was dropped";
   EXPECT_EQ((*arm)["node"].value_or(std::string{}), "//robot/arm:node");
-  EXPECT_NE(cfg.GetSubsystemTable("probe"), nullptr);
+  EXPECT_NE(talos::config::GetSubsystemTable(cfg, "probe"), nullptr);
   std::vector<std::string> motors;
   for (const auto& motor : cfg.hardware.motors) {
     motors.emplace_back(motor.name.str());
@@ -775,7 +775,7 @@ defaults = "subsystems/mech_defaults.toml"
   EXPECT_DOUBLE_EQ(m2.supply_limit_a, 40.0);
   EXPECT_DOUBLE_EQ(m2.sensor_to_mechanism_ratio, 3.0);
   EXPECT_DOUBLE_EQ(m2.slots[0].p, 1.0);
-  const auto* mech_tbl = cfg.GetSubsystemTable("mech");
+  const auto* mech_tbl = talos::config::GetSubsystemTable(cfg, "mech");
   ASSERT_NE(mech_tbl, nullptr);
   EXPECT_FALSE(mech_tbl->contains("name"));
   EXPECT_FALSE(mech_tbl->contains("defaults"));

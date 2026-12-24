@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/events/callback.h"
 #include "talOS/events/context.h"
 #include "talOS/introspection/describe.h"
@@ -142,7 +143,8 @@ std::string TeleopLaneReason(const config::RobotConfig& config,
       return reason;
     }
   }
-  if (const auto* subsystems_tbl = config.toml_data["subsystems"].as_table()) {
+  if (const auto* subsystems_tbl =
+          talos::config::TomlData(config)["subsystems"].as_table()) {
     for (const auto& [key, _] : *subsystems_tbl) {
       const std::string subsystem{key.str()};
       if (config.subsystem_targets.contains(subsystem) ||

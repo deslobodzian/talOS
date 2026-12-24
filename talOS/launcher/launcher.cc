@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/introspection/hardware_lint.h"
 #include "talOS/introspection/registry.h"
 #include "talOS/launcher/console_line.h"
@@ -139,7 +140,8 @@ bool ResolveMaxRestarts(const config::RobotConfig& robot_config,
     out = *options.max_restarts;
     return true;
   }
-  const auto node = robot_config.toml_data["robot"]["max_restarts"];
+  const auto node =
+      talos::config::TomlData(robot_config)["robot"]["max_restarts"];
   if (!node) {
     out = kDefaultMaxRestarts;
     return true;
@@ -480,7 +482,7 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
   // reverse; without one, its keys and devices would be judged against the
   // launcher's member, which reads no subsystem table of its own.
   if (const toml::table* subsystems =
-          robot_config.toml_data["subsystems"].as_table()) {
+          talos::config::TomlData(robot_config)["subsystems"].as_table()) {
     for (const NodeSpec& spec : node_specs) {
       const bool added = spec.studio_bridge || spec.sim_gateway ||
                          spec.name == kHardwareNodeName;

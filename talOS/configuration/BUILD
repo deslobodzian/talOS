@@ -62,6 +62,7 @@ cc_library(
     ],
     hdrs = [
         "config_parser.h",
+        "config_toml.h",
         "simulation_config.h",
     ],
     implementation_deps = [

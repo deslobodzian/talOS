@@ -48,6 +48,13 @@ ensure gcloud compute firewall-rules describe "$NETWORK-iap-ssh" "${P[@]}" -- \
   gcloud compute firewall-rules create "$NETWORK-iap-ssh" "${P[@]}" --network="$NETWORK" \
     --direction=INGRESS --action=ALLOW --rules=tcp:22 \
     --source-ranges=35.235.240.0/20 --target-tags="$BUILD_TAG,$CACHE_TAG"
+# Allow authenticated team members (roles/iap.tunnelResourceAccessor) to tunnel
+# read-only Bazel remote cache traffic to bazel-remote-cache:9092 via
+# scripts/connect-team-cache.sh without giving the cache VM a public IP.
+ensure gcloud compute firewall-rules describe "$NETWORK-iap-cache-grpc" "${P[@]}" -- \
+  gcloud compute firewall-rules create "$NETWORK-iap-cache-grpc" "${P[@]}" --network="$NETWORK" \
+    --direction=INGRESS --action=ALLOW --rules=tcp:9092 \
+    --source-ranges=35.235.240.0/20 --target-tags="$CACHE_TAG"
 
 echo "# --- Cache bucket: private, objects deleted $CACHE_OBJECT_AGE_DAYS days after upload"
 ensure gcloud storage buckets describe "gs://$CACHE_BUCKET" "${P[@]}" -- \

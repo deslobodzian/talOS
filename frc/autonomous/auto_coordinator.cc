@@ -17,6 +17,7 @@
 #include "frc/trajectory/choreo.h"
 #include "frc/trajectory/spatial_path.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/geometry/se2.h"
 
 namespace frc::autonomous {
@@ -90,7 +91,8 @@ void ReadDynamicFieldMap(const talos::Node& node, const toml::table& tbl,
 std::vector<ParsedDynamicAction> ParseDynamicActionsFromConfig(
     const talos::Node& node, const talos::config::RobotConfig& config) {
   std::vector<ParsedDynamicAction> parsed;
-  const toml::table* sub = config.GetSubsystemTable(std::string{node.name()});
+  const toml::table* sub =
+      talos::config::GetSubsystemTable(config, std::string{node.name()});
   if (sub == nullptr) return parsed;
   const toml::node* action_node = (*sub)["action"].node();
   if (action_node == nullptr) return parsed;
@@ -248,7 +250,8 @@ RawSubsystemHints InspectRobotConfig(const talos::config::RobotConfig& config,
       it != config.trajectories.end()) {
     hints.trajectories = it->second;
   }
-  const toml::table* sub = config.GetSubsystemTable(std::string{node_name});
+  const toml::table* sub =
+      talos::config::GetSubsystemTable(config, std::string{node_name});
   if (sub == nullptr) return hints;
 
   if (const toml::table* routine_tbl = (*sub)["routine"].as_table()) {

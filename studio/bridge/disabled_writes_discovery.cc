@@ -18,6 +18,7 @@
 #include "studio/bridge/disabled_writes.h"
 #include "studio/bridge/disabled_writes_internal.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/node/handles.h"
 #include "toml.hpp"
 
@@ -225,7 +226,8 @@ void DisabledWritesManager::LoadConfigMetadata(
     }
   }
   static const std::set<std::string> kEmptyMotors;
-  if (const auto* subs = robot.toml_data["subsystems"].as_table()) {
+  if (const auto* subs =
+          talos::config::TomlData(robot)["subsystems"].as_table()) {
     for (const auto& [sub_key, sub_val] : *subs) {
       const auto* sub_tbl = sub_val.as_table();
       if (sub_tbl == nullptr) continue;

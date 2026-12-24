@@ -21,6 +21,7 @@
 #include "studio/auto/auto_discovery_internal.h"
 #include "studio/auto/auto_http_util.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 
 namespace studio::auto_builder::internal {
 namespace {
@@ -216,15 +217,18 @@ std::optional<fs::path> FindVisionLayoutPath(
     const auto it = subsystem_files.find(sub);
     return it != subsystem_files.end() ? it->second.parent_path() : config_dir;
   };
-  if (auto p = extract(cfg.toml_data["vision"].as_table(), config_dir,
+  if (auto p =
+          extract(talos::config::TomlData(cfg)["vision"].as_table(), config_dir,
+                  {"field_layout", "apriltag_layout", "layout"})) {
+    return p;
+  }
+  if (auto p = extract(talos::config::GetSubsystemTable(cfg, "vision"),
+                       base_for("vision"),
                        {"field_layout", "apriltag_layout", "layout"})) {
     return p;
   }
-  if (auto p = extract(cfg.GetSubsystemTable("vision"), base_for("vision"),
-                       {"field_layout", "apriltag_layout", "layout"})) {
-    return p;
-  }
-  if (const auto* subs_tbl = cfg.toml_data["subsystems"].as_table()) {
+  if (const auto* subs_tbl =
+          talos::config::TomlData(cfg)["subsystems"].as_table()) {
     for (const auto& [sname, sval] : *subs_tbl) {
       if (auto p = extract(sval.as_table(), base_for(std::string(sname.str())),
                            {"field_layout", "apriltag_layout"})) {
@@ -266,12 +270,13 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
     state.dynamics.battery.base_current_a = bat->base_current_a;
     state.dynamics.battery.brownout_voltage_v = bat->brownout_voltage_v;
   }
-  const toml::table* dt = cfg.GetSubsystemTable("drivetrain");
+  const toml::table* dt = talos::config::GetSubsystemTable(cfg, "drivetrain");
   const toml::table* dt_geom =
       dt != nullptr ? (*dt)["geometry"].as_table() : nullptr;
 
   bool sim_has_wheel_radius = false;
-  if (const auto* sim_tbl = cfg.toml_data["simulation"].as_table()) {
+  if (const auto* sim_tbl =
+          talos::config::TomlData(cfg)["simulation"].as_table()) {
     sim_has_wheel_radius =
         (*sim_tbl)["wheel_radius_m"].value<double>().has_value();
   }
@@ -376,7 +381,8 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
       }
     }
   }
-  if (const auto* auto_tbl = cfg.GetSubsystemTable("autonomous")) {
+  if (const auto* auto_tbl =
+          talos::config::GetSubsystemTable(cfg, "autonomous")) {
     auto& limits = state.auto_drive_limits.emplace(
         frc::trajectory::kDefaultAutoDriveLimits);
     const auto read_limit = [auto_tbl](std::string_view key, double& limit) {

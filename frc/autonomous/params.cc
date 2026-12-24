@@ -10,6 +10,7 @@
 
 #include "frc/autonomous/field_mirror.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 
 namespace frc::autonomous {
 namespace {
@@ -122,7 +123,8 @@ double RoutineUsableCoordinate(const talos::Node& node,
 
 bool HasSubsystemParam(const talos::config::RobotConfig& config,
                        std::string_view subsystem, std::string_view key) {
-  const toml::table* sub = config.GetSubsystemTable(std::string{subsystem});
+  const toml::table* sub =
+      talos::config::GetSubsystemTable(config, std::string{subsystem});
   if (sub == nullptr) return false;
   return ContainsDottedKey(*sub, key);
 }
@@ -130,7 +132,8 @@ bool HasSubsystemParam(const talos::config::RobotConfig& config,
 bool HasRoutineParam(const talos::config::RobotConfig& config,
                      std::string_view subsystem, std::string_view routine_name,
                      std::string_view key) {
-  const toml::table* sub = config.GetSubsystemTable(std::string{subsystem});
+  const toml::table* sub =
+      talos::config::GetSubsystemTable(config, std::string{subsystem});
   if (sub == nullptr) return false;
   const toml::table* routine_tbl = (*sub)["routine"].as_table();
   if (routine_tbl == nullptr) return false;
@@ -144,7 +147,8 @@ std::optional<double> FindSubsystemMotorMaxVelocityRps(
     std::string_view motor_name, std::string_view node_name) {
   const std::string sub_str{subsystem};
   const auto* devices = config.GetDevices(sub_str);
-  if (config.GetSubsystemTable(sub_str) == nullptr && devices == nullptr) {
+  if (talos::config::GetSubsystemTable(config, sub_str) == nullptr &&
+      devices == nullptr) {
     return std::nullopt;
   }
   if (devices != nullptr) {

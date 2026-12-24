@@ -8,6 +8,7 @@
 
 #include "bridge/topics.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/events/log/format.h"
 #include "talOS/events/log/log_writer.h"
@@ -62,8 +63,9 @@ std::size_t CommandBytes(std::size_t motors, std::size_t digital_outputs,
 
 int64_t MemberPeriodUs(const config::RobotConfig& config,
                        std::string_view member) {
-  return config.toml_data["subsystems"][member]["period_us"].value_or<int64_t>(
-      config.toml_data["robot"]["period_us"].value_or<int64_t>(5000));
+  return talos::config::TomlData(config)["subsystems"][member]["period_us"]
+      .value_or<int64_t>(talos::config::TomlData(config)["robot"]["period_us"]
+                             .value_or<int64_t>(5000));
 }
 
 TopicLoads DeclaredTopicLoads(const std::vector<NodeDescription>& described,

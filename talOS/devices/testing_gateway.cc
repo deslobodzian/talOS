@@ -9,6 +9,7 @@
 
 #include "bridge/bridge_status_generated.h"
 #include "bridge/topics.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/devices/access.h"
 #include "talOS/devices/testing_internal.h"
 #include "talOS/hardware/gate.h"
@@ -92,7 +93,7 @@ void CommandMerger::Initialize(const config::RobotConfig& config,
   for (const auto& [name, devices] : config.subsystems) {
     if (!devices.owns_actuators()) continue;
     std::uint32_t period_us = hw.period_us;
-    if (const auto* table = config.GetSubsystemTable(name)) {
+    if (const auto* table = talos::config::GetSubsystemTable(config, name)) {
       period_us =
           static_cast<std::uint32_t>((*table)["period_us"].value_or(period_us));
     }

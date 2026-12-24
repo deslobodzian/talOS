@@ -10,6 +10,7 @@
 #include <numbers>
 #include <stdexcept>
 
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/sim_noise.h"
 #include "talOS/hardware/sim_vision_id.h"
 #include "talOS/simulation/mujoco/plant_internal.h"
@@ -69,7 +70,7 @@ std::optional<double> ReadOptionalTomlNumber(const toml::table* table,
 
 VisionCamera ParseVisionCameraConfig(const config::RobotConfig& config,
                                      const std::string& cam_name) {
-  const toml::table* sub = config.GetSubsystemTable(cam_name);
+  const toml::table* sub = talos::config::GetSubsystemTable(config, cam_name);
   const toml::table* cam_tbl = nullptr;
   const toml::table* mount_tbl = nullptr;
   std::string table_prefix;
@@ -82,7 +83,8 @@ VisionCamera ParseVisionCameraConfig(const config::RobotConfig& config,
   } else {
     std::string owner;
     const toml::table* entry = nullptr;
-    if (const auto* subs = config.toml_data["subsystems"].as_table()) {
+    if (const auto* subs =
+            talos::config::TomlData(config)["subsystems"].as_table()) {
       for (const auto& [sub_key, sub_node] : *subs) {
         const auto* sub_tbl = sub_node.as_table();
         if (sub_tbl == nullptr) continue;

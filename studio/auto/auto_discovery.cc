@@ -39,6 +39,7 @@ extern char** environ;
 #include "studio/auto/auto_http_util.h"
 #include "studio/auto/auto_toml.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 
 namespace studio::auto_builder::internal {
 namespace {
@@ -260,7 +261,8 @@ void LoadDiskWorkspace(WorkspaceState& state) {
 
   std::set<std::string> sub_names;
   for (const auto& [sname, _] : cfg.subsystems) sub_names.insert(sname);
-  if (const auto* subs_tbl = cfg.toml_data["subsystems"].as_table()) {
+  if (const auto* subs_tbl =
+          talos::config::TomlData(cfg)["subsystems"].as_table()) {
     for (const auto& [sname, _] : *subs_tbl) {
       sub_names.insert(std::string(sname.str()));
     }
@@ -271,11 +273,13 @@ void LoadDiskWorkspace(WorkspaceState& state) {
   PopulateDynamicsFromConfig(cfg, state);
 
   const toml::table* chassis_tbl = nullptr;
-  if (const auto* sim_tbl = cfg.toml_data["simulation"].as_table()) {
+  if (const auto* sim_tbl =
+          talos::config::TomlData(cfg)["simulation"].as_table()) {
     chassis_tbl = (*sim_tbl)["chassis"].as_table();
   }
   const toml::table* dt_geom_tbl = nullptr;
-  if (const auto* dt_tbl = cfg.GetSubsystemTable("drivetrain")) {
+  if (const auto* dt_tbl =
+          talos::config::GetSubsystemTable(cfg, "drivetrain")) {
     dt_geom_tbl = (*dt_tbl)["geometry"].as_table();
   }
   std::optional<fs::path> mujoco_robot_model;
@@ -300,7 +304,8 @@ void LoadDiskWorkspace(WorkspaceState& state) {
       state.config_trajectory_files.emplace(tname, fs::path(tpath));
     }
   }
-  if (const auto* auto_tbl = cfg.GetSubsystemTable("autonomous")) {
+  if (const auto* auto_tbl =
+          talos::config::GetSubsystemTable(cfg, "autonomous")) {
     ParseAutonomousPoses(*auto_tbl, state.poses);
     ParseAutonomousActions(*auto_tbl, state.actions);
     ParseAutonomousRoutines(*auto_tbl, state.routines);

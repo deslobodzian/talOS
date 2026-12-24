@@ -21,6 +21,8 @@ build:release --workspace_status_command=tools/workspace_status.sh
 # output would never be read again.
 build:gcp --remote_cache=grpc://10.10.0.10:9092
 build:gcp --disk_cache=
+build:gcp --remote_download_minimal
 build:gcp --remote_cache_compression
+build:gcp --experimental_remote_cache_async
 build:gcp --remote_upload_local_results=true
 build:gcp --remote_timeout=60

@@ -17,6 +17,7 @@
 #include "geometry/geometry_generated.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/node/testing.h"
 #include "world/world_generated.h"
@@ -60,17 +61,18 @@ TEST(CrossHostConfigTest, ParsesLinuxAndMacConfigsCleanly) {
   EXPECT_TRUE(linux_cfg.simulation_only);
   EXPECT_FALSE(linux_cfg.hardware.commissioned);
   EXPECT_TRUE(linux_cfg.field.has_value());
-  ASSERT_NE(linux_cfg.GetSubsystemTable("rtms_udp"), nullptr);
-  ASSERT_NE(linux_cfg.GetSubsystemTable("world_observer"), nullptr);
+  ASSERT_NE(talos::config::GetSubsystemTable(linux_cfg, "rtms_udp"), nullptr);
+  ASSERT_NE(talos::config::GetSubsystemTable(linux_cfg, "world_observer"),
+            nullptr);
 
   const auto mac_cfg =
       talos::config::ParseRobotConfig(RunfilePath("MAC_VISION_TOML"));
   EXPECT_TRUE(mac_cfg.simulation_only);
   EXPECT_FALSE(mac_cfg.hardware.commissioned);
   EXPECT_TRUE(mac_cfg.field.has_value());
-  ASSERT_NE(mac_cfg.GetSubsystemTable("vision"), nullptr);
-  ASSERT_NE(mac_cfg.GetSubsystemTable("world"), nullptr);
-  ASSERT_NE(mac_cfg.GetSubsystemTable("rtms_udp"), nullptr);
+  ASSERT_NE(talos::config::GetSubsystemTable(mac_cfg, "vision"), nullptr);
+  ASSERT_NE(talos::config::GetSubsystemTable(mac_cfg, "world"), nullptr);
+  ASSERT_NE(talos::config::GetSubsystemTable(mac_cfg, "rtms_udp"), nullptr);
 }
 
 // REQ-CONTRACT-25, REQ-CONTRACT-26, REQ-RT-06: End-to-end cross-host node

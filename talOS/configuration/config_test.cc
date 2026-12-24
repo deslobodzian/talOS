@@ -17,6 +17,7 @@
 
 #include "talOS/configuration/config_parser.h"
 #include "talOS/configuration/config_test_support.h"
+#include "talOS/configuration/config_toml.h"
 
 namespace talos::config {
 namespace {
@@ -823,7 +824,8 @@ std::vector<std::string> Strings(const toml::table& t, const char* key) {
 
 std::vector<std::string> Nodes(const RobotConfig& cfg) {
   std::vector<std::string> out;
-  for (auto&& [name, sub] : *cfg.toml_data["subsystems"].as_table()) {
+  for (auto&& [name, sub] :
+       *talos::config::TomlData(cfg)["subsystems"].as_table()) {
     if (auto node = (*sub.as_table())["node"].value<std::string>()) {
       out.push_back(*node);
     }

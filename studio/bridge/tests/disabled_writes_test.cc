@@ -27,6 +27,7 @@
 
 #include "studio/bridge/toml_patch.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/node/handles.h"
 
 namespace studio {
@@ -902,10 +903,10 @@ gravity_type = "ElevatorStatic"
   EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].slots[1].p, 0.8);
   EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].slots[1].v, 0.11);
   EXPECT_DOUBLE_EQ(reparsed.hardware.motors[0].cruise_velocity_rps, 20.0);
-  EXPECT_DOUBLE_EQ(
-      reparsed.toml_data["subsystems"]["arm"]["limits"]["max_speed_rps"]
-          .value_or(0.0),
-      18.5);
+  EXPECT_DOUBLE_EQ(talos::config::TomlData(
+                       reparsed)["subsystems"]["arm"]["limits"]["max_speed_rps"]
+                       .value_or(0.0),
+                   18.5);
 }
 
 // REQ-SAFE-49: Disk modification between read and save triggers 409

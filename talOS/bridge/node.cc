@@ -21,6 +21,7 @@
 #include "bridge/topics.h"
 #include "talOS/bridge/node_internal.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/events/os/poller.h"
 #include "talOS/hardware/can_buses.h"
@@ -146,7 +147,8 @@ HardwareNode::HardwareNode(config::RobotConfig robot_config,
     tracker.name = name;
     tracker.devices = devs;
     tracker.period_us = s.config_.period_us;
-    if (const auto* tbl = s.robot_config_.GetSubsystemTable(name)) {
+    if (const auto* tbl =
+            talos::config::GetSubsystemTable(s.robot_config_, name)) {
       tracker.period_us = static_cast<uint32_t>(
           (*tbl)["period_us"].value_or(s.config_.period_us));
     }

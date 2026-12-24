@@ -11,6 +11,7 @@
 
 #include "talOS/configuration/config_parser.h"
 #include "talOS/configuration/config_test_support.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/config_wire.h"
 
 namespace talos::config {

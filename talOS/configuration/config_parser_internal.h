@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/config.h"
 
 namespace talos::config::internal {

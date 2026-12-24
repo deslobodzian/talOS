@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "sim/topics.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/sim_plant.h"
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/simulation/mujoco/plant_internal.h"
@@ -260,7 +261,7 @@ void MujocoGatewayExtension::Configure(
 
   if (new_plant->chassis()) {
     const toml::node_view<const toml::node> simulation =
-        config.toml_data["simulation"];
+        talos::config::TomlData(config)["simulation"];
     if (simulation["wheel_radius_m"]) {
       throw std::invalid_argument(OwnsChassis("[simulation] wheel_radius_m"));
     }

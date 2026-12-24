@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/config.h"
 #include "talOS/hardware/config_wire.h"
 #include "talOS/protocol/fuzz_corpus.h"
@@ -75,7 +76,7 @@ void CheckAcceptedConfig(const talos::config::RobotConfig& parsed) {
   // An actuator owner's period is at most a quarter of the timeout.
   for (const auto& [name, devices] : parsed.subsystems) {
     if (!devices.owns_actuators()) continue;
-    const auto* table = parsed.GetSubsystemTable(name);
+    const auto* table = talos::config::GetSubsystemTable(parsed, name);
     ASSERT_NE(table, nullptr) << name;
     const auto own = (*table)["period_us"].value<int64_t>();
     const int64_t period = own.value_or(c.period_us);
@@ -89,7 +90,7 @@ void CheckAcceptedConfig(const talos::config::RobotConfig& parsed) {
   // [simulation] is the robot config's alone: no subsystem's table, where
   // it would be a node parameter no simulator reads, carries it.
   for (const auto& [name, devices] : parsed.subsystems) {
-    const auto* table = parsed.GetSubsystemTable(name);
+    const auto* table = talos::config::GetSubsystemTable(parsed, name);
     EXPECT_FALSE(table != nullptr && table->contains("simulation")) << name;
   }
 
@@ -220,10 +221,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
   }
   CheckAcceptedConfig(parsed);
   std::ostringstream encoded;
-  encoded << toml::toml_formatter{parsed.toml_data};
+  encoded << toml::toml_formatter{talos::config::TomlData(parsed)};
   const auto again = talos::config::ParseRobotConfigString(encoded.str());
   std::ostringstream canonical;
-  canonical << toml::toml_formatter{again.toml_data};
+  canonical << toml::toml_formatter{talos::config::TomlData(again)};
   EXPECT_EQ(canonical.str(), encoded.str());
   return 0;
 }

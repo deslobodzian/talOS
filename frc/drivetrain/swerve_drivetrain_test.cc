@@ -24,6 +24,7 @@
 
 #include "drivetrain/topics.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/devices/testing.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/node/allocation_probe.h"
@@ -213,7 +214,8 @@ TEST_F(DrivetrainTest, DeclaresEveryGeometryKeyTheConfigSets) {
     if (read.subsystem == "drivetrain") declared.push_back(read.key);
   }
   const auto config = Config();
-  const toml::table* table = config.GetSubsystemTable("drivetrain", "geometry");
+  const toml::table* table =
+      talos::config::GetSubsystemTable(config, "drivetrain", "geometry");
   ASSERT_NE(table, nullptr);
   std::vector<std::string> set;
   for (const auto& [key, value] : *table) {

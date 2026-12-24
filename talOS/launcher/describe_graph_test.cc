@@ -18,6 +18,7 @@
 
 #include "schema_test/shapes_generated.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/devices/target.h"
 #include "talOS/events/manifest.h"
 #include "talOS/introspection/names.h"
@@ -1002,7 +1003,7 @@ slot0 = { p = 0.2, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
   // Framework sub-tables without unit-suffixed keys (e.g. motors, sensors)
   // are skipped even when they hold arbitrary unitless numeric keys.
   config::RobotConfig raw;
-  raw.toml_data = toml::parse(R"(
+  talos::config::MutableTomlData(raw) = toml::parse(R"(
 [subsystems.s.motors.m]
 can_id = 1
 wobble = 2

@@ -359,8 +359,8 @@ RobotConfig ParseRobotConfigTableImpl(toml::table tbl, bool validate_hardware,
         "top-level 'include' requires file resolution (ParseRobotConfig)");
   }
   RobotConfig result;
-  result.toml_data = std::move(tbl);
-  const toml::table& root = result.toml_data;
+  MutableTomlData(result) = std::move(tbl);
+  const toml::table& root = TomlData(result);
 
   internal::ParseRobotSection(root, result);
   internal::ParseStudioSection(root, result);
@@ -611,6 +611,44 @@ std::vector<std::string> SubsystemKeyFiles(const std::string& path,
   return out;
 }
 
+struct RawTomlTable {
+  toml::table table;
+};
+
+TomlTableHandle::TomlTableHandle()
+    : storage_(std::make_unique<RawTomlTable>()) {}
+
+TomlTableHandle::~TomlTableHandle() = default;
+
+TomlTableHandle::TomlTableHandle(const TomlTableHandle& other)
+    : storage_(std::make_unique<RawTomlTable>(
+          other.storage_ ? *other.storage_ : RawTomlTable{})) {}
+
+TomlTableHandle& TomlTableHandle::operator=(const TomlTableHandle& other) {
+  if (this != &other) {
+    storage_ = std::make_unique<RawTomlTable>(other.storage_ ? *other.storage_
+                                                             : RawTomlTable{});
+  }
+  return *this;
+}
+
+TomlTableHandle::TomlTableHandle(TomlTableHandle&& other) noexcept = default;
+
+TomlTableHandle& TomlTableHandle::operator=(TomlTableHandle&& other) noexcept =
+    default;
+
+const toml::table& TomlData(const RobotConfig& config) {
+  static const toml::table kEmpty;
+  return config.raw_toml.raw() ? config.raw_toml.raw()->table : kEmpty;
+}
+
+toml::table& MutableTomlData(RobotConfig& config) {
+  if (!config.raw_toml.raw()) {
+    config.raw_toml = TomlTableHandle{};
+  }
+  return config.raw_toml.raw()->table;
+}
+
 const hardware::Devices* RobotConfig::GetDevices(
     const std::string& subsystem) const {
   const auto it = subsystems.find(subsystem);
@@ -618,9 +656,10 @@ const hardware::Devices* RobotConfig::GetDevices(
   return nullptr;
 }
 
-const toml::table* RobotConfig::GetSubsystemTable(
-    const std::string& subsystem, const std::string& section) const {
-  if (const auto* subs = toml_data["subsystems"].as_table()) {
+const toml::table* GetSubsystemTable(const RobotConfig& config,
+                                     const std::string& subsystem,
+                                     const std::string& section) {
+  if (const auto* subs = TomlData(config)["subsystems"].as_table()) {
     if (const auto* sub = (*subs)[subsystem].as_table()) {
       if (section.empty()) return sub;
       return (*sub)[section].as_table();

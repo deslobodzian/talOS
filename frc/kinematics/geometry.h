@@ -16,6 +16,7 @@
 
 #include "frc/kinematics/swerve.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/devices/devices.h"
 #include "talOS/node/node.h"
 
@@ -214,7 +215,8 @@ inline SwerveGeometry BuildSwerveGeometry(
 inline SwerveGeometry BuildSwerveGeometry(
     const talos::config::RobotConfig& config, std::string_view subsystem) {
   const std::string name{subsystem};
-  const toml::table* geometry = config.GetSubsystemTable(name, "geometry");
+  const toml::table* geometry =
+      talos::config::GetSubsystemTable(config, name, "geometry");
   if (!geometry)
     throw std::invalid_argument("configuration is missing [subsystems." + name +
                                 ".geometry]");

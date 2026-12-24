@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 
 namespace fs = std::filesystem;
 

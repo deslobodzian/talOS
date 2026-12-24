@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/launcher/console_line.h"
@@ -212,9 +213,10 @@ void Launcher::PrepareLaunch(
   launch.declared = described.declared.sources;
   launch.holds_stop = described.answered && described.declared.holds_stop;
   const int64_t period_us =
-      robot_config.toml_data["subsystems"][proc.name]["period_us"].value_or(
-          robot_config.toml_data["robot"]["period_us"].value_or(
-              kDefaultPeriodUs));
+      talos::config::TomlData(
+          robot_config)["subsystems"][proc.name]["period_us"]
+          .value_or(talos::config::TomlData(robot_config)["robot"]["period_us"]
+                        .value_or(kDefaultPeriodUs));
   launch.limits = {
       HeartbeatTimeout(period_us, options_.heartbeat_periods),
       std::chrono::milliseconds{options_.heartbeat_startup_grace_ms},

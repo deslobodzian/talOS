@@ -18,6 +18,7 @@
 #include "studio/http/toml_editor.h"
 #include "studio/http/toml_text_util.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/launcher/file_digest.h"
 #include "toml.hpp"
 

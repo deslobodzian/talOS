@@ -157,17 +157,8 @@ Node::Node(detail::NodeSetup setup) : impl_{std::make_unique<Impl>()} {
     }
   }
 
-  std::int64_t period_us = impl.config->hardware.period_us;
-  if (const toml::table* table = impl.Table()) {
-    if (const auto node = (*table)["period_us"]) {
-      const auto value = node.value_exact<std::int64_t>();
-      if (!value) {
-        throw std::invalid_argument(impl.name +
-                                    ": period_us must be an integer");
-      }
-      period_us = *value;
-    }
-  }
+  const std::int64_t period_us =
+      impl.PeriodUsOverride().value_or(impl.config->hardware.period_us);
   constexpr std::int64_t kMaxPeriodUs =
       std::numeric_limits<std::int64_t>::max() / kNsPerUs;
   if (period_us <= 0 || period_us > kMaxPeriodUs) {

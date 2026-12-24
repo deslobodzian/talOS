@@ -17,6 +17,7 @@
 #include "frc/kinematics/swerve.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 
 namespace drivetrain {
 namespace {
@@ -296,7 +297,7 @@ TEST(Swerve, ForwardKinematicsHandlesOffCenterNonSquareLayout) {
 TEST(SwerveGeometry, RejectsUnknownAndCrossedDeviceReferences) {
   const auto config = Config();
   const toml::table* geometry =
-      config.GetSubsystemTable("drivetrain", "geometry");
+      talos::config::GetSubsystemTable(config, "drivetrain", "geometry");
   ASSERT_NE(geometry, nullptr);
 
   auto mutated = *geometry;
@@ -371,7 +372,7 @@ TEST(SwerveGeometry, RejectsUnknownAndCrossedDeviceReferences) {
 TEST(SwerveGeometry, RequiresExactlyFourModulesAndAPositiveWheelRadius) {
   const auto config = Config();
   const toml::table* geometry =
-      config.GetSubsystemTable("drivetrain", "geometry");
+      talos::config::GetSubsystemTable(config, "drivetrain", "geometry");
   ASSERT_NE(geometry, nullptr);
 
   auto short_table = *geometry;
@@ -413,7 +414,7 @@ TEST(Swerve, SteerCouplingSignAndZeroDefault) {
 TEST(SwerveGeometry, CoupleRatioIsFiniteAndBounded) {
   const auto config = Config();
   const toml::table* geometry =
-      config.GetSubsystemTable("drivetrain", "geometry");
+      talos::config::GetSubsystemTable(config, "drivetrain", "geometry");
   ASSERT_NE(geometry, nullptr);
   for (const double bad :
        {std::numeric_limits<double>::quiet_NaN(), 10.5, -10.5}) {
@@ -452,7 +453,8 @@ TEST(SwerveGeometry, CouplingDividesByTheDriveRatio) {
   auto config = Config();
   for (auto& motor : config.hardware.motors)
     if (motor.name == "front_left_drive") motor.sensor_to_mechanism_ratio = 2.0;
-  auto table = *config.GetSubsystemTable("drivetrain", "geometry");
+  auto table =
+      *talos::config::GetSubsystemTable(config, "drivetrain", "geometry");
   table.insert_or_assign("couple_ratio", 0.5);
   const SwerveGeometry built = BuildSwerveGeometry(config, "drivetrain", table);
   EXPECT_EQ(built.modules[2].drive_per_steer_rot, 0.25);
@@ -466,7 +468,8 @@ TEST(SwerveGeometry, CouplingNeedsARotorFeedbackDrive) {
   for (auto& motor : config.hardware.motors)
     if (motor.name == "front_left_drive")
       motor.feedback = talos::hardware::Feedback::kRemoteCANcoder;
-  auto table = *config.GetSubsystemTable("drivetrain", "geometry");
+  auto table =
+      *talos::config::GetSubsystemTable(config, "drivetrain", "geometry");
   table.insert_or_assign("couple_ratio", 0.5);
   EXPECT_THROW(BuildSwerveGeometry(config, "drivetrain", table),
                std::invalid_argument);

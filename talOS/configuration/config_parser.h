@@ -30,9 +30,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -46,14 +46,35 @@
 #include "talOS/configuration/studio_config.h"
 #include "talOS/configuration/target_policy.h"
 #include "talOS/hardware/config.h"
-#include "toml.hpp"
 
 namespace talos::config {
+
+struct RawTomlTable;
+
+// Value-semantic owning handle for a parsed TOML document. Keeps toml.hpp out
+// of config_parser.h so callers that only read typed RobotConfig fields skip
+// parsing ~88k lines of TOML/iostream headers; include config_toml.h for raw
+// table access (TomlData, MutableTomlData, GetSubsystemTable).
+class TomlTableHandle {
+ public:
+  TomlTableHandle();
+  ~TomlTableHandle();
+  TomlTableHandle(const TomlTableHandle& other);
+  TomlTableHandle& operator=(const TomlTableHandle& other);
+  TomlTableHandle(TomlTableHandle&& other) noexcept;
+  TomlTableHandle& operator=(TomlTableHandle&& other) noexcept;
+
+  RawTomlTable* raw() noexcept { return storage_.get(); }
+  const RawTomlTable* raw() const noexcept { return storage_.get(); }
+
+ private:
+  std::unique_ptr<RawTomlTable> storage_;
+};
 
 struct RobotConfig {
   hardware::Config hardware;
   std::map<std::string, hardware::Devices> subsystems;
-  toml::table toml_data;
+  TomlTableHandle raw_toml;
 
   // Deployment addressing: where the controller processor (RoboRIO gateway)
   // lives as seen from this companion. Loopback by default, so simulation and
@@ -103,9 +124,6 @@ struct RobotConfig {
   std::optional<FieldConfig> field;  // unset: no [field]
 
   const hardware::Devices* GetDevices(const std::string& subsystem) const;
-
-  const toml::table* GetSubsystemTable(const std::string& subsystem,
-                                       const std::string& section = "") const;
 
   // [robot.targets], and each subsystem's policy with its [targets] applied.
   TargetPolicy targets;
@@ -176,9 +194,6 @@ static_assert(std::ranges::all_of(kSections, [](const auto& section) {
 // Kept in the header for tools/new_subsystem_test.py, as kSections is.
 inline constexpr std::string_view kRobotConfigSections[] = {"simulation"};
 
-// Read and parse one TOML file; every error names the file.
-toml::table ParseTomlFile(const std::string& path);
-
 // The default DataFile: config load needs only each file's existence.
 void IgnoreDataFile(const std::string& path, const std::string& label);
 
@@ -214,30 +229,7 @@ uint16_t ResolveLocalPort(const RobotConfig& config, uint16_t cli_override);
 std::string ResolveNodeTopic(const RobotConfig& config, std::string_view node,
                              std::string_view topic);
 
-// Parses the canonical single-file view. toml_data keeps the table, which is
-// what GetSubsystemTable answers from. Build-time resolution can parse an
-// incomplete hardware inventory; only runtime requires a deployable inventory.
-RobotConfig ParseRobotConfigTable(toml::table tbl,
-                                  bool validate_hardware = true);
-
 RobotConfig ParseRobotConfigString(std::string_view toml_content);
-
-// Resolve once for runtime and build tools. Readers may track dependencies or
-// supply pending file contents without changing include/manifest semantics.
-// A config file (`path`, its include, subsystem and defaults files) whose
-// name does not end in `.toml` is refused before `read` sees it.
-// `data(path, label)` sees every non-TOML file the config names (the
-// effective [trajectories] entries, [studio] dashboard,
-// [simulation.mujoco] robot_model, robot_model_files, field_model,
-// field_model_files, and [simulation.mujoco.vision] field_layout), resolved
-// against the file that names it, with a label naming that file and the key,
-// before config load requires it to exist.
-toml::table ResolveRobotConfig(
-    const std::string& path,
-    const std::function<toml::table(const std::string&)>& read =
-        detail::ParseTomlFile,
-    const std::function<void(const std::string&, const std::string&)>& data =
-        detail::IgnoreDataFile);
 
 RobotConfig ParseRobotConfig(const std::string& path);
 

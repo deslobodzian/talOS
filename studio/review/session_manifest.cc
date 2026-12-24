@@ -21,6 +21,7 @@
 #include "studio/http/path_confinement.h"
 #include "studio/review/session_internal.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/events/log/log_reader.h"
 
 namespace studio::review::detail {

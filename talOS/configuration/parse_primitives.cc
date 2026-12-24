@@ -527,7 +527,7 @@ uint16_t ResolveLocalPort(const RobotConfig& config, uint16_t cli_override) {
 std::string ResolveNodeTopic(const RobotConfig& config, std::string_view node,
                              std::string_view topic) {
   const toml::table* remap =
-      config.GetSubsystemTable(std::string{node}, "remap");
+      GetSubsystemTable(config, std::string{node}, "remap");
   const auto lookup = [&](std::string_view key) -> std::optional<std::string> {
     if (remap == nullptr) return std::nullopt;
     const auto entry = (*remap)[key];

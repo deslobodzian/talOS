@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/introspection/names.h"
 #include "talOS/telemetry/channels.h"
 #include "talOS/telemetry/telemetry_generated.h"
@@ -155,7 +156,8 @@ bool MatchesGlobs(std::string_view topic,
 std::vector<LabelSpec> ParseLabelSpecs(const config::RobotConfig& config,
                                        std::string_view subsystem,
                                        const LabelParamHooks& hooks) {
-  const toml::table* table = config.GetSubsystemTable(std::string{subsystem});
+  const toml::table* table =
+      talos::config::GetSubsystemTable(config, std::string{subsystem});
   if (table == nullptr || !table->contains("labels")) {
     if (hooks.on_own_string) {
       hooks.on_own_string("labels[0].channel");
@@ -220,7 +222,8 @@ std::vector<LabelSpec> ParseLabelSpecs(const config::RobotConfig& config,
     const std::string src_subsystem = from.substr(0, dot);
     const std::string src_key = from.substr(dot + 1);
 
-    const toml::table* src_table = config.GetSubsystemTable(src_subsystem);
+    const toml::table* src_table =
+        talos::config::GetSubsystemTable(config, src_subsystem);
     if (src_table == nullptr) {
       RefuseLabel(key, "from",
                   "'" + from + "': no [subsystems." + src_subsystem +
@@ -360,7 +363,8 @@ void CheckDashboardAgainstDictionary(
 std::vector<std::string> ReadTelemetryGlobParam(
     const config::RobotConfig& config, std::string_view subsystem,
     std::string_view key, std::vector<std::string> fallback) {
-  const toml::table* table = config.GetSubsystemTable(std::string{subsystem});
+  const toml::table* table =
+      talos::config::GetSubsystemTable(config, std::string{subsystem});
   if (table == nullptr) return fallback;
   const toml::node* node = table->get(key);
   if (node == nullptr) return fallback;

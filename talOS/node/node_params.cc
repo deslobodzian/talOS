@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/node/access.h"
 #include "talOS/node/node.h"
@@ -17,8 +18,25 @@
 
 namespace talos {
 
-const toml::table* Node::Impl::Table() const {
-  return config->GetSubsystemTable(name);
+namespace {
+
+const toml::table* SubsystemTable(const config::RobotConfig& config,
+                                  const std::string& name) {
+  return config::GetSubsystemTable(config, name);
+}
+
+}  // namespace
+
+std::optional<std::int64_t> Node::Impl::PeriodUsOverride() const {
+  const toml::table* table = SubsystemTable(*config, name);
+  if (table == nullptr) return std::nullopt;
+  const auto node = (*table)["period_us"];
+  if (!node) return std::nullopt;
+  const auto value = node.value_exact<std::int64_t>();
+  if (!value) {
+    throw std::invalid_argument(name + ": period_us must be an integer");
+  }
+  return value;
 }
 
 void Node::Impl::RecordParam(std::string_view subsystem,
@@ -31,29 +49,32 @@ void Node::Impl::RecordParam(std::string_view subsystem,
   }
 }
 
-toml::node_view<const toml::node> Node::Impl::Param(
-    std::string_view key, std::optional<std::string_view> subsystem) const {
+namespace detail {
+
+namespace {
+
+template <class Impl>
+toml::node_view<const toml::node> LookupParam(
+    const Impl& impl, std::string_view key,
+    std::optional<std::string_view> subsystem) {
   if (!subsystem) {
-    RecordParam(name, key);
-    const toml::table* table = Table();
+    impl.RecordParam(impl.name, key);
+    const toml::table* table = SubsystemTable(*impl.config, impl.name);
     if (table == nullptr) return {};
     return table->at_path(key);
   }
-  CheckOpen("param_of");
-  const toml::table* table = config->GetSubsystemTable(std::string{*subsystem});
+  impl.CheckOpen("param_of");
+  const toml::table* table =
+      config::GetSubsystemTable(*impl.config, std::string{*subsystem});
   if (table == nullptr) {
-    throw std::invalid_argument(name + ": param_of('" +
+    throw std::invalid_argument(impl.name + ": param_of('" +
                                 std::string{*subsystem} + "', '" +
                                 std::string{key} + "'): no [subsystems." +
                                 std::string{*subsystem} + "] in the config");
   }
-  RecordParam(*subsystem, key);
+  impl.RecordParam(*subsystem, key);
   return table->at_path(key);
 }
-
-namespace detail {
-
-namespace {
 
 std::string_view TypeName(const toml::node& value) {
   switch (value.type()) {
@@ -128,7 +149,7 @@ std::vector<double> DoubleList(const Node& node, std::string_view key,
 std::optional<bool> NodeDetail::find_bool(const Node& node,
                                           std::string_view key,
                                           ParamTable subsystem) {
-  const auto value = node.impl_->Param(key, subsystem);
+  const auto value = LookupParam(*node.impl_, key, subsystem);
   if (!value) return std::nullopt;
   if (auto b = value.value_exact<bool>()) return b;
   param_error(node, key, "must be a boolean", subsystem);
@@ -137,7 +158,7 @@ std::optional<bool> NodeDetail::find_bool(const Node& node,
 std::optional<std::int64_t> NodeDetail::find_int(const Node& node,
                                                  std::string_view key,
                                                  ParamTable subsystem) {
-  const auto value = node.impl_->Param(key, subsystem);
+  const auto value = LookupParam(*node.impl_, key, subsystem);
   if (!value) return std::nullopt;
   if (auto i = value.value_exact<std::int64_t>()) return i;
   param_error(node, key, "must be an integer", subsystem);
@@ -146,7 +167,7 @@ std::optional<std::int64_t> NodeDetail::find_int(const Node& node,
 std::optional<double> NodeDetail::find_double(const Node& node,
                                               std::string_view key,
                                               ParamTable subsystem) {
-  const auto value = node.impl_->Param(key, subsystem);
+  const auto value = LookupParam(*node.impl_, key, subsystem);
   if (!value) return std::nullopt;
   if (value.is_floating_point() || value.is_integer()) {
     if (auto d = value.value<double>()) {
@@ -162,7 +183,7 @@ std::optional<double> NodeDetail::find_double(const Node& node,
 std::optional<std::string> NodeDetail::find_string(const Node& node,
                                                    std::string_view key,
                                                    ParamTable subsystem) {
-  const auto value = node.impl_->Param(key, subsystem);
+  const auto value = LookupParam(*node.impl_, key, subsystem);
   if (!value) return std::nullopt;
   if (auto s = value.value_exact<std::string>()) return s;
   param_error(node, key, "must be a string", subsystem);
@@ -171,7 +192,7 @@ std::optional<std::string> NodeDetail::find_string(const Node& node,
 std::optional<std::vector<std::string>> NodeDetail::find_string_list(
     const Node& node, std::string_view key, ParamTable subsystem) {
   constexpr std::string_view kExpected = "must be an array of strings";
-  const auto value = node.impl_->Param(key, subsystem);
+  const auto value = LookupParam(*node.impl_, key, subsystem);
   if (!value) return std::nullopt;
   const toml::array* array = value.as_array();
   if (array == nullptr) param_error(node, key, kExpected, subsystem);
@@ -181,7 +202,7 @@ std::optional<std::vector<std::string>> NodeDetail::find_string_list(
 std::optional<std::vector<double>> NodeDetail::find_double_list(
     const Node& node, std::string_view key, ParamTable subsystem) {
   constexpr std::string_view kExpected = "must be an array of numbers";
-  const auto value = node.impl_->Param(key, subsystem);
+  const auto value = LookupParam(*node.impl_, key, subsystem);
   if (!value) return std::nullopt;
   const toml::array* array = value.as_array();
   if (array == nullptr) param_error(node, key, kExpected, subsystem);
@@ -191,7 +212,7 @@ std::optional<std::vector<double>> NodeDetail::find_double_list(
 std::optional<ParamValue> NodeAccess::find_param(const Node& node,
                                                  std::string_view key,
                                                  ParamTable subsystem) {
-  const auto value = node.impl_->Param(key, subsystem);
+  const auto value = LookupParam(*node.impl_, key, subsystem);
   if (!value) return std::nullopt;
   if (auto b = value.value_exact<bool>()) return ParamValue{*b};
   if (auto i = value.value_exact<std::int64_t>()) return ParamValue{*i};

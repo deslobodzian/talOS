@@ -133,3 +133,22 @@ test:dev --config=fast
 build:systemcore --platforms=@talos//talOS/build/toolchains/systemcore:linux_aarch64_systemcore
 build:systemcore --dynamic_mode=off
 build:systemcore --cxxopt=-std=c++23 --cxxopt=-O3
+
+# Shared remote build cache (Build without the Bytes). Inherited by dependent
+# robot repositories so students skip compiling @talos//..., @mujoco//...,
+# @tomlplusplus//..., and @googletest//... once CI warms the cache. Read-only
+# by default so developer laptops never poison the team cache; CI passes
+# --config=remote_cache_upload on main.
+build:remote_cache --remote_download_minimal
+build:remote_cache --remote_cache_compression
+build:remote_cache --experimental_remote_cache_async
+build:remote_cache --remote_upload_local_results=false
+build:remote_cache --remote_timeout=30
+build:remote_cache --remote_retries=2
+build:remote_cache_upload --config=remote_cache
+build:remote_cache_upload --remote_upload_local_results=true
+
+# Connect to the team's private GCP bazel-remote-cache VM over a local IAP
+# tunnel (scripts/connect-team-cache.sh): zero public IP, Google IAM auth only.
+build:team_cache --config=remote_cache
+build:team_cache --remote_cache=grpc://127.0.0.1:9092

@@ -22,9 +22,8 @@
 #include "frc/trajectory/straight_line.h"
 #include "frc/trajectory/trajectory.h"
 #include "studio/bridge/disabled_writes_internal.h"
-#include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/geometry/se2.h"
-#include "toml.hpp"
 
 namespace studio {
 namespace {
@@ -150,7 +149,7 @@ std::optional<RobotFootprint> DiscoverRobotFootprint(
     take_pos(ch->width_m, width_m);
   }
   if (!length_m || !width_m) {
-    if (const auto* sim = robot.toml_data["simulation"].as_table()) {
+    if (const auto* sim = TomlData(robot)["simulation"].as_table()) {
       if (const auto* ch = (*sim)["chassis"].as_table()) {
         take_pos((*ch)["length_m"].value<double>(), length_m);
         take_pos((*ch)["width_m"].value<double>(), width_m);
@@ -172,7 +171,7 @@ std::optional<RobotFootprint> DiscoverRobotFootprint(
       has_modules = true;
     };
     if (const auto* dt_geom =
-            robot.GetSubsystemTable("drivetrain", "geometry")) {
+            GetSubsystemTable(robot, "drivetrain", "geometry")) {
       if (const auto* mods = (*dt_geom)["modules"].as_array()) {
         for (const auto& elem : *mods) {
           const auto* m = elem.as_table();
@@ -902,7 +901,7 @@ void PopulateRoutinePlan(const toml::table* rtbl,
 AutoDiscoveryMetadata DiscoverAutoMetadata(
     const talos::config::RobotConfig& robot) {
   AutoDiscoveryMetadata out;
-  const toml::table* auto_tbl = robot.GetSubsystemTable("autonomous");
+  const toml::table* auto_tbl = GetSubsystemTable(robot, "autonomous");
 
   // Field dimensions: [subsystems.autonomous] field_* overrides [field] in
   // robot.toml, falling back to DriveController year-agnostic defaults.
@@ -930,10 +929,10 @@ AutoDiscoveryMetadata DiscoverAutoMetadata(
   if (const auto f = ReadValidAllianceFlip(auto_tbl)) {
     out.field.alliance_flip = *f;
   } else if (const auto pf = ReadValidAllianceFlip(
-                 robot.GetSubsystemTable("pose_estimator"))) {
+                 GetSubsystemTable(robot, "pose_estimator"))) {
     out.field.alliance_flip = *pf;
   } else if (const auto ff =
-                 ReadValidAllianceFlip(robot.toml_data["field"].as_table())) {
+                 ReadValidAllianceFlip(TomlData(robot)["field"].as_table())) {
     out.field.alliance_flip = *ff;
   }
 

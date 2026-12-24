@@ -28,6 +28,7 @@
 #include "bridge/bridge_status_generated.h"
 #include "bridge/topics.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/events/input_replay.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/hardware/packet.h"
@@ -170,7 +171,7 @@ TEST(LauncherTest, StudioBridgeWatchTopicFollowsDescribe) {
 
 TEST(LauncherTest, NumericParametersWithoutAUnitSuffixAreWarned) {
   config::RobotConfig robot;
-  robot.toml_data = toml::parse(R"(
+  talos::config::MutableTomlData(robot) = toml::parse(R"(
 [subsystems.shooter]
 period_us = 5000
 gain = 0.5
@@ -220,7 +221,7 @@ offset_m = 0.5
   ScopedTempDir dir;
   const std::string path = dir.write("parameter_keys.toml", kToml).string();
   config::RobotConfig robot;
-  robot.toml_data = toml::parse(kToml);
+  talos::config::MutableTomlData(robot) = toml::parse(kToml);
 
   NodeDescription elevator{.roster_name = "elevator", .answered = true};
   elevator.declared.params = {{"elevator", "homing_v"},
@@ -968,7 +969,7 @@ TEST(LauncherTest, MaxRestartsComesFromFlagThenConfigThenDefault) {
   };
   const auto raw_with_robot_keys = [](std::string_view keys) {
     config::RobotConfig cfg;
-    cfg.toml_data = toml::parse(FixtureTomlText(keys));
+    talos::config::MutableTomlData(cfg) = toml::parse(FixtureTomlText(keys));
     return cfg;
   };
   int max = -1;

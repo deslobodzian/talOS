@@ -716,7 +716,7 @@ void FinalizeHardwareConfig(const std::vector<RawDevice>& raw_devices,
     // owner's command with its own.
     for (const auto& [name, owned] : result.subsystems) {
       if (!owned.owns_actuators()) continue;
-      const auto* sub_tbl = result.GetSubsystemTable(name);
+      const auto* sub_tbl = GetSubsystemTable(result, name);
       if (sub_tbl == nullptr) {
         throw std::logic_error(
             "[subsystems." + name +

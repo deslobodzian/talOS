@@ -12,6 +12,7 @@
 
 #include "frc/trajectory/swerve_dynamics.h"
 #include "talOS/configuration/config_parser.h"
+#include "talOS/configuration/config_toml.h"
 #include "talOS/hardware/config.h"
 
 namespace frc::autonomous {
@@ -77,7 +78,8 @@ std::optional<frc::trajectory::SwerveDynamicModel> LoadSwerveDynamicsFromConfig(
   if (!config.simulation.chassis.has_value()) {
     return std::nullopt;
   }
-  const toml::table* dt_tbl = config.GetSubsystemTable("drivetrain");
+  const toml::table* dt_tbl =
+      talos::config::GetSubsystemTable(config, "drivetrain");
   const talos::hardware::Devices* dt_devices = config.GetDevices("drivetrain");
   if (dt_tbl == nullptr || dt_devices == nullptr ||
       dt_devices->motors.empty()) {

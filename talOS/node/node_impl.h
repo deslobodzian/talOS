@@ -183,10 +183,8 @@ struct Node::Impl {
       const Node& node);
 
   // Parameters (node_params.cc).
-  const toml::table* Table() const;
+  std::optional<std::int64_t> PeriodUsOverride() const;
   void RecordParam(std::string_view subsystem, std::string_view key) const;
-  toml::node_view<const toml::node> Param(
-      std::string_view key, std::optional<std::string_view> subsystem) const;
 
   // Timers & tick dispatch (node.cc).
   static void OnTimer(void* object, const event::Context&,
