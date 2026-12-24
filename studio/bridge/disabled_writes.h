@@ -30,6 +30,7 @@
 
 #include "autonomous/autonomous_message_generated.h"
 #include "autonomous/topics.h"
+#include "studio/bridge/auto_trajectory.h"
 #include "studio/bridge/toml_patch.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/hardware/config.h"
@@ -126,18 +127,6 @@ std::string AllowedCorsOriginForHeaders(
 struct ApiResponse {
   int status{200};
   std::string body;
-};
-
-struct AutoStartPose {
-  double x_m{0.0};
-  double y_m{0.0};
-  double yaw_rad{0.0};
-};
-
-struct AutoRoutineEntry {
-  int index{0};
-  std::string name;
-  std::optional<AutoStartPose> start_pose;
 };
 
 struct MotorTuningEntry {
@@ -340,6 +329,9 @@ class DisabledWritesManager {
   std::uint32_t command_timeout_us_{kDefaultCommandTimeoutUs};
   DisabledGateTracker gate_;
 
+  AutoFieldMetadata auto_field_;
+  double start_pose_tolerance_m_{kDefaultStartPoseToleranceM};
+  double start_heading_tolerance_rad_{kDefaultStartHeadingToleranceRad};
   std::vector<AutoRoutineEntry> routines_;
   int default_routine_index_{0};
   int active_routine_index_{0};

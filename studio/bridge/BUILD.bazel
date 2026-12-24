@@ -133,17 +133,23 @@ cc_library(
 cc_library(
     name = "disabled_writes",
     srcs = [
+        "auto_trajectory.cc",
         "disabled_writes.cc",
         "disabled_writes_api.cc",
         "disabled_writes_discovery.cc",
         "disabled_writes_internal.h",
         "disabled_writes_tuning.cc",
     ],
-    hdrs = ["disabled_writes.h"],
+    hdrs = [
+        "auto_trajectory.h",
+        "disabled_writes.h",
+    ],
     implementation_deps = [
+        "//frc/trajectory",
         "//studio/http:files",
         "//studio/http:loopback",
         "//talOS/configuration",
+        "//talOS/geometry",
         "//talOS/node",
         "@nlohmann_json//:json",
         "@tomlplusplus//:toml++",
@@ -172,6 +178,18 @@ cc_test(
         ":toml_patch",
         "//talOS/configuration",
         "//talOS/node",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+    ],
+)
+
+cc_test(
+    name = "auto_trajectory_test",
+    size = "small",
+    srcs = ["tests/auto_trajectory_test.cc"],
+    deps = [
+        ":disabled_writes",
+        "//talOS/configuration",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
     ],

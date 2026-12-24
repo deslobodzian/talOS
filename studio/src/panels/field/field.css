@@ -95,6 +95,19 @@
 .field-seek {
   cursor: pointer;
 }
+.field-auto-overlay {
+  pointer-events: none;
+}
+.field-auto-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  fill: #e3ecf5;
+  stroke: #0b121c;
+  stroke-width: 3px;
+  paint-order: stroke fill;
+  stroke-linejoin: round;
+}
 .field-footer {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

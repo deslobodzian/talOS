@@ -34,6 +34,11 @@ struct SimDsOptions {
   bool simulation{false};
   std::uint16_t port{0};
   std::string port_file;
+  // Optional field bounds for POST /api/sim/reset_pose; when both are finite
+  // and positive, x_m must lie in [0, field_length_m] and y_m in
+  // [0, field_width_m].
+  double field_length_m{0.0};
+  double field_width_m{0.0};
 };
 
 struct FieldGlbResult {
@@ -79,6 +84,7 @@ class SimDsClient {
   bool configured() const noexcept { return configured_; }
   bool has_socket() const noexcept { return sock_.valid(); }
   std::uint64_t last_sequence() const noexcept { return last_sequence_; }
+  std::uint64_t last_reset_nonce() const noexcept { return reset_nonce_; }
   std::uint64_t port_file_reads() const noexcept { return port_file_reads_; }
 
   // Resolves the current target loopback port (serving the cached port while
@@ -92,6 +98,13 @@ class SimDsClient {
   // POST /api/sim/ds handler: strictly validates JSON, builds and encodes a
   // VirtualDsPacket, and forwards it over 127.0.0.1 UDP.
   ApiResponse HandlePostSimDs(std::string_view body, std::int64_t now_ns);
+
+  // POST /api/sim/reset_pose handler (REQ-DEV-05, REQ-SAFE-35): strictly
+  // simulation-only; validates finite pose bounds, refuses (409) when enabled
+  // or e-stopped (via both local Virtual-DS state and optional authoritative
+  // DisabledGate), and forwards a monotonic reset-pose command over 127.0.0.1.
+  ApiResponse HandlePostResetPose(std::string_view body, std::int64_t now_ns,
+                                  const DisabledGate* gate = nullptr);
 
  private:
   struct PortFileCache {
@@ -109,19 +122,27 @@ class SimDsClient {
   bool EnsureSocket();
   bool SendDatagram(std::uint16_t port, const std::uint8_t* data,
                     std::size_t bytes);
+  bool SendWithPortRetry(std::uint16_t initial_port, const std::uint8_t* data,
+                         std::size_t bytes, std::uint16_t& sent_port_out);
+  bool IsVirtualDsEnabled(std::int64_t now_ns) const noexcept;
 
   bool simulation_{false};
   bool configured_{false};
   std::uint16_t fixed_port_{0};
   std::string port_file_;
+  double field_length_m_{0.0};
+  double field_width_m_{0.0};
   mutable PortFileCache port_cache_{};
   mutable std::uint64_t port_file_reads_{0};
   studio::http::ScopedFd sock_;
   talos::driver_station::ModeTracker mode_tracker_;
   std::uint64_t sequence_{0};
   std::uint64_t last_sequence_{0};
+  std::uint64_t reset_nonce_{0};
   bool has_sent_{false};
   std::int64_t last_sent_ns_{0};
+  bool last_ds_enabled_{false};
+  bool estop_latched_{false};
 };
 
 }  // namespace studio

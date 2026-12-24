@@ -21,9 +21,21 @@ import {useEffect, useMemo, useRef, useState} from 'react';
 import type {ChangeEvent, PointerEvent as RPointerEvent} from 'react';
 
 import {simTruthPose} from '../../core';
+import {
+  activeRoutineFromOverlay,
+  type AutoTrajectoryPoint,
+  computeStartPoseDelta,
+  flipPoseForAlliance,
+  flipTrajectoryForAlliance,
+  flipWaypointsForAlliance,
+  isRedAlliance,
+  resolveAutoField,
+  useAutoOverlay,
+} from '../../data/auto_overlay';
 import {discoverCameras, discoverEstimate} from '../../data/discovery';
 import {
   useActions,
+  useBridgeHttpUrl,
   useChannelStale,
   useChannelValue,
   useChassis,
@@ -31,6 +43,7 @@ import {
   useManifest,
   usePlayback,
   useRecorded,
+  useRobotStatus,
   useSnapshot,
   useSource,
   useSourceVersion
@@ -59,6 +72,7 @@ export type FieldLayers = {
   truth: boolean;
   cameras: boolean;
   velocity: boolean;
+  autoPath: boolean;
 };
 export type FieldConfig = {
   layers: FieldLayers;
@@ -67,7 +81,7 @@ export type FieldConfig = {
 };
 
 const defaultConfig: FieldConfig = {
-  layers: {trail: true, truth: true, cameras: true, velocity: true},
+  layers: {trail: true, truth: true, cameras: true, velocity: true, autoPath: true},
   trailSeconds: 5,
   follow: false
 };
@@ -89,14 +103,70 @@ function parseConfig(raw: unknown): FieldConfig {
       trail: asBool(layersRaw.trail, defaultConfig.layers.trail),
       truth: asBool(layersRaw.truth, defaultConfig.layers.truth),
       cameras: asBool(layersRaw.cameras, defaultConfig.layers.cameras),
-      velocity: asBool(layersRaw.velocity, defaultConfig.layers.velocity)
+      velocity: asBool(layersRaw.velocity, defaultConfig.layers.velocity),
+      autoPath: asBool(layersRaw.autoPath, defaultConfig.layers.autoPath)
     },
     trailSeconds: Math.min(3600, Math.max(0.5, asNumber(obj.trailSeconds, defaultConfig.trailSeconds))),
     follow: asBool(obj.follow, defaultConfig.follow)
   };
 }
 
-const colors = {estimate: '#48e1cf', truth: '#ffbd69', velocity: '#ffbd69'};
+const colors = {
+  estimate: '#48e1cf',
+  truth: '#ffbd69',
+  velocity: '#ffbd69',
+  autoPath: '#b59bff',
+  autoEvent: '#ffbd69',
+  autoStartOk: '#7ad493',
+  autoStartWarn: '#ffbd69',
+  autoStartBad: '#ff778b'
+};
+
+const AUTO_CHEVRON_SPACING_M = 1.2;
+const AUTO_CHEVRON_MAX_COUNT = 18;
+const AUTO_CHEVRON_MIN_SEG_M = 1e-4;
+const AUTO_CHEVRON_EDGE_MARGIN_M = 0.35;
+
+type PathChevron = {x: number; y: number; angleRad: number};
+
+export function samplePathChevrons(
+    points: readonly AutoTrajectoryPoint[],
+    spacingM = AUTO_CHEVRON_SPACING_M): PathChevron[] {
+  if (points.length < 2 || !Number.isFinite(spacingM) || spacingM <= 0) return [];
+  let totalLen = 0;
+  for (let i = 1; i < points.length; i++) {
+    totalLen += Math.hypot(
+        points[i].x_m - points[i - 1].x_m,
+        points[i].y_m - points[i - 1].y_m);
+  }
+  if (totalLen < AUTO_CHEVRON_EDGE_MARGIN_M * 2) return [];
+  const stepM = Math.max(spacingM, totalLen / (AUTO_CHEVRON_MAX_COUNT + 1));
+  const out: PathChevron[] = [];
+  let nextTarget = Math.max(AUTO_CHEVRON_EDGE_MARGIN_M, stepM * 0.5);
+  let accum = 0;
+  for (let i = 1; i < points.length && out.length < AUTO_CHEVRON_MAX_COUNT; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    const dx = b.x_m - a.x_m;
+    const dy = b.y_m - a.y_m;
+    const segLen = Math.hypot(dx, dy);
+    if (segLen < AUTO_CHEVRON_MIN_SEG_M) continue;
+    const angleRad = Math.atan2(dy, dx);
+    while (nextTarget <= accum + segLen &&
+           nextTarget <= totalLen - AUTO_CHEVRON_EDGE_MARGIN_M &&
+           out.length < AUTO_CHEVRON_MAX_COUNT) {
+      const frac = (nextTarget - accum) / segLen;
+      out.push({
+        x: a.x_m + dx * frac,
+        y: a.y_m + dy * frac,
+        angleRad
+      });
+      nextTarget += stepM;
+    }
+    accum += segLen;
+  }
+  return out;
+}
 
 // Distinct hues for up to eight cameras, assigned by discovery order (which is
 // alphabetical, so the mapping is stable across renders).
@@ -123,7 +193,10 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const sourceVersion = useSourceVersion();
   const actions = useActions();
   const recorded = useRecorded();
+  const bridgeHttpUrl = useBridgeHttpUrl();
+  const robotStatus = useRobotStatus();
   const {manifest} = useManifest();
+  const {snapshot: autoOverlay} = useAutoOverlay(recorded ? null : bridgeHttpUrl);
   const field = manifest?.field ?? null;
   const fieldSize = fieldPx(field);
   const toPy = (y: number) => toPyIn(y, field);
@@ -275,6 +348,63 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const positionError = useChannelValue('derived/pose_error_m');
   const headingError = useChannelValue('derived/heading_error_deg');
 
+  const mismatchAlertChannel = useMemo(
+      () => dictionary.find(
+          c => /^[^/]+\/status\/alert_warning_start_pose_mismatch$/.test(c.name))?.name ?? '',
+      [dictionary]);
+  const mismatchAlertRaw = useChannelValue(mismatchAlertChannel);
+  const mismatchAlertActive = mismatchAlertRaw !== undefined &&
+      Number.isFinite(mismatchAlertRaw) && mismatchAlertRaw !== 0;
+
+  const autoRoutine = useMemo(
+      () => activeRoutineFromOverlay(autoOverlay), [autoOverlay]);
+  const allianceRed = isRedAlliance(robotStatus.ds.alliance);
+  const autoField = useMemo(
+      () => resolveAutoField(autoOverlay.data?.field ?? null, field),
+      [autoOverlay.data?.field, field]);
+
+  const autoStartPose = useMemo(
+      () => autoRoutine?.start_pose ?
+          flipPoseForAlliance(autoRoutine.start_pose, allianceRed, autoField) :
+          null,
+      [autoRoutine, allianceRed, autoField]);
+
+  const autoTrajectory = useMemo(
+      () => autoRoutine ?
+          flipTrajectoryForAlliance(autoRoutine.trajectory, allianceRed, autoField) :
+          [],
+      [autoRoutine, allianceRed, autoField]);
+
+  const autoWaypoints = useMemo(
+      () => autoRoutine ?
+          flipWaypointsForAlliance(autoRoutine.waypoints, allianceRed, autoField) :
+          [],
+      [autoRoutine, allianceRed, autoField]);
+
+  const autoChevrons = useMemo(
+      () => samplePathChevrons(autoTrajectory), [autoTrajectory]);
+
+  const autoStartDelta = useMemo(() => {
+    if (!autoRoutine || !autoStartPose) return null;
+    return computeStartPoseDelta(
+        chassis,
+        autoStartPose,
+        autoRoutine.start_pose_tolerance_m,
+        autoRoutine.start_heading_tolerance_rad);
+  }, [chassis, autoRoutine, autoStartPose]);
+
+  const hasAutoOverlay = Boolean(
+      autoRoutine &&
+      (autoTrajectory.length > 1 || autoWaypoints.length > 0 || autoStartPose !== null));
+
+  const autoStartColor = mismatchAlertActive ?
+      colors.autoStartBad :
+      autoStartDelta === null ?
+      colors.autoPath :
+      autoStartDelta.ok ?
+      colors.autoStartOk :
+      colors.autoStartWarn;
+
   // --- view transform (pan/zoom) -------------------------------------------
 
   const [manualView, setManualView] = useState<Viewport|null>(null);
@@ -286,7 +416,12 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
     ...(robotM ? [robotM] : []),
     ...(config.layers.trail ? trailPoints : []),
     ...(config.layers.truth && truth ? [truth, ...truthTrail] : []),
-    ...(config.layers.cameras ? cameraObs : [])
+    ...(config.layers.cameras ? cameraObs : []),
+    ...(config.layers.autoPath && hasAutoOverlay ? [
+      ...(autoStartPose ? [{x: autoStartPose.x_m, y: autoStartPose.y_m}] : []),
+      ...autoTrajectory.map(p => ({x: p.x_m, y: p.y_m})),
+      ...autoWaypoints.map(w => ({x: w.x_m, y: w.y_m}))
+    ] : [])
   ];
   const wholeView = wholeFieldViewport(field, shown);
   const followRef = useRef({follow: config.follow, robot: robotM, field, whole: wholeView});
@@ -382,6 +517,11 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
         </label>
       ))}
       <label>
+        <input type="checkbox" checked={config.layers.autoPath}
+               onChange={setLayer('autoPath')}/>
+        Auto path
+      </label>
+      <label>
         <input type="checkbox" checked={config.follow} onChange={setFollow}/>
         Follow
       </label>
@@ -406,6 +546,15 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       {config.layers.velocity && velocity && <span><i style={{
         width: 10, height: 2, borderRadius: 0, background: colors.velocity
       }}/>Velocity</span>}
+      {config.layers.autoPath && hasAutoOverlay && autoRoutine && <>
+        <span><i style={{
+          width: 12, height: 2, borderRadius: 0, background: colors.autoPath
+        }}/>Auto: {autoRoutine.name}</span>
+        {autoStartPose && <span><i style={{
+          width: 8, height: 8, borderRadius: '50%',
+          border: `1.5px dashed ${autoStartColor}`, background: 'transparent'
+        }}/>Start tol</span>}
+      </>}
       {config.layers.cameras && cameraObs.map(obs => (
         <span key={obs.name}><i style={{background: obs.color}}/>{obs.name}</span>
       ))}
@@ -443,6 +592,93 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       </> :
        <rect className="field-grid" x={viewBox.x} y={viewBox.y}
              width={viewBox.width} height={viewBox.height} fill="url(#grid)"/>}
+      {config.layers.autoPath && hasAutoOverlay && autoRoutine && (
+        <g className="field-auto-overlay" aria-label={`Planned trajectory for ${autoRoutine.name}`}>
+          {autoTrajectory.length > 1 && (
+            <polyline
+                className="field-auto-path"
+                points={autoTrajectory.map(p => `${toPx(p.x_m)},${toPy(p.y_m)}`).join(' ')}
+                fill="none"
+                stroke={colors.autoPath}
+                strokeWidth="2.5"
+                strokeOpacity="0.82"
+                strokeLinecap="round"
+                strokeLinejoin="round"/>
+          )}
+          {autoChevrons.map((ch, idx) => (
+            <path
+                key={`chev-${idx}`}
+                className="field-auto-chevron"
+                d="M -4.5 -3 L 3 0 L -4.5 3"
+                fill="none"
+                stroke={colors.autoPath}
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeOpacity="0.85"
+                transform={`translate(${toPx(ch.x)} ${toPy(ch.y)}) rotate(${-ch.angleRad * 180 / Math.PI})`}/>
+          ))}
+          {autoStartPose && (
+            <g className="field-auto-start"
+               data-start-ok={autoStartDelta ? String(autoStartDelta.ok && !mismatchAlertActive) : 'unknown'}>
+              <circle
+                  className="field-auto-tolerance-ring"
+                  cx={toPx(autoStartPose.x_m)}
+                  cy={toPy(autoStartPose.y_m)}
+                  r={autoRoutine.start_pose_tolerance_m * PX_PER_M}
+                  fill={autoStartColor + '18'}
+                  stroke={autoStartColor}
+                  strokeWidth="1.5"
+                  strokeDasharray="5 4"/>
+              <g className="field-auto-start-ghost"
+                 opacity="0.72"
+                 strokeDasharray="4 3"
+                 transform={`translate(${toPx(autoStartPose.x_m)} ${toPy(autoStartPose.y_m)}) rotate(${
+                     -autoStartPose.yaw_rad * 180 / Math.PI})`}>
+                <rect x="-20" y="-17" width="40" height="34" rx="3"
+                      fill={autoStartColor + '16'} stroke={autoStartColor} strokeWidth="1.8"/>
+                <path d="M 0 0 H 26 M 19 -4.5 L 26 0 L 19 4.5" fill="none"
+                      stroke={autoStartColor} strokeWidth="1.8"/>
+              </g>
+            </g>
+          )}
+          {autoWaypoints.map((wp, idx) => {
+            const wx = toPx(wp.x_m);
+            const wy = toPy(wp.y_m);
+            const isEvent = wp.kind === 'event';
+            const isGoal = wp.kind === 'goal';
+            const isStart = wp.kind === 'start';
+            const fill = isStart ? autoStartColor :
+                isEvent ? colors.autoEvent : colors.autoPath;
+            return (
+              <g key={`wp-${idx}-${wp.step_index}`}
+                 className={`field-auto-wp kind-${wp.kind}`}>
+                {isEvent ? (
+                  <polygon
+                      points={`${wx},${wy - 6} ${wx + 6},${wy} ${wx},${wy + 6} ${wx - 6},${wy}`}
+                      fill={fill} stroke="#0b121c" strokeWidth="1.5"/>
+                ) : isGoal ? (
+                  <>
+                    <circle cx={wx} cy={wy} r="7" fill="none" stroke={fill} strokeWidth="2"/>
+                    <circle cx={wx} cy={wy} r="3" fill={fill} stroke="#0b121c" strokeWidth="1"/>
+                  </>
+                ) : !isStart || !autoStartPose ? (
+                  <circle cx={wx} cy={wy} r="4.2" fill={fill} stroke="#0b121c" strokeWidth="1.4"/>
+                ) : null}
+                {wp.label && (
+                  <text
+                      className="field-auto-label"
+                      x={wx + (isStart ? 0 : 9)}
+                      y={wy + (isStart ? -24 : -8)}
+                      textAnchor={isStart ? 'middle' : 'start'}>
+                    {wp.label}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+        </g>
+      )}
       {config.layers.truth && truth && <>
         <polyline points={truthTrail.map(point).join(' ')} fill="none"
                   stroke={colors.truth} strokeOpacity=".35" strokeWidth="2"

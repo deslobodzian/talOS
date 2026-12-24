@@ -746,4 +746,100 @@ void MujocoPlant::BuildLeafFreeBodyIndex() {
   leaf_dirty_.assign(leaf_free_bodies_.size(), 0);
 }
 
+bool MujocoPlant::TeleportChassis(double x_m, double y_m, double yaw_rad) {
+  if (failed_ || in_hook_ || !root_free_) return false;
+  if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(yaw_rad)) {
+    return false;
+  }
+  const mjModel* m = model_.get();
+  mjData* d = data_.get();
+  const int root_jnt = m->body_jntadr[root_body_];
+  if (root_jnt < 0 || root_jnt >= m->njnt ||
+      m->jnt_type[root_jnt] != mjJNT_FREE) {
+    return false;
+  }
+  constexpr int kFreeJointQposCount = 7;
+  constexpr int kFreeJointDofCount = 6;
+  constexpr int kBallJointDofCount = 3;
+  constexpr int kScalarJointDofCount = 1;
+  constexpr int kQuatOffset = 3;
+  constexpr std::size_t kQuatSize = 4;
+  constexpr std::size_t kEngineErrorBytes = 512;
+  const int qpos_adr = m->jnt_qposadr[root_jnt];
+  const int dof_adr = m->jnt_dofadr[root_jnt];
+  if (qpos_adr < 0 || qpos_adr + kFreeJointQposCount > m->nq || dof_adr < 0 ||
+      dof_adr + kFreeJointDofCount > m->nv) {
+    return false;
+  }
+
+  // Place root freejoint at (x_m, y_m, compiled resting z0) and rotate the
+  // compiled initial root quaternion by (yaw_rad - start_yaw_rad_) about +Z.
+  d->qpos[qpos_adr + 0] = x_m;
+  d->qpos[qpos_adr + 1] = y_m;
+  d->qpos[qpos_adr + 2] = m->qpos0[qpos_adr + 2];
+  const double half_dyaw = 0.5 * (yaw_rad - start_yaw_rad_);
+  const std::array<mjtNum, kQuatSize> q_delta = {std::cos(half_dyaw), 0.0, 0.0,
+                                                 std::sin(half_dyaw)};
+  mju_mulQuat(d->qpos + qpos_adr + kQuatOffset, q_delta.data(),
+              m->qpos0 + qpos_adr + kQuatOffset);
+  mju_normalize4(d->qpos + qpos_adr + kQuatOffset);
+
+  // Zero velocities, accelerations, and solver warmstarts across the robot
+  // subtree so residual wheel spin or prior contact impulses never disturb the
+  // staged chassis, while preserving child joint qpos (wheel/steer encoders).
+  for (int j = 0; j < m->njnt; ++j) {
+    const int body = m->jnt_bodyid[j];
+    if (body <= 0 || body >= m->nbody || m->body_rootid[body] != root_body_) {
+      continue;
+    }
+    const int j_dof = m->jnt_dofadr[j];
+    const int dof_count = m->jnt_type[j] == mjJNT_FREE   ? kFreeJointDofCount
+                          : m->jnt_type[j] == mjJNT_BALL ? kBallJointDofCount
+                                                         : kScalarJointDofCount;
+    for (int k = 0; k < dof_count && j_dof >= 0 && j_dof + k < m->nv; ++k) {
+      const int dof = j_dof + k;
+      d->qvel[dof] = 0.0;
+      d->qacc[dof] = 0.0;
+      d->qacc_warmstart[dof] = 0.0;
+    }
+  }
+  for (int u = 0; u < m->nu; ++u) {
+    d->ctrl[u] = 0.0;
+  }
+  bemf_qfrc_deltas_.clear();
+
+  internal::ScopedContactFilter filter_guard(contact_filter_.get(), d);
+  std::array<char, kEngineErrorBytes> engine_err{};
+  if (!internal::RunGuardedMjForward(m, d, engine_err.data(),
+                                     engine_err.size())) {
+    std::snprintf(failure_.data(), failure_.size(),
+                  "mujoco plant: TeleportChassis mj_forward failed: %s",
+                  engine_err.data());
+    failed_ = true;
+    return false;
+  }
+  mj_checkPos(m, d);
+  mj_checkVel(m, d);
+  mj_checkAcc(m, d);
+  constexpr std::array<int, 6> kTeleportFatalWarnings = {
+      mjWARN_CONTACTFULL, mjWARN_CNSTRFULL, mjWARN_BADQPOS,
+      mjWARN_BADQVEL,     mjWARN_BADQACC,   mjWARN_BADCTRL,
+  };
+  for (const int warning : kTeleportFatalWarnings) {
+    if (d->warning[warning].number != warnings_[warning]) {
+      Fail(warning, d->warning[warning].lastinfo);
+      return false;
+    }
+  }
+  raw_yaw_rad_ = Yaw(At(d->xquat, kQuatSize, root_body_));
+  chassis_.yaw_rad = yaw_rad + std::remainder(raw_yaw_rad_ - yaw_rad, kTwoPi);
+  Refresh(/*pos_kinematics_fresh=*/true, /*vel_kinematics_fresh=*/true);
+  step_kinematics_fresh_ = true;
+  for (std::size_t b = 0; b < bound_.size(); ++b) {
+    overspeed_[b] = std::fabs(rotors_[bound_[b].motor].velocity_rps) >
+                    hardware::Gateway::kMaxRotorRps;
+  }
+  return true;
+}
+
 }  // namespace talos::simulation::mujoco

@@ -145,25 +145,80 @@ ApiResponse DisabledWritesManager::HandleGetAuto(std::int64_t now_ns) const {
       has_auto_state_ && now_ns >= last_auto_state_ns_ &&
       (now_ns - last_auto_state_ns_) < auto_fresh_window_ns;
 
+  const auto pose_to_json = [](const AutoStartPose& p) {
+    return json{
+        {"x_m", p.x_m},
+        {"y_m", p.y_m},
+        {"yaw_rad", p.yaw_rad},
+    };
+  };
+
   json routines_json = json::array();
   for (const auto& r : routines_) {
+    json steps_json = json::array();
+    for (const auto& step : r.steps) {
+      steps_json.push_back(json{
+          {"index", step.index},
+          {"raw", step.raw},
+          {"kind", step.kind},
+          {"label", step.label},
+          {"target_name",
+           step.target_name ? json(*step.target_name) : json(nullptr)},
+          {"target_pose",
+           step.target_pose ? pose_to_json(*step.target_pose) : json(nullptr)},
+          {"estimated_duration_s", step.estimated_duration_s
+                                       ? json(*step.estimated_duration_s)
+                                       : json(nullptr)},
+      });
+    }
+
+    json waypoints_json = json::array();
+    for (const auto& wp : r.waypoints) {
+      waypoints_json.push_back(json{
+          {"x_m", wp.x_m},
+          {"y_m", wp.y_m},
+          {"yaw_rad", wp.yaw_rad},
+          {"label", wp.label},
+          {"kind", wp.kind},
+          {"step_index", wp.step_index},
+      });
+    }
+
+    json trajectory_json = json::array();
+    for (const auto& pt : r.trajectory) {
+      trajectory_json.push_back(json{
+          {"x_m", pt.x_m},
+          {"y_m", pt.y_m},
+          {"yaw_rad", pt.yaw_rad},
+          {"t_s", pt.t_s},
+      });
+    }
+
     json entry{
         {"index", r.index},
         {"name", r.name},
-        {"start_pose", nullptr},
+        {"start_pose",
+         r.start_pose ? pose_to_json(*r.start_pose) : json(nullptr)},
+        {"start_pose_tolerance_m", r.start_pose_tolerance_m},
+        {"start_heading_tolerance_rad", r.start_heading_tolerance_rad},
+        {"estimated_duration_s", r.estimated_duration_s},
+        {"steps", std::move(steps_json)},
+        {"waypoints", std::move(waypoints_json)},
+        {"trajectory", std::move(trajectory_json)},
     };
-    if (r.start_pose) {
-      entry["start_pose"] = json{
-          {"x_m", r.start_pose->x_m},
-          {"y_m", r.start_pose->y_m},
-          {"yaw_rad", r.start_pose->yaw_rad},
-      };
-    }
     routines_json.push_back(std::move(entry));
   }
   json doc{
       {"writes_enabled", writes_enabled_},
       {"disabled_gate", disabled_writes_internal::GateToJson(gate)},
+      {"field",
+       json{
+           {"length_m", auto_field_.length_m},
+           {"width_m", auto_field_.width_m},
+           {"alliance_flip", auto_field_.alliance_flip},
+       }},
+      {"start_pose_tolerance_m", start_pose_tolerance_m_},
+      {"start_heading_tolerance_rad", start_heading_tolerance_rad_},
       {"routines", std::move(routines_json)},
       {"default_index", default_routine_index_},
       {"active_index", active_routine_index_},

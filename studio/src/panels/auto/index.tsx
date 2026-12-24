@@ -1,0 +1,229 @@
+// Studio Auto panel: live routine selection, simulation start-pose staging
+// (with auto-stage on routine change), live start-pose verification readout,
+// and execution steps/events timeline (REQ-DEV-05, REQ-SAFE-35, REQ-SAFE-49).
+
+import {useMemo} from 'react';
+
+import {channelDisplay} from '../../core';
+import {
+  activeRoutineFromOverlay,
+  computeStartPoseDelta,
+  flipPoseForAlliance,
+  isRedAlliance,
+  resolveAutoField,
+  useAutoOverlay,
+} from '../../data/auto_overlay';
+import {discoverEstimate} from '../../data/discovery';
+import {
+  useBridgeHttpUrl,
+  useChannelValue,
+  useChassis,
+  useDictionary,
+  useManifest,
+  useRecorded,
+  useRobotStatus,
+  useSeries,
+  useSnapshot,
+} from '../../data/hooks';
+import {phaseFromSeries} from '../robot';
+import type {PanelDefinition, PanelProps} from '../types';
+import {computeAutoRunElapsedS, discoverAutoTelemetry} from './model';
+import {AutoPanelView, type AutoViewProps} from './view';
+import './auto.css';
+
+export {AutoPanelView};
+export type {AutoViewProps};
+
+export type AutoConfig = {
+  autoStage: boolean;
+};
+
+const defaultConfig: AutoConfig = {
+  autoStage: true
+};
+
+function parseConfig(raw: unknown): AutoConfig {
+  const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ?
+      raw as Record<string, unknown> : {};
+  return {
+    autoStage: typeof obj.autoStage === 'boolean' ? obj.autoStage : defaultConfig.autoStage
+  };
+}
+
+function AutoPanel({config, setConfig}: PanelProps<AutoConfig>) {
+  const bridgeHttpUrl = useBridgeHttpUrl();
+  const recorded = useRecorded();
+  const snapshot = useSnapshot();
+  const dictionary = useDictionary();
+  const robotStatus = useRobotStatus();
+  const {manifest} = useManifest();
+  const reading = useChassis();
+
+  const {snapshot: overlay, actions: overlayActions} = useAutoOverlay(
+      recorded ? null : bridgeHttpUrl);
+
+  // Discover autonomous telemetry channels by shape.
+  const autoChannels = useMemo(
+      () => discoverAutoTelemetry(dictionary), [dictionary]);
+
+  const phaseSeries = useSeries(
+      autoChannels.phaseChannel ? [autoChannels.phaseChannel.name] : [], 'all');
+
+  const phaseInfo = useMemo(
+      () => autoChannels.phaseChannel ?
+          phaseFromSeries(
+              phaseSeries,
+              autoChannels.phaseChannel.name,
+              autoChannels.phaseChannel.labels) :
+          {current: null, previous: null, seconds: null},
+      [phaseSeries, autoChannels.phaseChannel]);
+
+  const elapsedRunS = useMemo(
+      () => autoChannels.phaseChannel ?
+          computeAutoRunElapsedS(
+              phaseSeries,
+              autoChannels.phaseChannel.name,
+              autoChannels.phaseChannel.labels) :
+          null,
+      [phaseSeries, autoChannels.phaseChannel]);
+
+  const telemetryRoutineIndexRaw = useChannelValue(autoChannels.routineChannel?.name ?? '');
+  const telemetryRoutineIndex =
+      telemetryRoutineIndexRaw !== undefined && Number.isInteger(telemetryRoutineIndexRaw) ?
+      telemetryRoutineIndexRaw : null;
+  const telemetryRoutineName = autoChannels.routineChannel && snapshot ?
+      channelDisplay(snapshot, autoChannels.routineChannel.name) : '';
+
+  const mismatchVal = useChannelValue(autoChannels.mismatchAlertChannel?.name ?? '');
+  const mismatchAlertActive = mismatchVal !== undefined && Number.isFinite(mismatchVal) &&
+      mismatchVal !== 0;
+
+  const stepIdxVal = useChannelValue(autoChannels.stepIndexChannel?.name ?? '');
+  const telemetryStepIndex =
+      stepIdxVal !== undefined && Number.isInteger(stepIdxVal) && stepIdxVal >= 0 ?
+      stepIdxVal : null;
+
+  // Match FieldPanel's pose lookup so start-pose deltas agree with the 2D field.
+  const poseTopic = recorded?.bounds.pose_topic;
+  const estimate = useMemo(
+      () => discoverEstimate(dictionary, poseTopic), [dictionary, poseTopic]);
+  const estimateX = useChannelValue(estimate?.x ?? '');
+  const estimateY = useChannelValue(estimate?.y ?? '');
+  const estimateYaw = useChannelValue(estimate?.yaw ?? '');
+  const estimateValid = useChannelValue(estimate?.valid ?? '');
+  const estimateLocalized = useChannelValue(
+      estimate ? estimate.valid.replace(/valid$/, 'localized') : '');
+  const foundPose = !reading && estimateValid === 1 && estimateLocalized !== 0 &&
+      Number.isFinite(estimateX) && Number.isFinite(estimateY) && Number.isFinite(estimateYaw) ?
+      {x: estimateX!, y: estimateY!, yaw: estimateYaw!} : null;
+  const robotPose = reading?.pose ?? foundPose;
+
+  const selectedRoutine = useMemo(
+      () => activeRoutineFromOverlay(overlay, telemetryRoutineIndex),
+      [overlay, telemetryRoutineIndex]);
+
+  const alliance = robotStatus.ds.alliance;
+  const allianceRed = isRedAlliance(alliance);
+  const effectiveField = useMemo(
+      () => resolveAutoField(overlay.data?.field ?? null, manifest?.field ?? null),
+      [overlay.data?.field, manifest?.field]);
+
+  const effectiveStartPose = useMemo(
+      () => selectedRoutine?.start_pose ?
+          flipPoseForAlliance(selectedRoutine.start_pose, allianceRed, effectiveField) :
+          null,
+      [selectedRoutine, allianceRed, effectiveField]);
+
+  const startPoseDelta = useMemo(() => {
+    if (!selectedRoutine || !effectiveStartPose) return null;
+    return computeStartPoseDelta(
+        robotPose,
+        effectiveStartPose,
+        selectedRoutine.start_pose_tolerance_m,
+        selectedRoutine.start_heading_tolerance_rad);
+  }, [robotPose, effectiveStartPose, selectedRoutine]);
+
+  // Prefer live telemetry phase when present; fall back to /api/auto phase.
+  const phase = phaseInfo.current ?? overlay.data?.phase ?? null;
+
+  const canStageNow = robotStatus.ds.mode !== 'estop' &&
+      robotStatus.ds.enabled !== true &&
+      !overlay.data?.disabled_gate.ds_enabled &&
+      !overlay.data?.disabled_gate.hw_enabled;
+
+  const handleSelectRoutine = (routineIndex: number) => {
+    void overlayActions.selectAndMaybeStage(routineIndex, {
+      autoStage: config.autoStage,
+      canStageNow,
+      alliance,
+      fallbackField: manifest?.field ?? null
+    });
+  };
+
+  const handleStepRoutine = (delta: -1|1) => {
+    const routines = overlay.data?.routines ?? [];
+    if (routines.length <= 1) return;
+    const pos = selectedRoutine ?
+        routines.findIndex(r => r.index === selectedRoutine.index) : 0;
+    const nextIdx = (pos + delta + routines.length) % routines.length;
+    handleSelectRoutine(routines[nextIdx].index);
+  };
+
+  const handleStageAtStartPose = () => {
+    if (!selectedRoutine) return;
+    void overlayActions.stageAtStartPose(selectedRoutine, alliance, manifest?.field ?? null);
+  };
+
+  const handleSeedPoseOnly = () => {
+    if (!selectedRoutine) return;
+    void overlayActions.selectRoutine(selectedRoutine.index, true);
+  };
+
+  return (
+    <AutoPanelView
+        bridgeHttpUrl={bridgeHttpUrl}
+        recorded={recorded !== null}
+        loading={overlay.loading}
+        offline={overlay.offline}
+        data={overlay.data}
+        selectedRoutine={selectedRoutine}
+        telemetryRoutineName={telemetryRoutineName}
+        phase={phase}
+        phaseDurationS={phaseInfo.seconds}
+        elapsedRunS={elapsedRunS}
+        telemetryStepIndex={telemetryStepIndex}
+        dsMode={robotStatus.ds.mode}
+        dsEnabled={robotStatus.ds.enabled}
+        alliance={alliance}
+        allianceRed={allianceRed}
+        effectiveField={effectiveField}
+        effectiveStartPose={effectiveStartPose}
+        robotPose={robotPose}
+        startPoseDelta={startPoseDelta}
+        mismatchAlertActive={mismatchAlertActive}
+        resetPoseAvailable={overlay.resetPoseAvailable}
+        autoStage={config.autoStage}
+        busy={overlay.busy}
+        stagingBusy={overlay.stagingBusy}
+        feedbackError={overlay.feedbackError}
+        feedbackNote={overlay.feedbackNote}
+        onSelectRoutine={handleSelectRoutine}
+        onStepRoutine={handleStepRoutine}
+        onStageAtStartPose={handleStageAtStartPose}
+        onSeedPoseOnly={handleSeedPoseOnly}
+        onToggleAutoStage={checked => setConfig({...config, autoStage: checked})}
+        onRefresh={() => { void overlayActions.refresh(); }}/>
+  );
+}
+
+export const autoPanel: PanelDefinition<AutoConfig> = {
+  id: 'auto',
+  title: 'Auto',
+  category: 'Robot',
+  description:
+      'Autonomous routine selector, sim start-pose staging, alignment readout, and step timeline.',
+  defaultConfig,
+  parseConfig,
+  component: AutoPanel,
+  recorded: true
+};

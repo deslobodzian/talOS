@@ -7,6 +7,7 @@ model, and a short run on the test arena.
 """
 
 import json
+import mmap
 import os
 import re
 import shutil
@@ -18,7 +19,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from _posixshmem import shm_unlink
+from _posixshmem import shm_open, shm_unlink
 from python.runfiles import runfiles
 from talOS.build.udp_ports import udp_ports
 
@@ -448,6 +449,119 @@ class MujocoGatewayTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, stdout + stderr)
         self.assertGreaterEqual(state_frames, 5, stdout + stderr)
         self.assertIn("mujoco_gateway:", stdout)
+
+    # REQ-DEV-05, REQ-SAFE-35: live MuJoCo gateway teleports the free-root rover
+    # chassis on disabled Virtual-DS reset-pose and increments simulated
+    # match_number cleanly without disturbing z height or failing.
+    def test_virtual_ds_reset_pose_teleports_mujoco_chassis(self):
+        source = _path("ROVER_CONFIG")
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copy(source.parent / "rover.xml", Path(tmp) / "rover.xml")
+            shutil.copy(source.parent / "field.xml", Path(tmp) / "field.xml")
+            config = Path(tmp) / "robot.toml"
+            config.write_text(source.read_text(encoding="utf-8"),
+                              encoding="utf-8")
+            port_file = Path(tmp) / "sim_ds_port"
+            peer, port, remote = _bind_peer_and_port()
+            env = _isolated_env(self, tmp)
+            # Virtual-DS reset-pose packet (nonce=1, x=6.5, y=3.25, yaw=1.4).
+            ds_payload = (
+                struct.pack("<QQQIBBBHBfBB", 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                            0.0, 0, 0)
+                + b"\x00" * 6
+            )
+            reset_pkt = (
+                struct.pack("<QHHIQ", 0x534456534F4C4154, 1, 1 << 3,
+                            len(ds_payload), 1)
+                + ds_payload
+                + struct.pack("<Qddd", 1, 6.5, 3.25, 1.4)
+            )
+            with peer, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as vds:
+                peer.settimeout(0.05)
+                proc = subprocess.Popen(
+                    [str(_path("MUJOCO_GATEWAY")), "--config", str(config),
+                     "--port", str(port), "--remote-port", str(remote),
+                     "--mode-schedule", "disabled:5",
+                     "--sim-ds-port-file", str(port_file),
+                     "--duration-s", "5"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True)
+                mm = None
+                try:
+                    vds_port = None
+                    sent_reset = False
+                    saw_match2 = False
+                    teleported = None
+                    idle = 0
+                    while idle < _MAX_IDLE_POLLS:
+                        if vds_port is None and port_file.is_file():
+                            text = port_file.read_text(encoding="utf-8").strip()
+                            if text.isdigit():
+                                vds_port = int(text)
+                        if mm is None:
+                            try:
+                                fd = shm_open(_shm_name("/sim/state", tmp),
+                                              os.O_RDONLY, 0)
+                                size = os.fstat(fd).st_size
+                                if size >= 4608:
+                                    mm = mmap.mmap(fd, size, mmap.MAP_SHARED,
+                                                   mmap.PROT_READ)
+                                os.close(fd)
+                            except FileNotFoundError:
+                                pass
+                        try:
+                            packet = peer.recv(4096)
+                        except socket.timeout:
+                            idle += 1
+                            if proc.poll() is not None:
+                                break
+                            continue
+                        idle = 0
+                        if (len(packet) < 74 or
+                                struct.unpack_from("<H", packet, 12)[0] != 24):
+                            continue
+                        match_type, match_num = struct.unpack_from(
+                            "<BH", packet, 40 + 30)
+                        if vds_port is not None and not sent_reset:
+                            self.assertEqual(match_type, 1)
+                            self.assertEqual(match_num, 1)
+                            vds.sendto(reset_pkt, ("127.0.0.1", vds_port))
+                            sent_reset = True
+                            continue
+                        if sent_reset and match_num == 2 and mm is not None:
+                            saw_match2 = True
+                            seq = struct.unpack_from("<Q", mm, 256)[0]
+                            if seq > 0:
+                                slots = struct.unpack_from("<Q", mm, 32)[0]
+                                data_off = struct.unpack_from("<Q", mm, 56)[0]
+                                stride = struct.unpack_from("<Q", mm, 64)[0]
+                                slot = (seq - 1) & (slots - 1)
+                                _, x_m, y_m, yaw, vx, vy, omega = (
+                                    struct.unpack_from(
+                                        "<Qdddddd", mm,
+                                        data_off + slot * stride))
+                                if abs(x_m - 6.5) < 0.05:
+                                    teleported = (x_m, y_m, yaw, vx, vy, omega)
+                                    break
+                    if proc.poll() is None:
+                        proc.send_signal(signal.SIGINT)
+                    stdout, stderr = proc.communicate(timeout=_STOP_TIMEOUT_S)
+                finally:
+                    if mm is not None:
+                        mm.close()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertTrue(saw_match2, stdout + stderr)
+                self.assertIsNotNone(teleported, stdout + stderr)
+                x_m, y_m, yaw, vx, vy, omega = teleported
+                self.assertAlmostEqual(x_m, 6.5, delta=0.02)
+                self.assertAlmostEqual(y_m, 3.25, delta=0.02)
+                self.assertAlmostEqual(yaw, 1.4, delta=0.02)
+                self.assertAlmostEqual(vx, 0.0, delta=0.05)
+                self.assertAlmostEqual(vy, 0.0, delta=0.05)
+                self.assertAlmostEqual(omega, 0.0, delta=0.05)
 
 
 if __name__ == "__main__":

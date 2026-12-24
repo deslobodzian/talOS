@@ -311,6 +311,9 @@ void DisabledWritesManager::Configure(
   write_root_.clear();
   save_toml_supported_ = false;
   config_sha256_.clear();
+  auto_field_ = AutoFieldMetadata{};
+  start_pose_tolerance_m_ = kDefaultStartPoseToleranceM;
+  start_heading_tolerance_rad_ = kDefaultStartHeadingToleranceRad;
   routines_.clear();
   default_routine_index_ = 0;
   active_routine_index_ = 0;

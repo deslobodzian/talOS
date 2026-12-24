@@ -564,6 +564,49 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
         });
   });
 
+  // Simulation-only chassis staging & match reset endpoint (REQ-DEV-05,
+  // REQ-SAFE-35): strictly 405 unless --sim + --sim-ds-port(-file) is active.
+  app.post("/api/sim/reset_pose", [&bridge](auto* res, auto* req) {
+    if (!bridge.simulation || !bridge.sim_ds.configured()) {
+      SendApiJson(res, kHttpStatusMethodNotAllowed,
+                  "{\"ok\":false,\"error\":\"sim pose reset is not enabled\"}",
+                  {}, "GET");
+      return;
+    }
+    const auto headers = CollectSecurityHeaders(req);
+    const WriteSecurityResult sec = CheckWriteRequestHeaders(
+        headers, bridge.bound_port, bridge.loopback_listen,
+        /*require_json_content_type=*/true);
+    if (!sec.ok) {
+      SendApiJson(res, sec.status,
+                  nlohmann::json{{"ok", false}, {"error", sec.error}}.dump());
+      return;
+    }
+    const std::string allowed_origin = sec.allowed_origin;
+    studio::http::ReadUwsBodyBounded(
+        res, kMaxWriteRequestBodyBytes,
+        [res, &bridge, allowed_origin](const std::string& body) {
+          const std::int64_t now_ns = RtmsMonotonicNowNs();
+          DisabledGate gate{};
+          const DisabledGate* gate_ptr = nullptr;
+          if (bridge.disabled_writes.writes_enabled()) {
+            bridge.disabled_writes.CheckSegments(bridge.wake);
+            bridge.disabled_writes.Poll(now_ns);
+            gate = bridge.disabled_writes.EvaluateGate(now_ns);
+            gate_ptr = &gate;
+          }
+          const ApiResponse reply =
+              bridge.sim_ds.HandlePostResetPose(body, now_ns, gate_ptr);
+          SendApiJson(res, reply.status, reply.body, allowed_origin);
+        },
+        [res, allowed_origin]() {
+          SendApiJson(
+              res, kHttpStatusContentTooLarge,
+              "{\"ok\":false,\"error\":\"request body exceeds 16 KiB limit\"}",
+              allowed_origin);
+        });
+  });
+
   app.options("/api/*", [&bridge](auto* res, auto* req) {
     const bool any_post_enabled =
         bridge.disabled_writes.writes_enabled() ||

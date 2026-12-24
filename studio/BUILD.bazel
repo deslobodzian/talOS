@@ -272,6 +272,8 @@ STUDIO_TESTS = {
     "adversarial_test": "adversarial.test.tsx",
     "agent_test": "agent.test.ts",
     "alerts_test": "alerts.test.ts",
+    "auto_overlay_test": "auto_overlay.test.ts",
+    "auto_panel_test": "auto_panel.test.tsx",
     "commands_test": "commands.test.ts",
     "core_test": "core.test.ts",
     "declared_test": "declared.test.ts",

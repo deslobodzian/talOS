@@ -46,6 +46,12 @@ bool ValidateAndNormalizePacket(ds::VirtualDsPacket& packet) noexcept {
   if (!IsValidAlliance(packet.data.fms.alliance)) return false;
   if (packet.data.fms.station > kMaxAllianceStation) return false;
   if (!std::isfinite(packet.data.fms.match_time_s)) return false;
+  if ((packet.control_flags & ds::kVirtualDsControlResetPose) != 0 &&
+      (packet.reset_pose.nonce == 0 || !std::isfinite(packet.reset_pose.x_m) ||
+       !std::isfinite(packet.reset_pose.y_m) ||
+       !std::isfinite(packet.reset_pose.yaw_rad))) {
+    return false;
+  }
 
   for (auto& stick : packet.data.joysticks) {
     if (!stick.connected) continue;
@@ -259,6 +265,21 @@ bool VirtualDsReceiver::IngestPacket(const ds::VirtualDsPacket& raw_packet,
     last_sequence_ = packet.sequence;
   }
 
+  const bool has_reset_pose =
+      (packet.control_flags & ds::kVirtualDsControlResetPose) != 0;
+  if (has_reset_pose && packet.reset_pose.nonce > last_reset_nonce_) {
+    last_reset_nonce_ = packet.reset_pose.nonce;
+    pending_reset_pose_ = packet.reset_pose;
+  }
+
+  // Pure reset-pose command packet (no kDsAttached and no other DS control
+  // bits): leaves active Virtual-DS / schedule mode, alliance, station,
+  // joysticks, dead-man timer, and E-Stop latch completely untouched.
+  if (has_reset_pose && (packet.data.fms.flags & ds::kDsAttached) == 0 &&
+      (packet.control_flags & ~ds::kVirtualDsControlResetPose) == 0) {
+    return true;
+  }
+
   // E-Stop latch: setting kEStop latches until an explicit ClearEStop arrives
   // with kEnabled cleared and kEStop cleared.
   if ((packet.data.fms.flags & ds::kEStop) != 0) {
@@ -290,6 +311,13 @@ bool VirtualDsReceiver::IngestPacket(const ds::VirtualDsPacket& raw_packet,
   last_rx_us_ = now_us;
   latest_ = packet;
   return true;
+}
+
+std::optional<ds::VirtualDsResetPose>
+VirtualDsReceiver::TakePendingResetPose() noexcept {
+  const auto pending = pending_reset_pose_;
+  pending_reset_pose_.reset();
+  return pending;
 }
 
 void VirtualDsReceiver::ApplyTo(uint64_t now_us, bool has_schedule,

@@ -489,6 +489,14 @@ export const Pose3dToolbar = memo(function Pose3dToolbar({
         <span className="pose3d-indicator" aria-hidden="true"/>
         Mechanisms
       </button>
+      <button
+          type="button"
+          className={`pose3d-btn pose3d-toggle${config.layers.autoPath ? ' active' : ''}`}
+          aria-pressed={config.layers.autoPath}
+          onClick={() => onToggleLayer('autoPath')}>
+        <span className="pose3d-indicator" aria-hidden="true"/>
+        Auto Path
+      </button>
     </div>
 
     {isBrowser && <div className="pose3d-group pose3d-glb-group">

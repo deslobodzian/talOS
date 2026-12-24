@@ -107,6 +107,9 @@ class PhysicsSimBackend final : public SimBackendBase {
   double supply_voltage() const { return supply_v_; }
   void SetPowerHealth(double battery_v, bool brownout);
   void RestartController();
+  // Teleports the simulated chassis (external plant or analytic) to
+  // (x_m, y_m, yaw_rad) with zero velocity (sim-only staging, REQ-DEV-05).
+  bool TeleportChassis(double x_m, double y_m, double yaw_rad);
 
   // Explicit reported-gyro overrides (rot/s); does not move physical truth_.
   void SetChassisYawRate(double yaw_rate_rps);

@@ -37,6 +37,7 @@ constexpr std::string_view kGlbMagic = "glTF";
 constexpr int kHttpOk = 200;
 constexpr int kHttpBadRequest = 400;
 constexpr int kHttpMethodNotAllowed = 405;
+constexpr int kHttpConflict = 409;
 constexpr int kHttpInternalError = 500;
 constexpr int kHttpServiceUnavailable = 503;
 
@@ -44,11 +45,14 @@ constexpr int kMinStation = 1;
 constexpr int kMaxStation = 3;
 constexpr std::uint32_t kMaxPortNumber = 65535u;
 constexpr double kMaxAxisMagnitude = 1.001;
+constexpr double kMaxResetPoseCoordM = 100.0;
 constexpr int kMinPovDeg = 0;
 constexpr int kMaxPovDeg = 359;
 constexpr std::int64_t kNsPerUs = 1'000;
 constexpr double kNsPerMs = 1'000'000.0;
 constexpr std::int64_t kNsPerS = 1'000'000'000LL;
+// Matches talos::simulation::kVirtualDsTimeoutUs (500 ms dead-man window).
+constexpr std::int64_t kVirtualDsTimeoutNs = 500'000'000LL;
 // Coarse filesystem mtime granularity on Linux (CONFIG_HZ=250 -> 4 ms) means
 // back-to-back in-place overwrites within one coarse tick can share identical
 // (dev, ino, size, mtime, ctime). Only serve the cached port once mtime is
@@ -91,6 +95,16 @@ bool ReadOptionalBool(const json& obj, const char* field, bool& out) {
   if (!obj.contains(field)) return true;
   if (!obj[field].is_boolean()) return false;
   out = obj[field].get<bool>();
+  return true;
+}
+
+bool ReadRequiredFiniteDouble(const json& obj, const char* field, double& out) {
+  if (!obj.contains(field)) return false;
+  const auto& val = obj[field];
+  if (val.is_boolean() || !val.is_number()) return false;
+  const double v = val.get<double>();
+  if (!std::isfinite(v)) return false;
+  out = v;
   return true;
 }
 
@@ -330,14 +344,27 @@ void SimDsClient::Configure(const SimDsOptions& options) {
   simulation_ = options.simulation;
   fixed_port_ = options.simulation ? options.port : 0;
   port_file_ = options.simulation ? options.port_file : std::string{};
+  field_length_m_ =
+      (options.simulation && std::isfinite(options.field_length_m) &&
+       options.field_length_m > 0.0)
+          ? options.field_length_m
+          : 0.0;
+  field_width_m_ =
+      (options.simulation && std::isfinite(options.field_width_m) &&
+       options.field_width_m > 0.0)
+          ? options.field_width_m
+          : 0.0;
   port_cache_ = {};
   port_file_reads_ = 0;
   configured_ = simulation_ && (fixed_port_ > 0 || !port_file_.empty());
   mode_tracker_ = ds::ModeTracker{};
   sequence_ = 0;
   last_sequence_ = 0;
+  reset_nonce_ = 0;
   has_sent_ = false;
   last_sent_ns_ = 0;
+  last_ds_enabled_ = false;
+  estop_latched_ = false;
 }
 
 std::uint16_t SimDsClient::ResolvePort() const {
@@ -432,11 +459,36 @@ bool SimDsClient::SendDatagram(std::uint16_t port, const std::uint8_t* data,
   return sent == static_cast<ssize_t>(bytes);
 }
 
+bool SimDsClient::SendWithPortRetry(std::uint16_t initial_port,
+                                    const std::uint8_t* data, std::size_t bytes,
+                                    std::uint16_t& sent_port_out) {
+  sent_port_out = initial_port;
+  if (SendDatagram(sent_port_out, data, bytes)) return true;
+  if (fixed_port_ == 0 && !port_file_.empty()) {
+    // Invalidate cache and re-resolve port file once on send error in case
+    // sim_gateway restarted.
+    port_cache_ = {};
+    const std::uint16_t retry_port = ResolvePort();
+    if (retry_port != 0 && retry_port != sent_port_out) {
+      sent_port_out = retry_port;
+      return SendDatagram(sent_port_out, data, bytes);
+    }
+  }
+  return false;
+}
+
+bool SimDsClient::IsVirtualDsEnabled(std::int64_t now_ns) const noexcept {
+  if (!last_ds_enabled_ || !has_sent_ || now_ns < last_sent_ns_) return false;
+  return (now_ns - last_sent_ns_) <= kVirtualDsTimeoutNs;
+}
+
 ApiResponse SimDsClient::HandleGetSimDs(std::int64_t now_ns) const {
+  const bool port_ready = configured_ && ResolvePort() > 0;
   json doc = json::object();
   doc["simulation"] = json(simulation_);
   doc["sim_ds_enabled"] = json(configured_);
-  doc["port_ready"] = json(configured_ && ResolvePort() > 0);
+  doc["port_ready"] = json(port_ready);
+  doc["reset_pose_available"] = json(simulation_ && port_ready);
   doc["last_sequence"] = json(last_sequence_);
   if (has_sent_ && now_ns >= last_sent_ns_) {
     const double age_ms =
@@ -560,21 +612,19 @@ ApiResponse SimDsClient::HandlePostSimDs(std::string_view body,
   }
 
   std::uint16_t sent_port = port;
-  bool sent_ok = SendDatagram(sent_port, encoded.data(), encoded_bytes);
-  if (!sent_ok && fixed_port_ == 0 && !port_file_.empty()) {
-    // Invalidate cache and re-resolve port file once on send error in case
-    // sim_gateway restarted.
-    port_cache_ = {};
-    const std::uint16_t retry_port = ResolvePort();
-    if (retry_port != 0 && retry_port != sent_port) {
-      sent_port = retry_port;
-      sent_ok = SendDatagram(sent_port, encoded.data(), encoded_bytes);
-    }
-  }
-  if (!sent_ok) {
+  if (!SendWithPortRetry(port, encoded.data(), encoded_bytes, sent_port)) {
     return JsonError(kHttpServiceUnavailable,
                      "failed to send virtual DS datagram");
   }
+
+  if (estop) {
+    estop_latched_ = true;
+  } else if (clear_estop && !effective_enabled) {
+    estop_latched_ = false;
+  }
+  last_ds_enabled_ = (release && !estop_latched_)
+                         ? false
+                         : (effective_enabled && !estop_latched_);
 
   sequence_ = next_seq;
   last_sequence_ = next_seq;
@@ -585,6 +635,94 @@ ApiResponse SimDsClient::HandlePostSimDs(std::string_view body,
   doc["ok"] = true;
   doc["sequence"] = json(next_seq);
   doc["port"] = json(sent_port);
+  return {kHttpOk, doc.dump()};
+}
+
+ApiResponse SimDsClient::HandlePostResetPose(std::string_view body,
+                                             std::int64_t now_ns,
+                                             const DisabledGate* gate) {
+  if (!configured_) {
+    return JsonError(kHttpMethodNotAllowed, "sim pose reset is not enabled");
+  }
+
+  const json req = json::parse(body, nullptr, false);
+  if (req.is_discarded() || !req.is_object()) {
+    return JsonError(kHttpBadRequest, "request body must be a JSON object");
+  }
+
+  double x_m = 0.0;
+  double y_m = 0.0;
+  double yaw_rad = 0.0;
+  if (!ReadRequiredFiniteDouble(req, "x_m", x_m) ||
+      !ReadRequiredFiniteDouble(req, "y_m", y_m) ||
+      !ReadRequiredFiniteDouble(req, "yaw_rad", yaw_rad)) {
+    return JsonError(kHttpBadRequest,
+                     "x_m, y_m, and yaw_rad must be finite numbers");
+  }
+  if (field_length_m_ > 0.0 && field_width_m_ > 0.0) {
+    if (x_m < 0.0 || x_m > field_length_m_ || y_m < 0.0 ||
+        y_m > field_width_m_) {
+      return JsonError(kHttpBadRequest,
+                       "x_m and y_m must be within configured field bounds");
+    }
+  } else if (std::fabs(x_m) > kMaxResetPoseCoordM ||
+             std::fabs(y_m) > kMaxResetPoseCoordM) {
+    return JsonError(kHttpBadRequest,
+                     "x_m and y_m must be within [-100, 100] m");
+  }
+
+  if (estop_latched_) {
+    return JsonError(kHttpConflict, "robot e-stopped");
+  }
+  if (IsVirtualDsEnabled(now_ns) ||
+      (gate != nullptr && (gate->hw_enabled || gate->ds_enabled))) {
+    return JsonError(kHttpConflict, "robot enabled");
+  }
+
+  const std::uint16_t port = ResolvePort();
+  if (port == 0) {
+    return JsonError(kHttpServiceUnavailable,
+                     "sim_gateway virtual DS port not ready");
+  }
+
+  const std::uint64_t next_seq = sequence_ + 1;
+  const std::uint64_t next_nonce = reset_nonce_ + 1;
+  ds::VirtualDsPacket packet{};
+  packet.sequence = next_seq;
+  packet.control_flags = ds::kVirtualDsControlResetPose;
+  packet.data.sample_time_us =
+      now_ns > 0 ? static_cast<std::uint64_t>(now_ns / kNsPerUs) : 1u;
+  // Leave fms.flags == 0 (no kDsAttached) so sim_gateway treats this as a
+  // pose-only staging command without altering active DS mode or schedule.
+  packet.reset_pose = ds::VirtualDsResetPose{
+      .nonce = next_nonce,
+      .x_m = x_m,
+      .y_m = y_m,
+      .yaw_rad = yaw_rad,
+  };
+
+  std::array<std::uint8_t, ds::kVirtualDsMaxBytes> encoded{};
+  const std::size_t encoded_bytes = ds::EncodeVirtualDs(packet, encoded);
+  if (encoded_bytes == 0) {
+    return JsonError(kHttpInternalError, "failed to encode reset-pose packet");
+  }
+
+  std::uint16_t sent_port = port;
+  if (!SendWithPortRetry(port, encoded.data(), encoded_bytes, sent_port)) {
+    return JsonError(kHttpServiceUnavailable,
+                     "failed to send sim reset-pose datagram");
+  }
+
+  sequence_ = next_seq;
+  last_sequence_ = next_seq;
+  reset_nonce_ = next_nonce;
+
+  json doc = json::object();
+  doc["ok"] = true;
+  doc["reset_nonce"] = json(next_nonce);
+  doc["sequence"] = json(next_seq);
+  doc["port"] = json(sent_port);
+  doc["pose"] = json{{"x_m", x_m}, {"y_m", y_m}, {"yaw_rad", yaw_rad}};
   return {kHttpOk, doc.dump()};
 }
 

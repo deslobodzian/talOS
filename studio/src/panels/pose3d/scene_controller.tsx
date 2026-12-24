@@ -57,6 +57,7 @@ export type Pose3dLayers = {
   world: boolean;
   worldMeta: boolean;
   mechanisms: boolean;
+  autoPath: boolean;
 };
 
 export type Pose3dConfig = {
@@ -73,7 +74,8 @@ export const defaultPose3dConfig: Pose3dConfig = {
     vision: true,
     world: true,
     worldMeta: true,
-    mechanisms: true
+    mechanisms: true,
+    autoPath: true
   }
 };
 
@@ -114,7 +116,8 @@ export function parsePose3dConfig(raw: unknown): Pose3dConfig {
       vision: asBool(layersRaw.vision, defaultPose3dConfig.layers.vision),
       world: asBool(layersRaw.world, defaultPose3dConfig.layers.world),
       worldMeta: asBool(layersRaw.worldMeta, defaultPose3dConfig.layers.worldMeta),
-      mechanisms: asBool(layersRaw.mechanisms, defaultPose3dConfig.layers.mechanisms)
+      mechanisms: asBool(layersRaw.mechanisms, defaultPose3dConfig.layers.mechanisms),
+      autoPath: asBool(layersRaw.autoPath, defaultPose3dConfig.layers.autoPath)
     }
   };
 }
@@ -140,6 +143,7 @@ export type StructuralSceneInput = {
   gridM: number;
   centreX: number;
   centreY: number;
+  autoPathKey?: string;
 };
 
 // Produces a compact revision key covering only structural scene visibility
@@ -154,6 +158,7 @@ export function structuralSceneRevision(input: StructuralSceneInput): string {
     input.layers.world ? 1 : 0,
     input.layers.worldMeta ? 1 : 0,
     input.layers.mechanisms ? 1 : 0,
+    input.layers.autoPath ? 1 : 0,
     input.simSceneStatus,
     input.hasSimScene ? 1 : 0,
     input.fieldGlbRevision === null ? 'no-field-glb' : `field-glb:${input.fieldGlbRevision}`,
@@ -164,7 +169,8 @@ export function structuralSceneRevision(input: StructuralSceneInput): string {
     input.hasSlab ? `${input.slabLengthM ?? 0}:${input.slabWidthM ?? 0}` : 'no-slab',
     input.gridM,
     input.centreX,
-    input.centreY
+    input.centreY,
+    input.autoPathKey ?? ''
   ].join('|');
 }
 

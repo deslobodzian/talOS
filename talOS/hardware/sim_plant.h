@@ -135,6 +135,13 @@ class ExternalPlant {
   virtual PlantRotor rotor(std::size_t motor) const = 0;
   // Whether it has a value is constant for the plant's life.
   virtual std::optional<PlantChassis> chassis() const = 0;
+  // Teleports a free-root chassis to field pose (x_m, y_m, yaw_rad) with zero
+  // linear/angular velocity (simulation-only staging, REQ-DEV-05). Returns
+  // false if the plant has no movable chassis or failed.
+  virtual bool TeleportChassis(double /*x_m*/, double /*y_m*/,
+                               double /*yaw_rad*/) {
+    return false;
+  }
   // `input` indexes the last Bind's `inputs`; the reading may describe the
   // world one plant step earlier.
   virtual bool input_closed(std::size_t input) const = 0;

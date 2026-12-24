@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -54,6 +55,13 @@ class VirtualDsReceiver {
   bool active() const noexcept { return active_; }
   bool estop_latched() const noexcept { return estop_latched_; }
   uint64_t last_sequence() const noexcept { return last_sequence_; }
+  uint64_t last_reset_nonce() const noexcept { return last_reset_nonce_; }
+
+  // Consumes and returns the latest fresh reset-pose command received since
+  // the previous call (deduplicated strictly by monotonic reset_pose.nonce),
+  // or std::nullopt if none is pending.
+  std::optional<driver_station::VirtualDsResetPose>
+  TakePendingResetPose() noexcept;
 
   // Drains up to kMaxVirtualDsPacketsPerTick pending datagrams from the
   // loopback socket and ingests each valid packet at `now_us`. Returns the
@@ -99,6 +107,8 @@ class VirtualDsReceiver {
   bool have_sequence_{false};
   uint64_t last_sequence_{0};
   bool estop_latched_{false};
+  uint64_t last_reset_nonce_{0};
+  std::optional<driver_station::VirtualDsResetPose> pending_reset_pose_;
   driver_station::VirtualDsPacket latest_{};
 };
 

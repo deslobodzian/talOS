@@ -43,6 +43,14 @@ export const PRESETS: WorkspacePreset[] = [
                 [2, 3])
   },
   {
+    name: 'Auto',
+    description: 'Autonomous routine selector, sim staging, 2D trajectory overlay, 3D view, and Virtual DS.',
+    layout: row([
+      column([panel('field'), panel('pose3d')], [11, 9]),
+      column([panel('auto'), panel('sim_ds')], [11, 9])
+    ], [13, 9])
+  },
+  {
     name: 'Vision',
     description: 'Camera health and observations against the pose estimate.',
     layout: row([panel('vision'), panel('field')], [11, 9])
@@ -102,7 +110,7 @@ export const PRESETS: WorkspacePreset[] = [
 
 // The presets a first launch opens as pages, in tab order.
 export const DEFAULT_PAGES =
-    ['Robot', 'Vision', 'Swerve', 'Mechanisms', 'Hardware', 'System', 'Timing', 'Signals'];
+    ['Robot', 'Auto', 'Vision', 'Swerve', 'Mechanisms', 'Hardware', 'System', 'Timing', 'Signals'];
 
 export function presetByName(name: string): WorkspacePreset|undefined {
   return PRESETS.find(p => p.name === name);

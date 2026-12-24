@@ -161,6 +161,7 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
             std::span<const hardware::sim::PlantDrive> drives) override;
   hardware::sim::PlantRotor rotor(std::size_t motor) const override;
   std::optional<hardware::sim::PlantChassis> chassis() const override;
+  bool TeleportChassis(double x_m, double y_m, double yaw_rad) override;
   // Reads the world as of the start of the last MuJoCo step (MuJoCo computes
   // sensors before it integrates), one step behind rotor() and chassis().
   bool input_closed(std::size_t input) const override;

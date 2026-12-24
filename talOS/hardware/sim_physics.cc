@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <string>
@@ -17,6 +18,7 @@ namespace talos::hardware::sim {
 namespace {
 
 constexpr double kMaxManualStepS = 10.0;
+constexpr double kTwoPiRad = 2.0 * std::numbers::pi;
 // Upper bound before scaling to microseconds so std::llround stays in range;
 // time beyond plant_time_.max_steps is dropped anyway.
 constexpr double kMaxPlantStepS = 1e6;
@@ -468,6 +470,62 @@ void PhysicsSimBackend::RestartController() {
     SyncFromPlant();
     gyro_zero_yaw_rad_ = truth_.yaw_rad;
   }
+}
+
+bool PhysicsSimBackend::TeleportChassis(double x_m, double y_m,
+                                        double yaw_rad) {
+  if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(yaw_rad)) {
+    return false;
+  }
+  const double prev_yaw_rad = truth_.yaw_rad;
+  chassis_vx_body_mps_ = 0.0;
+  chassis_vy_body_mps_ = 0.0;
+  chassis_omega_radps_ = 0.0;
+  chassis_ax_body_mps2_ = 0.0;
+  chassis_ay_body_mps2_ = 0.0;
+  for (auto& module : modules_) {
+    module.previous_surface_speed_mps = 0.0;
+    axes_[module.drive].rotor_velocity_rps = 0.0;
+    axes_[module.steer].rotor_velocity_rps = 0.0;
+  }
+  if (plant_ != nullptr && plant_bound_ && !plant_failed_ &&
+      plant_->chassis().has_value()) {
+    if (!plant_->TeleportChassis(x_m, y_m, yaw_rad)) {
+      if (const std::string_view err = plant_->failure(); !err.empty()) {
+        plant_failed_ = true;
+        plant_bound_ = false;
+        plant_failure_ = std::string(err);
+      }
+      return false;
+    }
+    SyncFromPlant();
+  } else {
+    truth_.x_m = x_m;
+    truth_.y_m = y_m;
+    truth_.yaw_rad = yaw_rad;
+    truth_.vx_mps = 0.0;
+    truth_.vy_mps = 0.0;
+    truth_.vz_mps = 0.0;
+    truth_.omega_radps = 0.0;
+    truth_.wx_radps = 0.0;
+    truth_.wy_radps = 0.0;
+    truth_.wz_radps = 0.0;
+    truth_.z_m = 0.0;
+    truth_.roll_rad = 0.0;
+    truth_.pitch_rad = 0.0;
+  }
+  // Keep reported Pigeon2 yaw continuous across instantaneous sim staging so a
+  // concurrent PoseSeed locks onto the exact target heading regardless of the
+  // 5 ms tick alignment, while zeroing angular velocity and refreshing tilt.
+  gyro_zero_yaw_rad_ += truth_.yaw_rad - prev_yaw_rad;
+  if (!gyro_override_) {
+    yaw_rate_rps_ = 0.0;
+  }
+  if (!gyro_attitude_override_) {
+    pitch_rot_ = truth_.pitch_rad / kTwoPiRad;
+    roll_rot_ = truth_.roll_rad / kTwoPiRad;
+  }
+  return true;
 }
 
 void PhysicsSimBackend::SetChassisYawRate(double yaw_rate_rps) {

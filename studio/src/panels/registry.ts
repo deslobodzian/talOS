@@ -5,6 +5,7 @@
 
 import type {AnyPanelDefinition, PanelCategory} from './types';
 import {agentPanel} from './agent';
+import {autoPanel} from './auto';
 import {eventsPanel} from './events';
 import {fieldPanel} from './field';
 import {framesPanel} from './frames';
@@ -26,6 +27,7 @@ import {visionPanel} from './vision';
 // Order within a category is the picker's order: the most useful first.
 export const PANELS: AnyPanelDefinition[] = [
   robotPanel,
+  autoPanel,
   simDsPanel,
   subsystemsPanel,
   swervePanel,

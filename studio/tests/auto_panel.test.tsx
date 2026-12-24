@@ -1,0 +1,452 @@
+// Unit tests for the Auto panel, Auto workspace preset, 2D Field Auto Path
+// overlay, and 3D Pose3D Auto Path geometry.
+
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+
+import React from 'react';
+import {renderToStaticMarkup} from 'react-dom/server';
+
+import type {Snapshot} from '../src/core';
+import {
+  type EnrichedAutoRoutine,
+  type EnrichedAutoStateResponse,
+  getAutoOverlayStore,
+  resetAutoOverlayStoresForTest,
+} from '../src/data/auto_overlay';
+import type {DisabledGate} from '../src/data/disabled_writes';
+import type {FieldSize, SessionManifest} from '../src/data/manifest';
+import {createStaticStudio, StudioProvider} from '../src/data/studio';
+import type {Series} from '../src/data/types';
+import {
+  buildPresetRoot,
+  DEFAULT_PAGES,
+  presetByName,
+} from '../src/layout/presets';
+import {listPanelIds} from '../src/layout/tree';
+import {autoPanel, AutoPanelView, type AutoViewProps} from '../src/panels/auto';
+import {
+  classifyAutoPhase,
+  computeAutoRunElapsedS,
+  deriveStepStatuses,
+  discoverAutoTelemetry,
+} from '../src/panels/auto/model';
+import {fieldPanel, samplePathChevrons} from '../src/panels/field';
+import {PX_PER_M} from '../src/panels/field/geometry';
+import {buildAutoPath3dGroup} from '../src/panels/pose3d/auto_path';
+import {panelById} from '../src/panels/registry';
+
+const FIELD: FieldSize = {length_m: 16.0, width_m: 8.0};
+
+function makeGate(overrides: Partial<DisabledGate> = {}): DisabledGate {
+  return {
+    allowed: true,
+    reason: 'Robot disabled; writes permitted',
+    ds_connected: true,
+    ds_enabled: false,
+    hw_enabled: false,
+    hw_fresh: true,
+    ds_fresh: true,
+    ...overrides
+  };
+}
+
+function makeRoutine(overrides: Partial<EnrichedAutoRoutine> = {}): EnrichedAutoRoutine {
+  return {
+    index: 0,
+    name: 'center_score',
+    start_pose: {x_m: 2.0, y_m: 2.0, yaw_rad: 0.0},
+    start_pose_tolerance_m: 0.5,
+    start_heading_tolerance_rad: 0.35,
+    estimated_duration_s: 7.5,
+    steps: [
+      {
+        index: 0,
+        raw: 'drive_to station_a',
+        kind: 'drive',
+        label: 'Drive to station_a',
+        target_name: 'station_a',
+        target_pose: {x_m: 4.0, y_m: 2.0, yaw_rad: 0.0},
+        estimated_duration_s: 2.0
+      },
+      {
+        index: 1,
+        raw: 'follow curve_1',
+        kind: 'path',
+        label: 'Follow curve_1',
+        target_name: 'curve_1',
+        target_pose: {x_m: 6.0, y_m: 4.0, yaw_rad: Math.PI / 2},
+        estimated_duration_s: 3.0
+      },
+      {
+        index: 2,
+        raw: 'action deploy_item',
+        kind: 'action',
+        label: 'Action deploy_item',
+        target_name: 'deploy_item',
+        target_pose: null,
+        estimated_duration_s: 1.5
+      },
+      {
+        index: 3,
+        raw: 'wait 1.0',
+        kind: 'wait',
+        label: 'Wait 1.0 s',
+        target_name: null,
+        target_pose: null,
+        estimated_duration_s: 1.0
+      }
+    ],
+    waypoints: [
+      {x_m: 2.0, y_m: 2.0, yaw_rad: 0.0, label: 'Start', kind: 'start', step_index: -1},
+      {x_m: 4.0, y_m: 2.0, yaw_rad: 0.0, label: 'station_a', kind: 'waypoint', step_index: 0},
+      {x_m: 6.0, y_m: 4.0, yaw_rad: Math.PI / 2, label: 'deploy_item', kind: 'event', step_index: 2},
+      {x_m: 6.0, y_m: 4.0, yaw_rad: Math.PI / 2, label: 'Goal', kind: 'goal', step_index: 1}
+    ],
+    trajectory: [
+      {x_m: 2.0, y_m: 2.0, yaw_rad: 0.0, t_s: 0.0},
+      {x_m: 4.0, y_m: 2.0, yaw_rad: 0.0, t_s: 2.0},
+      {x_m: 6.0, y_m: 4.0, yaw_rad: Math.PI / 2, t_s: 5.0}
+    ],
+    ...overrides
+  };
+}
+
+function makeAutoResponse(
+    overrides: Partial<EnrichedAutoStateResponse> = {}): EnrichedAutoStateResponse {
+  return {
+    writes_enabled: true,
+    disabled_gate: makeGate(),
+    field: {length_m: 16.0, width_m: 8.0, alliance_flip: 'rotate'},
+    start_pose_tolerance_m: 0.5,
+    start_heading_tolerance_rad: 0.35,
+    default_index: 0,
+    active_index: 0,
+    active_fresh: true,
+    requested_index: null,
+    last_request_id: 2,
+    phase: 'IDLE',
+    routines: [
+      makeRoutine(),
+      makeRoutine({
+        index: 1,
+        name: 'do_nothing',
+        start_pose: null,
+        estimated_duration_s: 0,
+        steps: [],
+        waypoints: [],
+        trajectory: []
+      })
+    ],
+    ...overrides
+  };
+}
+
+function baseViewProps(overrides: Partial<AutoViewProps> = {}): AutoViewProps {
+  const data = overrides.data !== undefined ? overrides.data : makeAutoResponse();
+  const selected = overrides.selectedRoutine !== undefined ?
+      overrides.selectedRoutine : (data?.routines[0] ?? null);
+  return {
+    bridgeHttpUrl: 'http://127.0.0.1:5800',
+    recorded: false,
+    loading: false,
+    offline: false,
+    data,
+    selectedRoutine: selected,
+    telemetryRoutineName: selected?.name ?? '',
+    phase: data?.phase ?? 'IDLE',
+    phaseDurationS: 1.2,
+    elapsedRunS: null,
+    telemetryStepIndex: null,
+    dsMode: 'disabled',
+    dsEnabled: false,
+    alliance: 'Blue',
+    allianceRed: false,
+    effectiveField: {length_m: 16.0, width_m: 8.0, alliance_flip: 'rotate'},
+    effectiveStartPose: selected?.start_pose ?? null,
+    robotPose: {x: 2.05, y: 2.0, yaw: 0.02},
+    startPoseDelta: {
+      distance_m: 0.05,
+      dx_m: 0.05,
+      dy_m: 0,
+      heading_err_rad: 0.02,
+      heading_err_deg: 1.15,
+      pos_ok: true,
+      heading_ok: true,
+      ok: true
+    },
+    mismatchAlertActive: false,
+    resetPoseAvailable: true,
+    autoStage: true,
+    busy: false,
+    stagingBusy: false,
+    feedbackError: '',
+    feedbackNote: '',
+    onSelectRoutine() {},
+    onStepRoutine() {},
+    onStageAtStartPose() {},
+    onSeedPoseOnly() {},
+    onToggleAutoStage() {},
+    onRefresh() {},
+    ...overrides
+  };
+}
+
+// REQ-DEV-05, REQ-SAFE-49: panel registration, Auto workspace preset, and config defaults.
+test('Auto panel is registered, Auto preset is in DEFAULT_PAGES, and config defaults autoStage true', () => {
+  const reg = panelById('auto');
+  assert.ok(reg);
+  assert.equal(reg.title, 'Auto');
+  assert.equal(reg.category, 'Robot');
+  assert.equal(reg.recorded, true);
+
+  assert.deepEqual(autoPanel.defaultConfig, {autoStage: true});
+  assert.deepEqual(autoPanel.parseConfig(null), {autoStage: true});
+  assert.deepEqual(autoPanel.parseConfig({autoStage: false}), {autoStage: false});
+  assert.deepEqual(autoPanel.parseConfig({autoStage: 'nope'}), {autoStage: true});
+
+  const autoPreset = presetByName('Auto');
+  assert.ok(autoPreset);
+  assert.deepEqual(listPanelIds(buildPresetRoot(autoPreset)), ['field', 'pose3d', 'auto', 'sim_ds']);
+  assert.ok(DEFAULT_PAGES.includes('Auto'), 'Auto preset must be visible in DEFAULT_PAGES');
+});
+
+test('Auto panel model classifies phases, step progress, and elapsed run duration', () => {
+  assert.equal(classifyAutoPhase('IDLE').tone, 'neutral');
+  assert.equal(classifyAutoPhase('DRIVE').tone, 'info');
+  assert.equal(classifyAutoPhase('HOLD').tone, 'good');
+  assert.equal(classifyAutoPhase('ABORTED').tone, 'bad');
+  assert.equal(classifyAutoPhase('INHIBITED').tone, 'warn');
+
+  const steps = makeRoutine().steps;
+  assert.deepEqual(
+      deriveStepStatuses(steps, 'IDLE', null, null).statuses,
+      ['pending', 'pending', 'pending', 'pending']);
+  assert.deepEqual(
+      deriveStepStatuses(steps, 'HOLD', null, null).statuses,
+      ['completed', 'completed', 'completed', 'completed']);
+  assert.deepEqual(
+      deriveStepStatuses(steps, 'DRIVE', 2, null).statuses,
+      ['completed', 'completed', 'active', 'pending']);
+  assert.deepEqual(
+      deriveStepStatuses(steps, 'ABORTED', 1, null).statuses,
+      ['completed', 'aborted', 'pending', 'pending']);
+  // Elapsed run time maps cleanly across cumulative step durations (2.0 + 3.0 + 1.5 + 1.0).
+  assert.deepEqual(
+      deriveStepStatuses(steps, 'DRIVE', null, 3.2).statuses,
+      ['completed', 'active', 'pending', 'pending']);
+
+  const series: Series = {
+    t0_ns: '0',
+    times: Float64Array.from([0, 1, 2, 3.5]),
+    values: {'autonomous/state/phase': Float64Array.from([0, 1, 1, 2])}
+  };
+  const elapsed = computeAutoRunElapsedS(
+      series, 'autonomous/state/phase', ['IDLE', 'DRIVE', 'WAIT', 'HOLD']);
+  assert.equal(elapsed, 2.5);
+
+  const channels = discoverAutoTelemetry([
+    {name: 'autonomous/state/phase', unit: '', labels: ['IDLE', 'DRIVE', 'HOLD']},
+    {name: 'autonomous/state/routine_index', unit: '', labels: ['center_score']},
+    {name: 'autonomous/status/alert_warning_start_pose_mismatch', unit: '', labels: []}
+  ]);
+  assert.equal(channels.phaseChannel?.name, 'autonomous/state/phase');
+  assert.equal(channels.routineChannel?.name, 'autonomous/state/routine_index');
+  assert.equal(
+      channels.mismatchAlertChannel?.name,
+      'autonomous/status/alert_warning_start_pose_mismatch');
+});
+
+// REQ-DEV-05, REQ-SAFE-35, REQ-SAFE-49: SSR coverage of sim staging, enabled
+// lockout, real-robot read-only/writable modes, start-pose verification, and
+// recorded review mode.
+test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, mismatch alert, and steps', () => {
+  // 1. Sim mode (disabled, on mark): Stage at Start Pose enabled, Auto-stage checked,
+  //    ON MARK green readout, and all step kind badges rendered.
+  const simHtml = renderToStaticMarkup(<AutoPanelView {...baseViewProps()}/>);
+  assert.match(simHtml, /SIM STAGING/);
+  assert.match(simHtml, /Stage at Start Pose/);
+  assert.doesNotMatch(simHtml, /<button[^>]*disabled=""[^>]*>Stage at Start Pose/);
+  assert.match(simHtml, /Auto-stage on routine change/);
+  assert.match(simHtml, /ON MARK/);
+  assert.match(simHtml, /0\.05 m/);
+  assert.match(simHtml, />DRIVE</);
+  assert.match(simHtml, />PATH</);
+  assert.match(simHtml, />EVENT</);
+  assert.match(simHtml, />WAIT</);
+
+  // 2. Sim mode while enabled: Stage button disabled with explicit tooltip.
+  const enabledHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({
+        dsMode: 'autonomous',
+        dsEnabled: true,
+        phase: 'DRIVE',
+        telemetryStepIndex: 1,
+        data: makeAutoResponse({
+          phase: 'DRIVE',
+          disabled_gate: makeGate({allowed: false, ds_enabled: true, hw_enabled: true})
+        })
+      })}/>);
+  assert.match(enabledHtml, /<button[^>]*disabled=""[^>]*title="Disable the robot before staging at start pose"/);
+  assert.match(enabledHtml, /status-completed/);
+  assert.match(enabledHtml, /status-active/);
+
+  // 3. Real robot writable (resetPoseAvailable = false): ZERO sim staging controls,
+  //    offers Seed Estimator Pose button instead.
+  const realWritableHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({resetPoseAvailable: false})}/>);
+  assert.doesNotMatch(realWritableHtml, /SIM STAGING|Stage at Start Pose|Auto-stage on routine change/);
+  assert.match(realWritableHtml, /Seed Estimator Pose/);
+
+  // 4. Real robot read-only (writes_enabled = false, resetPoseAvailable = false):
+  //    READ-ONLY badge, disabled select, ZERO write/seed/staging buttons.
+  const realReadOnlyHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({
+        resetPoseAvailable: false,
+        data: makeAutoResponse({writes_enabled: false, disabled_gate: makeGate({allowed: false})})
+      })}/>);
+  assert.match(realReadOnlyHtml, /READ-ONLY/);
+  assert.doesNotMatch(realReadOnlyHtml, /SIM STAGING|Stage at Start Pose|Seed Estimator Pose|Previous routine/);
+
+  // 5. Start-pose mismatch alert + out-of-tolerance readout.
+  const mismatchHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({
+        mismatchAlertActive: true,
+        startPoseDelta: {
+          distance_m: 1.25,
+          dx_m: 1.25,
+          dy_m: 0,
+          heading_err_rad: 0.7,
+          heading_err_deg: 40.1,
+          pos_ok: false,
+          heading_ok: false,
+          ok: false
+        }
+      })}/>);
+  assert.match(mismatchHtml, /alert_warning_start_pose_mismatch/);
+  assert.match(mismatchHtml, /MISMATCH ALERT/);
+  assert.match(mismatchHtml, /1\.25 m/);
+
+  // 6. Recorded mode renders cleanly with RECORDED pill and zero live controls.
+  const recordedHtml = renderToStaticMarkup(
+      <AutoPanelView {...baseViewProps({
+        bridgeHttpUrl: null,
+        recorded: true,
+        data: null,
+        selectedRoutine: null,
+        telemetryRoutineName: 'center_score',
+        phase: 'HOLD',
+        resetPoseAvailable: false
+      })}/>);
+  assert.match(recordedHtml, /RECORDED/);
+  assert.match(recordedHtml, /center_score/);
+  assert.doesNotMatch(recordedHtml, /SIM STAGING|Stage at Start Pose/);
+});
+
+// REQ-DEV-51: FieldPanel overlays alliance-flipped planned path polyline,
+// direction chevrons, start-pose ghost + tolerance ring, and waypoint/event pins.
+test('FieldPanel renders alliance-flipped Auto path overlay and respects layer toggle', () => {
+  const bridgeHttp = 'http://127.0.0.1:5899';
+  const manifest: SessionManifest = {
+    session_id: '1', config_path: '/robot.toml', config_sha256: '', output_dir: '/s',
+    simulation: true, start_wall_ns: '0', end_wall_ns: '0', nodes: [], field: FIELD
+  };
+
+  resetAutoOverlayStoresForTest();
+  try {
+    const store = getAutoOverlayStore(bridgeHttp);
+    store.setSnapshotForTest({
+      available: true,
+      data: makeAutoResponse(),
+      selectedIndex: 0
+    });
+
+    const makeFrame = (allianceIdx: number, x: number, y: number): Snapshot => ({
+      stream_id: 's1',
+      sequence_id: '0',
+      timestamp_ns: '1000000000',
+      dictionary_id: 1,
+      chassis: {x, y, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: {'hw/state/driver_station/alliance': allianceIdx},
+      units: {},
+      labels: {'hw/state/driver_station/alliance': ['Blue', 'Red']}
+    });
+
+    // Blue alliance, robot staged at (2, 2): start pose OK, polyline starts at (100, 300).
+    const blueHtml = renderToStaticMarkup(
+        <StudioProvider studio={createStaticStudio({
+          frames: [makeFrame(0, 2.0, 2.0)],
+          manifest,
+          bridgeUrl: 'ws://127.0.0.1:5899/telemetry'
+        })}>
+          <fieldPanel.component config={fieldPanel.defaultConfig}
+                                setConfig={() => {}} instanceId="f-blue"/>
+        </StudioProvider>);
+    assert.match(blueHtml, /class="field-auto-overlay"/);
+    assert.match(blueHtml, /class="field-auto-path"/);
+    assert.match(blueHtml, /class="field-auto-chevron"/);
+    assert.match(blueHtml, /class="field-auto-tolerance-ring"/);
+    assert.match(blueHtml, /data-start-ok="true"/);
+    assert.match(blueHtml, /Auto: center_score/);
+    assert.match(blueHtml, /deploy_item/);
+    assert.ok(
+        blueHtml.includes(`${2.0 * PX_PER_M},${(FIELD.width_m - 2.0) * PX_PER_M}`),
+        'Blue start coordinate must map to (100, 300) px');
+
+    // Red alliance (rotate flip: (2, 2) -> (14, 6) => (700, 100) px); robot still at (2, 2) => off mark.
+    const redHtml = renderToStaticMarkup(
+        <StudioProvider studio={createStaticStudio({
+          frames: [makeFrame(1, 2.0, 2.0)],
+          manifest,
+          bridgeUrl: 'ws://127.0.0.1:5899/telemetry'
+        })}>
+          <fieldPanel.component config={fieldPanel.defaultConfig}
+                                setConfig={() => {}} instanceId="f-red"/>
+        </StudioProvider>);
+    assert.match(redHtml, /data-start-ok="false"/);
+    assert.ok(
+        redHtml.includes(`${14.0 * PX_PER_M},${(FIELD.width_m - 6.0) * PX_PER_M}`),
+        'Red start coordinate must rotate-flip to (700, 100) px');
+
+    // Disabling autoPath layer suppresses the overlay completely.
+    const hiddenHtml = renderToStaticMarkup(
+        <StudioProvider studio={createStaticStudio({
+          frames: [makeFrame(0, 2.0, 2.0)],
+          manifest,
+          bridgeUrl: 'ws://127.0.0.1:5899/telemetry'
+        })}>
+          <fieldPanel.component
+              config={{...fieldPanel.defaultConfig, layers: {...fieldPanel.defaultConfig.layers, autoPath: false}}}
+              setConfig={() => {}} instanceId="f-off"/>
+        </StudioProvider>);
+    assert.doesNotMatch(hiddenHtml, /class="field-auto-overlay"/);
+  } finally {
+    resetAutoOverlayStoresForTest();
+  }
+
+  // samplePathChevrons produces finite, bounded direction chevrons.
+  const chevrons = samplePathChevrons(makeRoutine().trajectory);
+  assert.ok(chevrons.length >= 2);
+  for (const c of chevrons) {
+    assert.ok(Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.angleRad));
+  }
+});
+
+// REQ-DEV-42, REQ-DEV-56: 3D Auto Path builder produces trajectory line,
+// tolerance ring, start heading line, and waypoint markers cleanly in Node.
+test('buildAutoPath3dGroup builds trajectory line, start tolerance ring, and waypoints', () => {
+  const routine = makeRoutine();
+  const group = buildAutoPath3dGroup({
+    trajectory: routine.trajectory,
+    waypoints: routine.waypoints,
+    startPose: routine.start_pose,
+    toleranceM: routine.start_pose_tolerance_m,
+    startStatus: 'ok'
+  });
+  const names = group.children.map(c => c.name);
+  assert.ok(names.includes('auto-trajectory-line'));
+  assert.ok(names.includes('auto-start-tolerance-ring'));
+  assert.ok(names.includes('auto-start-heading'));
+  // 4 waypoints minus duplicate 'start' marker = 3 waypoint meshes.
+  assert.equal(names.filter(n => n.startsWith('auto-wp-')).length, 3);
+});

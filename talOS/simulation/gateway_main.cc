@@ -14,6 +14,7 @@
 #include <cstring>
 #include <exception>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -390,6 +391,12 @@ int Run(int argc, char** argv,
     uint64_t pose_dropped = 0;
     uint64_t pose_sequence = 0;
     int64_t last_pose_ns = 0;
+    // Non-zero simulated FMS match identity when Virtual-DS is active so
+    // Autonomous's once-per-match MatchKey latch starts non-empty and
+    // increments cleanly on disabled sim pose resets (REQ-DEV-05, REQ-SAFE-35).
+    uint16_t sim_match_number = 1;
+    uint64_t last_ds_mode_since_us = 0;
+    bool force_ds_send = false;
     // What the extension stamps into the Driver Station packets (FmsStamp),
     // kept across ticks; and its topics' counts, sized once.
     talos::simulation::FmsStamp fms_stamp;
@@ -443,6 +450,34 @@ int Run(int argc, char** argv,
       virtual_ds.Poll(now);
       virtual_ds.ApplyTo(now, has_schedule, schedule_flags, args.alliance,
                          gamepad_mask, driver_station);
+      if (virtual_ds.is_open()) {
+        driver_station.fms.match_type = ds::MatchType::kPractice;
+        driver_station.fms.match_number = sim_match_number;
+      }
+      if (const auto reset_pose = virtual_ds.TakePendingResetPose()) {
+        // Fail closed (REQ-DEV-05, REQ-SAFE-35): never teleport or reset match
+        // identity while enabled or e-stopped, and never queue a rejected
+        // teleport to fire on a later disable.
+        const bool ds_disabled_safe =
+            !ds::GatewayEnabled(driver_station.fms.flags) &&
+            (driver_station.fms.flags & ds::kEnabled) == 0 &&
+            (driver_station.fms.flags & ds::kEStop) == 0 &&
+            !virtual_ds.estop_latched();
+        if (ds_disabled_safe) {
+          const bool teleported =
+              !args.physics ||
+              physics_backend.TeleportChassis(reset_pose->x_m, reset_pose->y_m,
+                                              reset_pose->yaw_rad);
+          if (teleported) {
+            sim_match_number =
+                sim_match_number == std::numeric_limits<uint16_t>::max()
+                    ? uint16_t{1}
+                    : static_cast<uint16_t>(sim_match_number + 1U);
+            driver_station.fms.match_number = sim_match_number;
+            force_ds_send = true;
+          }
+        }
+      }
       // Every tick, socket open or not, so a new mode's generation starts on
       // the tick that first sees it.
       ds_sampler.Observe(driver_station.fms.flags, now);
@@ -557,8 +592,21 @@ int Run(int argc, char** argv,
       // a new mode (ds::Sampler). A packet that does not go out is reverted,
       // so a transient EAGAIN retries on the next tick instead of delaying a
       // mode transition by 20 ms.
-      if (ds_sampler.Sample(driver_station, now, boot_id, socket_open,
-                            ds_packet)) {
+      const bool sampled_ds = ds_sampler.Sample(driver_station, now, boot_id,
+                                                socket_open, ds_packet);
+      bool forced_ds = false;
+      if (sampled_ds) {
+        last_ds_mode_since_us = ds_packet.mode_since_us;
+        force_ds_send = false;
+      } else if (force_ds_send && socket_open && last_ds_mode_since_us > 0) {
+        ds_packet = driver_station;
+        ds_packet.sample_time_us = now;
+        ds_packet.mode_since_us = last_ds_mode_since_us;
+        ds_packet.boot_id = boot_id;
+        ds_packet.fms.flags = ds::ShownFlags(ds_packet.fms.flags);
+        forced_ds = true;
+      }
+      if (sampled_ds || forced_ds) {
         const auto ds_size = ds::Encode(ds_packet, ds_buffer);
         const auto ds_status =
             ds_size > 0
@@ -566,7 +614,9 @@ int Run(int argc, char** argv,
                                      now, ds_buffer.data(), ds_size)
                 : talos::protocol::UdpStatus::kOk;
         if (ds_size == 0 || ds_status != talos::protocol::UdpStatus::kOk) {
-          ds_sampler.RevertSample();
+          if (sampled_ds) ds_sampler.RevertSample();
+        } else if (forced_ds) {
+          force_ds_send = false;
         }
         if (ds_status == talos::protocol::UdpStatus::kSocketError &&
             talos::protocol::SendErrorNeedsNewSocket(

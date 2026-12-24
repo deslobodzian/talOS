@@ -69,15 +69,27 @@ commissioned = false # safety flag
 [studio]
 allow_disabled_writes = true
 
+[field]
+length_m = 16.25
+width_m = 8.25
+
 [subsystems.autonomous]
 node = "//frc/autonomous:node"
 routines = ["DoNothing", "TwoPieceCenter"]
 default_routine = "TwoPieceCenter"
+start_pose_tolerance_m = 0.6
+start_heading_tolerance_rad = 0.4
+
+[subsystems.autonomous.pose.midfield]
+x_m = 4.5
+y_m = 2.25
+yaw_rad = 0.0
 
 [subsystems.autonomous.routine.TwoPieceCenter]
 start_x_m = 1.5
 start_y_m = 2.25
 start_yaw_rad = 0.5
+steps = ["drive_to midfield", "wait 0.5"]
 
 [subsystems.arm]
 node = "//example/arm:node"
@@ -347,7 +359,23 @@ class DisabledWritesIntegrationTest(unittest.TestCase):
                     self.assertEqual(auto_doc["active_index"], 1)
                     self.assertTrue(auto_doc["active_fresh"])
                     self.assertEqual(auto_doc["phase"], "IDLE")
-                    self.assertEqual(auto_doc["routines"][1]["start_pose"]["x_m"], 1.5)
+                    self.assertAlmostEqual(auto_doc["field"]["length_m"], 16.25)
+                    self.assertAlmostEqual(auto_doc["field"]["width_m"], 8.25)
+                    self.assertEqual(auto_doc["field"]["alliance_flip"], "rotate")
+                    self.assertAlmostEqual(auto_doc["start_pose_tolerance_m"], 0.6)
+                    self.assertAlmostEqual(auto_doc["start_heading_tolerance_rad"], 0.4)
+                    two_piece = auto_doc["routines"][1]
+                    self.assertEqual(two_piece["start_pose"]["x_m"], 1.5)
+                    self.assertEqual(len(two_piece["steps"]), 2)
+                    self.assertEqual(two_piece["steps"][0]["kind"], "drive")
+                    self.assertEqual(two_piece["steps"][0]["target_name"], "midfield")
+                    self.assertEqual(two_piece["steps"][1]["kind"], "wait")
+                    self.assertEqual(len(two_piece["waypoints"]), 2)
+                    self.assertEqual(two_piece["waypoints"][0]["kind"], "start")
+                    self.assertEqual(two_piece["waypoints"][1]["kind"], "goal")
+                    self.assertGreater(len(two_piece["trajectory"]), 2)
+                    self.assertLessEqual(len(two_piece["trajectory"]), 200)
+                    self.assertGreater(two_piece["estimated_duration_s"], 0.5)
 
                     status, _, sel = post_json(
                         port, "/api/auto/select", {"routine_index": 0, "seed_pose": True}

@@ -134,16 +134,21 @@ TEST(SimDsClientTest, RealRobotModeOpensNoSocketAndRefusesPost) {
   ASSERT_TRUE(get_doc["simulation"].is_boolean());
   ASSERT_TRUE(get_doc["sim_ds_enabled"].is_boolean());
   ASSERT_TRUE(get_doc["port_ready"].is_boolean());
+  ASSERT_TRUE(get_doc["reset_pose_available"].is_boolean());
   ASSERT_TRUE(get_doc["last_sequence"].is_number_integer());
   EXPECT_FALSE(get_doc["simulation"].get<bool>());
   EXPECT_FALSE(get_doc["sim_ds_enabled"].get<bool>());
   EXPECT_FALSE(get_doc["port_ready"].get<bool>());
+  EXPECT_FALSE(get_doc["reset_pose_available"].get<bool>());
   EXPECT_EQ(get_doc["last_sequence"].get<std::uint64_t>(), 0u);
   EXPECT_TRUE(get_doc["last_sent_age_ms"].is_null());
 
   const ApiResponse post_res = client.HandlePostSimDs(
       R"({"mode":"teleop","enabled":true})", kBaseTimeNs);
   EXPECT_EQ(post_res.status, 405);
+  const ApiResponse reset_res = client.HandlePostResetPose(
+      R"({"x_m":2.0,"y_m":4.0,"yaw_rad":0.0})", kBaseTimeNs);
+  EXPECT_EQ(reset_res.status, 405);
   EXPECT_FALSE(client.has_socket());
 }
 
@@ -246,9 +251,11 @@ TEST(SimDsClientTest, ForwardsValidPacketsAndEnforcesFailClosedModes) {
   ASSERT_TRUE(status_doc["simulation"].is_boolean());
   ASSERT_TRUE(status_doc["sim_ds_enabled"].is_boolean());
   ASSERT_TRUE(status_doc["port_ready"].is_boolean());
+  ASSERT_TRUE(status_doc["reset_pose_available"].is_boolean());
   ASSERT_TRUE(status_doc["last_sequence"].is_number_integer());
   ASSERT_TRUE(status_doc["last_sent_age_ms"].is_number());
   EXPECT_TRUE(status_doc["port_ready"].get<bool>());
+  EXPECT_TRUE(status_doc["reset_pose_available"].get<bool>());
   EXPECT_EQ(status_doc["last_sequence"].get<std::uint64_t>(), 4u);
   EXPECT_DOUBLE_EQ(status_doc["last_sent_age_ms"].get<double>(), 25.0);
 }
@@ -421,6 +428,173 @@ TEST(SimDsClientTest, RejectsMalformedAndOutOfRangePayloads) {
     EXPECT_FALSE(parsed["ok"].get<bool>());
   }
   EXPECT_EQ(client.last_sequence(), 0u);
+}
+
+// REQ-DEV-05, REQ-SAFE-35: POST /api/sim/reset_pose validates finite pose
+// coordinates and bounds, refuses with 409 when enabled or e-stopped (via both
+// Virtual-DS state and DisabledGate), and forwards monotonic reset-pose UDP
+// packets over 127.0.0.1 while disabled.
+TEST(SimDsClientTest, ResetPoseValidatesBoundsRefusesEnabledAndForwardsUdp) {
+  LoopbackUdpReceiver rx;
+  ASSERT_NO_FATAL_FAILURE(rx.Open());
+
+  SimDsClient client;
+  client.Configure({.simulation = true,
+                    .port = rx.port,
+                    .port_file = "",
+                    .field_length_m = 16.0,
+                    .field_width_m = 8.0});
+
+  const json get_doc = json::parse(client.HandleGetSimDs(kBaseTimeNs).body);
+  EXPECT_TRUE(get_doc["reset_pose_available"].get<bool>());
+
+  // 1. Malformed JSON, missing/non-numeric fields, and out-of-field bounds ->
+  // 400 without advancing sequence or nonce.
+  const std::vector<std::string> bad_bodies = {
+      "{bad",
+      "[]",
+      R"({"x_m":2.0,"y_m":4.0})",
+      R"({"x_m":"2.0","y_m":4.0,"yaw_rad":0.0})",
+      R"({"x_m":true,"y_m":4.0,"yaw_rad":0.0})",
+      R"({"x_m":-0.1,"y_m":4.0,"yaw_rad":0.0})",
+      R"({"x_m":17.0,"y_m":4.0,"yaw_rad":0.0})",
+      R"({"x_m":2.0,"y_m":-0.5,"yaw_rad":0.0})",
+      R"({"x_m":2.0,"y_m":9.0,"yaw_rad":0.0})",
+  };
+  for (const auto& body : bad_bodies) {
+    SCOPED_TRACE(body);
+    const ApiResponse res = client.HandlePostResetPose(body, kBaseTimeNs);
+    EXPECT_EQ(res.status, 400) << res.body;
+    EXPECT_FALSE(json::parse(res.body)["ok"].get<bool>());
+  }
+  EXPECT_EQ(client.last_sequence(), 0u);
+  EXPECT_EQ(client.last_reset_nonce(), 0u);
+
+  // 2. Refused with 409 when authoritative DisabledGate reports enabled.
+  DisabledGate hw_enabled_gate{.allowed = false, .hw_enabled = true};
+  EXPECT_EQ(client
+                .HandlePostResetPose(R"({"x_m":2.0,"y_m":4.0,"yaw_rad":0.5})",
+                                     kBaseTimeNs, &hw_enabled_gate)
+                .status,
+            409);
+  DisabledGate ds_enabled_gate{.allowed = false, .ds_enabled = true};
+  EXPECT_EQ(client
+                .HandlePostResetPose(R"({"x_m":2.0,"y_m":4.0,"yaw_rad":0.5})",
+                                     kBaseTimeNs, &ds_enabled_gate)
+                .status,
+            409);
+
+  // 3. Refused with 409 when Virtual-DS is enabled, allowed once disabled.
+  ASSERT_EQ(client
+                .HandlePostSimDs(R"({"mode":"autonomous","enabled":true})",
+                                 kBaseTimeNs)
+                .status,
+            200);
+  ds::VirtualDsPacket drain{};
+  ASSERT_TRUE(rx.RecvPacket(drain));
+  EXPECT_EQ(client
+                .HandlePostResetPose(R"({"x_m":2.0,"y_m":4.0,"yaw_rad":0.5})",
+                                     kBaseTimeNs + 10 * kOneMsNs)
+                .status,
+            409);
+
+  ASSERT_EQ(client
+                .HandlePostSimDs(R"({"mode":"disabled","enabled":false})",
+                                 kBaseTimeNs + 20 * kOneMsNs)
+                .status,
+            200);
+  ASSERT_TRUE(rx.RecvPacket(drain));
+
+  // 4. Disabled + safe gate -> 200 OK and loopback UDP packet with monotonic
+  // reset_nonce and pose-only flags.
+  DisabledGate disabled_gate{.allowed = true,
+                             .ds_connected = true,
+                             .ds_enabled = false,
+                             .hw_enabled = false,
+                             .hw_fresh = true,
+                             .ds_fresh = true};
+  const ApiResponse ok1 = client.HandlePostResetPose(
+      R"({"x_m":14.25,"y_m":6.5,"yaw_rad":-1.57079632679})",
+      kBaseTimeNs + 30 * kOneMsNs, &disabled_gate);
+  ASSERT_EQ(ok1.status, 200) << ok1.body;
+  const json ok1_doc = json::parse(ok1.body);
+  EXPECT_TRUE(ok1_doc["ok"].get<bool>());
+  EXPECT_EQ(ok1_doc["reset_nonce"].get<std::uint64_t>(), 1u);
+  EXPECT_EQ(ok1_doc["sequence"].get<std::uint64_t>(), 3u);
+  EXPECT_EQ(ok1_doc["port"].get<std::uint16_t>(), rx.port);
+  EXPECT_DOUBLE_EQ(ok1_doc["pose"]["x_m"].get<double>(), 14.25);
+  EXPECT_DOUBLE_EQ(ok1_doc["pose"]["y_m"].get<double>(), 6.5);
+  EXPECT_NEAR(ok1_doc["pose"]["yaw_rad"].get<double>(), -1.57079632679, 1e-12);
+
+  ds::VirtualDsPacket pkt1{};
+  ASSERT_TRUE(rx.RecvPacket(pkt1));
+  EXPECT_EQ(pkt1.sequence, 3u);
+  EXPECT_EQ(pkt1.control_flags, ds::kVirtualDsControlResetPose);
+  EXPECT_EQ(pkt1.data.fms.flags, 0u);
+  EXPECT_EQ(pkt1.reset_pose.nonce, 1u);
+  EXPECT_DOUBLE_EQ(pkt1.reset_pose.x_m, 14.25);
+  EXPECT_DOUBLE_EQ(pkt1.reset_pose.y_m, 6.5);
+  EXPECT_NEAR(pkt1.reset_pose.yaw_rad, -1.57079632679, 1e-12);
+
+  // 5. E-Stop latches and blocks reset_pose even after disabled packets until
+  // explicit clear_estop arrives.
+  ASSERT_EQ(client
+                .HandlePostSimDs(R"({"mode":"disabled","estop":true})",
+                                 kBaseTimeNs + 40 * kOneMsNs)
+                .status,
+            200);
+  ASSERT_TRUE(rx.RecvPacket(drain));
+  EXPECT_EQ(
+      client
+          .HandlePostResetPose(R"({"x_m":2.0,"y_m":2.0,"yaw_rad":0.0})",
+                               kBaseTimeNs + 50 * kOneMsNs, &disabled_gate)
+          .status,
+      409);
+
+  ASSERT_EQ(client
+                .HandlePostSimDs(R"({"mode":"disabled","enabled":false})",
+                                 kBaseTimeNs + 60 * kOneMsNs)
+                .status,
+            200);
+  ASSERT_TRUE(rx.RecvPacket(drain));
+  EXPECT_EQ(
+      client
+          .HandlePostResetPose(R"({"x_m":2.0,"y_m":2.0,"yaw_rad":0.0})",
+                               kBaseTimeNs + 70 * kOneMsNs, &disabled_gate)
+          .status,
+      409);
+
+  ASSERT_EQ(client
+                .HandlePostSimDs(R"({"mode":"disabled","clear_estop":true})",
+                                 kBaseTimeNs + 80 * kOneMsNs)
+                .status,
+            200);
+  ASSERT_TRUE(rx.RecvPacket(drain));
+
+  const ApiResponse ok2 =
+      client.HandlePostResetPose(R"({"x_m":2.0,"y_m":2.0,"yaw_rad":0.0})",
+                                 kBaseTimeNs + 90 * kOneMsNs, &disabled_gate);
+  ASSERT_EQ(ok2.status, 200) << ok2.body;
+  EXPECT_EQ(json::parse(ok2.body)["reset_nonce"].get<std::uint64_t>(), 2u);
+  ds::VirtualDsPacket pkt2{};
+  ASSERT_TRUE(rx.RecvPacket(pkt2));
+  EXPECT_EQ(pkt2.reset_pose.nonce, 2u);
+
+  // 6. Without configured field bounds, sanity bounds [-100, 100] m apply.
+  SimDsClient unbounded;
+  unbounded.Configure({.simulation = true, .port = rx.port, .port_file = ""});
+  EXPECT_EQ(unbounded
+                .HandlePostResetPose(R"({"x_m":101.0,"y_m":0.0,"yaw_rad":0.0})",
+                                     kBaseTimeNs)
+                .status,
+            400);
+  EXPECT_EQ(unbounded
+                .HandlePostResetPose(R"({"x_m":-5.0,"y_m":12.0,"yaw_rad":0.0})",
+                                     kBaseTimeNs)
+                .status,
+            200);
+  ASSERT_TRUE(rx.RecvPacket(pkt2));
+  EXPECT_DOUBLE_EQ(pkt2.reset_pose.x_m, -5.0);
 }
 
 // REQ-DEV-42, REQ-SAFE-35: Field GLB reader follows Bazel runfiles symlinks,

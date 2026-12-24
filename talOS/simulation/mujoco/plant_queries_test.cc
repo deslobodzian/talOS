@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "talOS/hardware/sim_physics.h"
 #include "talOS/hardware/sim_plant.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/simulation/mujoco/plant.h"
@@ -754,6 +755,165 @@ TEST(MujocoPlant, CarriedPiecesExcludedFromEgoRayOcclusion) {
       plant->IsRayClear(origin, target, 0.02, plant->robot_root_body()));
   // Non-ego rays (ignore_body_id = -1) still see the carried ball.
   EXPECT_FALSE(plant->IsRayClear(origin, target, 0.02, -1));
+}
+
+// REQ-DEV-05: MujocoPlant::TeleportChassis moves a free-root swerve robot to
+// (x_m, y_m, yaw_rad) with zero linear/angular velocity and zero wheel spin
+// while preserving resting z_m and wheel encoder positions, stays stable over
+// subsequent steps, rejects non-finite inputs, and returns false on welded
+// models. PhysicsSimBackend::TeleportChassis works for both bound MuJoCo and
+// analytic backends while keeping reported Pigeon2 yaw continuous across the
+// instantaneous teleport.
+TEST(MujocoPlant, TeleportChassisResetsPoseAndVelocityCleanlyOnBothBackends) {
+  // Build hardware::Config first so MakePlant and PhysicsSimBackend::Configure
+  // derive identical PlantMotors (gear + winding damping).
+  hardware::Config cfg{};
+  cfg.period_us = 5000;
+  uint16_t next_id = 1;
+  for (const PlantMotor& m : SwerveTestMotors()) {
+    hardware::MotorConfig mc{};
+    mc.id = next_id++;
+    mc.name = m.name;
+    mc.sensor_to_mechanism_ratio = m.gear;
+    mc.slots[0].p = 10.0;
+    cfg.motors.push_back(mc);
+  }
+  hardware::SensorConfig gyro{};
+  gyro.id = next_id++;
+  gyro.name = "imu";
+  gyro.kind = hardware::SensorKind::kPigeon2;
+  cfg.sensors.push_back(gyro);
+
+  const std::vector<PlantMotor> motors =
+      hardware::sim::PhysicsSimBackend::PlantMotors(cfg);
+  auto plant = Make(
+      "teleport_swerve", SwerveTestRobotXml(), motors,
+      PlantModel{.start_x_m = 2.0, .start_y_m = 2.0, .start_yaw_rad = 0.25});
+
+  hardware::sim::PhysicsSimBackend backend(
+      {.start_x_m = 2.0, .start_y_m = 2.0, .start_yaw_rad = 0.25});
+  backend.SetPlant(plant.get());
+  ASSERT_TRUE(backend.Configure(cfg));
+
+  // Drive all four wheels forward and turn slightly to accumulate motion and
+  // wheel rotation.
+  std::vector<hardware::MotorRequest> drive_cmds(cfg.motors.size());
+  for (std::size_t i = 0; i < cfg.motors.size(); ++i) {
+    drive_cmds[i].id = cfg.motors[i].id;
+    if (cfg.motors[i].name.view().ends_with("_drive")) {
+      drive_cmds[i].mode = hardware::Mode::kVoltage;
+      drive_cmds[i].demand = 6.0;
+    } else {
+      drive_cmds[i].mode = hardware::Mode::kPosition;
+      drive_cmds[i].demand = 0.05;
+    }
+  }
+  ASSERT_TRUE(backend.Apply(drive_cmds));
+  hardware::State state{};
+  for (uint64_t t = 1; t <= 40; ++t) {
+    state.sample_time_us = t * 5000;
+    ASSERT_TRUE(backend.Read(state));
+  }
+  ASSERT_GT(std::hypot(backend.truth().vx_mps, backend.truth().vy_mps), 0.2);
+  const double wheel_pos_before = state.motors[0].position_rot;
+  const double gyro_yaw_before = state.sensors[0].position_rot;
+  const double resting_z0 =
+      plant->model()
+          ->qpos0[plant->model()->jnt_qposadr
+                      [plant->model()->body_jntadr[plant->robot_root_body()]] +
+                  2];
+
+  // Neutralize outputs (disabled) and reject non-finite teleport targets.
+  backend.Neutral();
+  EXPECT_FALSE(backend.TeleportChassis(std::numeric_limits<double>::quiet_NaN(),
+                                       3.0, 0.0));
+  EXPECT_FALSE(backend.TeleportChassis(
+      3.0, std::numeric_limits<double>::infinity(), 0.0));
+
+  // Teleport to a distant field pose with rotated heading.
+  constexpr double kTargetXM = 12.75;
+  constexpr double kTargetYM = 5.5;
+  constexpr double kTargetYawRad = 2.4;
+  ASSERT_TRUE(backend.TeleportChassis(kTargetXM, kTargetYM, kTargetYawRad));
+
+  const auto& truth = backend.truth();
+  EXPECT_NEAR(truth.x_m, kTargetXM, 1e-9);
+  EXPECT_NEAR(truth.y_m, kTargetYM, 1e-9);
+  EXPECT_NEAR(truth.z_m, resting_z0, 1e-6);
+  EXPECT_NEAR(truth.yaw_rad, kTargetYawRad, 1e-9);
+  EXPECT_NEAR(truth.vx_mps, 0.0, 1e-9);
+  EXPECT_NEAR(truth.vy_mps, 0.0, 1e-9);
+  EXPECT_NEAR(truth.vz_mps, 0.0, 1e-9);
+  EXPECT_NEAR(truth.wx_radps, 0.0, 1e-9);
+  EXPECT_NEAR(truth.wy_radps, 0.0, 1e-9);
+  EXPECT_NEAR(truth.wz_radps, 0.0, 1e-9);
+
+  // Subsequent disabled steps settle cleanly with zero wheel encoder jump and
+  // continuous Pigeon2 gyro yaw.
+  state.sample_time_us = 41 * 5000;
+  ASSERT_TRUE(backend.Read(state));
+  EXPECT_NEAR(state.motors[0].position_rot, wheel_pos_before, 1e-3);
+  EXPECT_NEAR(state.motors[0].velocity_rps, 0.0, 1e-2);
+  EXPECT_NEAR(state.sensors[0].position_rot, gyro_yaw_before, 1e-3);
+  EXPECT_NEAR(state.sensors[0].velocity_rps, 0.0, 1e-2);
+  for (uint64_t t = 42; t <= 60; ++t) {
+    state.sample_time_us = t * 5000;
+    ASSERT_TRUE(backend.Read(state));
+  }
+  EXPECT_TRUE(plant->failure().empty()) << plant->failure();
+  EXPECT_NEAR(backend.truth().x_m, kTargetXM, 1e-3);
+  EXPECT_NEAR(backend.truth().y_m, kTargetYM, 1e-3);
+  EXPECT_NEAR(backend.truth().yaw_rad, kTargetYawRad, 1e-3);
+
+  // Welded-root model refuses MujocoPlant::TeleportChassis directly.
+  const std::vector<PlantMotor> arm_motors = {Motor("arm", 10.0)};
+  auto welded = Make(
+      "teleport_welded",
+      RobotXml(R"(<body name="base" pos="0 0 0.5">
+        <inertial pos="0 0 0" mass="5" diaginertia="0.1 0.1 0.1"/>
+        <body name="link">
+          <joint name="arm_jnt" type="hinge" axis="0 1 0"/>
+          <inertial pos="0.2 0 0" mass="1" diaginertia="0.02 0.02 0.02"/>
+        </body></body>)",
+               R"(<actuator><motor name="arm" joint="arm_jnt"/></actuator>)"),
+      arm_motors);
+  EXPECT_FALSE(welded->TeleportChassis(5.0, 3.0, 1.0));
+
+  // Analytic dynamic swerve backend teleports cleanly with zeroed velocity and
+  // continuous Pigeon2 gyro yaw.
+  hardware::sim::PhysicsSimBackend analytic(
+      {.start_x_m = 1.0, .start_y_m = 1.0, .start_yaw_rad = 0.0});
+  analytic.SetChassisDynamics({.mass_kg = 50.0,
+                               .moment_of_inertia_kg_m2 = 5.0,
+                               .traction_coefficient = 1.0});
+  analytic.SetSwerveModules({
+      {.drive = "fl_drive", .steer = "fl_steer", .x_m = 0.273, .y_m = 0.273},
+      {.drive = "fr_drive", .steer = "fr_steer", .x_m = 0.273, .y_m = -0.273},
+      {.drive = "bl_drive", .steer = "bl_steer", .x_m = -0.273, .y_m = 0.273},
+      {.drive = "br_drive", .steer = "br_steer", .x_m = -0.273, .y_m = -0.273},
+  });
+  ASSERT_TRUE(analytic.Configure(cfg));
+  ASSERT_TRUE(analytic.Apply(drive_cmds));
+  for (uint64_t t = 1; t <= 40; ++t) {
+    state.sample_time_us = t * 5000;
+    ASSERT_TRUE(analytic.Read(state));
+  }
+  ASSERT_GT(std::hypot(analytic.truth().vx_mps, analytic.truth().vy_mps), 0.2);
+  const double analytic_gyro_before = state.sensors[0].position_rot;
+  analytic.Neutral();
+  ASSERT_TRUE(analytic.TeleportChassis(8.5, 4.25, -1.75));
+  EXPECT_DOUBLE_EQ(analytic.truth().x_m, 8.5);
+  EXPECT_DOUBLE_EQ(analytic.truth().y_m, 4.25);
+  EXPECT_DOUBLE_EQ(analytic.truth().yaw_rad, -1.75);
+  EXPECT_DOUBLE_EQ(analytic.truth().vx_mps, 0.0);
+  EXPECT_DOUBLE_EQ(analytic.truth().vy_mps, 0.0);
+  EXPECT_DOUBLE_EQ(analytic.truth().omega_radps, 0.0);
+  state.sample_time_us = 41 * 5000;
+  ASSERT_TRUE(analytic.Read(state));
+  EXPECT_NEAR(state.sensors[0].position_rot, analytic_gyro_before, 1e-6);
+  EXPECT_NEAR(state.sensors[0].velocity_rps, 0.0, 1e-6);
+  EXPECT_NEAR(analytic.truth().x_m, 8.5, 1e-6);
+  EXPECT_NEAR(analytic.truth().y_m, 4.25, 1e-6);
 }
 
 }  // namespace

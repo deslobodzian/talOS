@@ -342,5 +342,102 @@ TEST(VirtualDsTest, LoopbackSocketWritesAndUnlinksPortFileAndDrainsBounded) {
   std::filesystem::remove_all(dir);
 }
 
+// REQ-DEV-05, REQ-SAFE-35: Reset-pose commands deduplicate strictly by
+// monotonic nonce (so duplicate heartbeats never re-teleport), preserve
+// inactive schedule / active Virtual-DS state / E-Stop latch when sent as
+// pose-only commands, and are not clobbered by subsequent DS heartbeats in
+// the same tick.
+TEST(VirtualDsTest, ResetPoseDeduplicatesNonceAndPreservesDsState) {
+  VirtualDsReceiver receiver;
+  EXPECT_FALSE(receiver.TakePendingResetPose().has_value());
+
+  // 1. Pose-only reset while Virtual-DS is inactive keeps active() == false
+  // and leaves scheduled mode/alliance untouched.
+  ds::VirtualDsPacket pose1{};
+  pose1.sequence = 1;
+  pose1.control_flags = ds::kVirtualDsControlResetPose;
+  pose1.reset_pose = {.nonce = 1, .x_m = 4.5, .y_m = 2.25, .yaw_rad = 1.2};
+  ASSERT_TRUE(receiver.IngestPacket(pose1, 100'000));
+  EXPECT_FALSE(receiver.active());
+  EXPECT_EQ(receiver.last_reset_nonce(), 1U);
+
+  const auto taken1 = receiver.TakePendingResetPose();
+  ASSERT_TRUE(taken1.has_value());
+  EXPECT_EQ(*taken1, pose1.reset_pose);
+  EXPECT_FALSE(receiver.TakePendingResetPose().has_value());
+
+  ds::DriverStationData sched_out{};
+  receiver.ApplyTo(110'000, /*has_schedule=*/true,
+                   ds::kDsAttached | ds::kAutonomous, ds::Alliance::kBlue, 0,
+                   sched_out);
+  EXPECT_EQ(sched_out.fms.flags, ds::kDsAttached | ds::kAutonomous);
+
+  // 2. Duplicate nonce (same or higher sequence) never re-triggers.
+  ds::VirtualDsPacket dup1 = pose1;
+  dup1.sequence = 2;
+  ASSERT_TRUE(receiver.IngestPacket(dup1, 120'000));
+  EXPECT_FALSE(receiver.TakePendingResetPose().has_value());
+
+  // 3. Activate Virtual-DS with Red alliance, station 2, joysticks.
+  ds::VirtualDsPacket active_ds =
+      MakeTeleopPacket(3, ds::kVirtualDsControlOverrideJoysticks);
+  active_ds.data.fms.flags = ds::kDsAttached | ds::kAutonomous;  // disabled
+  ASSERT_TRUE(receiver.IngestPacket(active_ds, 200'000));
+  EXPECT_TRUE(receiver.active());
+
+  // Pose-only reset followed in the same tick by a regular DS heartbeat:
+  // pending reset-pose survives and Red/station/joysticks stay intact.
+  ds::VirtualDsPacket pose2{};
+  pose2.sequence = 4;
+  pose2.control_flags = ds::kVirtualDsControlResetPose;
+  pose2.reset_pose = {.nonce = 2, .x_m = 12.0, .y_m = 6.0, .yaw_rad = -1.5};
+  ASSERT_TRUE(receiver.IngestPacket(pose2, 210'000));
+
+  ds::VirtualDsPacket heartbeat = active_ds;
+  heartbeat.sequence = 5;
+  ASSERT_TRUE(receiver.IngestPacket(heartbeat, 215'000));
+
+  const auto taken2 = receiver.TakePendingResetPose();
+  ASSERT_TRUE(taken2.has_value());
+  EXPECT_EQ(*taken2, pose2.reset_pose);
+
+  ds::DriverStationData active_out{};
+  receiver.ApplyTo(220'000, false, 0, ds::Alliance::kBlue, 0, active_out);
+  EXPECT_EQ(active_out.fms.flags, ds::kDsAttached | ds::kAutonomous);
+  EXPECT_EQ(active_out.fms.alliance, ds::Alliance::kRed);
+  EXPECT_EQ(active_out.fms.station, 2U);
+  EXPECT_FLOAT_EQ(active_out.joysticks[0].axes[0], 0.5F);
+
+  // 4. Piggybacked DS heartbeat carrying a new nonce triggers once, then
+  // repeated identical heartbeats keep DS alive without re-teleporting.
+  ds::VirtualDsPacket piggy = active_ds;
+  piggy.sequence = 6;
+  piggy.control_flags |= ds::kVirtualDsControlResetPose;
+  piggy.reset_pose = {.nonce = 3, .x_m = 1.5, .y_m = 7.0, .yaw_rad = 0.25};
+  ASSERT_TRUE(receiver.IngestPacket(piggy, 300'000));
+  const auto taken3 = receiver.TakePendingResetPose();
+  ASSERT_TRUE(taken3.has_value());
+  EXPECT_EQ(*taken3, piggy.reset_pose);
+
+  piggy.sequence = 7;
+  ASSERT_TRUE(receiver.IngestPacket(piggy, 350'000));
+  EXPECT_FALSE(receiver.TakePendingResetPose().has_value());
+
+  // Stale lower nonce is also ignored.
+  piggy.sequence = 8;
+  piggy.reset_pose.nonce = 2;
+  ASSERT_TRUE(receiver.IngestPacket(piggy, 360'000));
+  EXPECT_FALSE(receiver.TakePendingResetPose().has_value());
+
+  // Invalid reset-pose (zero nonce or NaN) rejected outright.
+  ds::VirtualDsPacket bad = pose2;
+  bad.sequence = 9;
+  bad.reset_pose.nonce = 0;
+  EXPECT_FALSE(receiver.IngestPacket(bad, 370'000));
+  bad.reset_pose.nonce = 4;
+  bad.reset_pose.x_m = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(receiver.IngestPacket(bad, 370'000));
+}
+
 }  // namespace
 }  // namespace talos::simulation

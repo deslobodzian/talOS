@@ -21,6 +21,16 @@ import {Canvas} from '@react-three/fiber';
 import type * as THREE from 'three';
 
 import {
+  activeRoutineFromOverlay,
+  computeStartPoseDelta,
+  flipPoseForAlliance,
+  flipTrajectoryForAlliance,
+  flipWaypointsForAlliance,
+  isRedAlliance,
+  resolveAutoField,
+  useAutoOverlay,
+} from '../../data/auto_overlay';
+import {
   useActions,
   useBridgeHttpUrl,
   useDictionary,
@@ -32,6 +42,7 @@ import {resolveViewportPoses, type GhostKind} from '../../data/sim_scene';
 import {useStudio} from '../../data/studio';
 import {readEgoPose3d} from '../../data/world_state';
 import type {PanelDefinition, PanelProps} from '../types';
+import {AutoPath3dMesh} from './auto_path';
 import {
   autoLoadBridgeFieldGlb,
   fetchFieldGlbSource,
@@ -128,6 +139,59 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
       studio.subscribe,
       () => studio.source.playback.connection,
       () => studio.source.playback.connection);
+  const allianceRed = useSyncExternalStore(
+      studio.subscribe,
+      () => {
+        const snap = studio.source.snapshotAtCursor();
+        const ch = 'hw/state/driver_station/alliance';
+        const val = snap?.channels[ch];
+        const labels = snap?.labels[ch];
+        if (val !== undefined && labels && Number.isInteger(val) &&
+            val >= 0 && val < labels.length) {
+          return isRedAlliance(labels[val]);
+        }
+        return false;
+      },
+      () => false);
+
+  const {snapshot: autoOverlay} = useAutoOverlay(recorded ? null : bridgeHttpUrl);
+  const autoRoutine = useMemo(
+      () => activeRoutineFromOverlay(autoOverlay), [autoOverlay]);
+  const autoField = useMemo(
+      () => resolveAutoField(autoOverlay.data?.field ?? null, manifest?.field ?? null),
+      [autoOverlay.data?.field, manifest?.field]);
+  const autoStartPose = useMemo(
+      () => autoRoutine?.start_pose ?
+          flipPoseForAlliance(autoRoutine.start_pose, allianceRed, autoField) :
+          null,
+      [autoRoutine, allianceRed, autoField]);
+  const autoTrajectory = useMemo(
+      () => autoRoutine ?
+          flipTrajectoryForAlliance(autoRoutine.trajectory, allianceRed, autoField) :
+          [],
+      [autoRoutine, allianceRed, autoField]);
+  const autoWaypoints = useMemo(
+      () => autoRoutine ?
+          flipWaypointsForAlliance(autoRoutine.waypoints, allianceRed, autoField) :
+          [],
+      [autoRoutine, allianceRed, autoField]);
+  const autoStartStatus = useSyncExternalStore<'ok'|'warn'|'neutral'>(
+      studio.subscribe,
+      () => {
+        if (!autoRoutine || !autoStartPose) return 'neutral';
+        const reading = studio.source.chassis();
+        if (!reading) return 'neutral';
+        const delta = computeStartPoseDelta(
+            reading.pose,
+            autoStartPose,
+            autoRoutine.start_pose_tolerance_m,
+            autoRoutine.start_heading_tolerance_rad);
+        return delta ? (delta.ok ? 'ok' : 'warn') : 'neutral';
+      },
+      () => 'neutral');
+  const autoPathKey = autoRoutine ?
+      `${autoRoutine.index}:${allianceRed ? 'R' : 'B'}:${autoTrajectory.length}:${autoWaypoints.length}:${autoStartStatus}` :
+      'none';
 
   // REQ-DEV-51: floor slab comes strictly from [field] in robot.toml; with no
   // [field], show only the metric grid and origin axes (plus any scene geoms).
@@ -252,7 +316,8 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
     slabWidthM: slab?.width_m,
     gridM,
     centreX: centre[0],
-    centreY: centre[1]
+    centreY: centre[1],
+    autoPathKey
   }), [
     config.layers,
     simScene.status,
@@ -266,7 +331,8 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
     ghostKind,
     slab,
     gridM,
-    centre
+    centre,
+    autoPathKey
   ]);
 
   return <section className="pose3d-root" aria-label="3D spatial viewport">
@@ -307,6 +373,14 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
                      onGroupChange={bumpSync}
                      managed/>}
              {fieldGlb.model && <primitive object={fieldGlb.model}/>}
+             {config.layers.autoPath && autoRoutine && (
+               <AutoPath3dMesh
+                   trajectory={autoTrajectory}
+                   waypoints={autoWaypoints}
+                   startPose={autoStartPose}
+                   toleranceM={autoRoutine.start_pose_tolerance_m}
+                   startStatus={autoStartStatus}/>
+             )}
              <GamePiecesMesh meshRef={piecesMeshRef} onMeshChange={bumpSync}/>
              {config.layers.world &&
                  <WorldObjectsMesh

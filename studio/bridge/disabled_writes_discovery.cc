@@ -180,44 +180,13 @@ talos::introspect::SourceSnapshot MakeSelfSnapshot(
 
 void DisabledWritesManager::LoadConfigMetadata(
     const talos::config::RobotConfig& robot) {
-  if (const auto* auto_tbl = robot.GetSubsystemTable("autonomous")) {
-    if (const auto* arr = (*auto_tbl)["routines"].as_array()) {
-      const auto* routine_tables = (*auto_tbl)["routine"].as_table();
-      for (const auto& elem : *arr) {
-        const auto name = elem.value<std::string>();
-        if (!name ||
-            routines_.size() > disabled_writes_internal::kMaxRoutineIndex) {
-          continue;
-        }
-        AutoRoutineEntry entry;
-        entry.index = static_cast<int>(routines_.size());
-        entry.name = *name;
-        if (routine_tables != nullptr) {
-          if (const auto* rtbl = (*routine_tables)[*name].as_table()) {
-            const auto sx = (*rtbl)["start_x_m"].value<double>();
-            const auto sy = (*rtbl)["start_y_m"].value<double>();
-            const auto syaw = (*rtbl)["start_yaw_rad"].value<double>();
-            if (sx && sy && syaw && std::isfinite(*sx) && std::isfinite(*sy) &&
-                std::isfinite(*syaw)) {
-              entry.start_pose = AutoStartPose{*sx, *sy, *syaw};
-            }
-          }
-        }
-        routines_.push_back(std::move(entry));
-      }
-      if (const auto def =
-              (*auto_tbl)["default_routine"].value<std::string>()) {
-        const std::string& def_name = *def;
-        for (const auto& r : routines_) {
-          if (r.name == def_name) {
-            default_routine_index_ = r.index;
-            break;
-          }
-        }
-      }
-      active_routine_index_ = default_routine_index_;
-    }
-  }
+  AutoDiscoveryMetadata auto_meta = DiscoverAutoMetadata(robot);
+  auto_field_ = std::move(auto_meta.field);
+  start_pose_tolerance_m_ = auto_meta.start_pose_tolerance_m;
+  start_heading_tolerance_rad_ = auto_meta.start_heading_tolerance_rad;
+  routines_ = std::move(auto_meta.routines);
+  default_routine_index_ = auto_meta.default_routine_index;
+  active_routine_index_ = default_routine_index_;
 
   std::map<std::uint16_t, std::string> motor_owner;
   for (const auto& [sub_name, devs] : robot.subsystems) {
