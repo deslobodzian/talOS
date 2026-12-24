@@ -1,18 +1,18 @@
 """Hermetic WPILib 2027, MrcLib, and CTRE Phoenix 6 SystemCore SDK packages.
 
 Fetches the pinned Linux aarch64 SystemCore prebuilt shared libraries and
-matching C/C++ headers from WPILib's development Maven repository and CTRE's
+matching C/C++ headers from WPILib's release Maven repository and CTRE's
 release Maven repository into `@systemcore_sdk` (REQ-DEV-34). The repository
 is fetched lazily only when `--config=systemcore` builds targets that depend on
 `@systemcore_sdk//...`.
 """
 
-_WPI_BASE = "https://frcmaven.wpi.edu/artifactory/development"
+_WPI_BASE = "https://frcmaven.wpi.edu/artifactory/release"
 _CTRE_BASE = "https://maven.ctr-electronics.com/release"
 
-_WPI_VERSION = "2027.0.0-alpha-8"
-_MRCLIB_VERSION = "2027.1.0-alpha-1-116-g5288562"
-_PHOENIX6_VERSION = "26.70.0-alpha-2"
+_WPI_VERSION = "2027.1-1.0-beta"
+_MRCLIB_VERSION = "2027.1.3"
+_PHOENIX6_VERSION = "27.0.0-beta-1"
 
 # Each entry maps a Bazel target name inside `@systemcore_sdk` to its pinned
 # Maven coordinates, exact SHA-256 digests, shared-library basename, and
@@ -23,13 +23,13 @@ _COMPONENTS = {
         "group": "org/wpilib/mrclib",
         "artifact": "mrclib-cpp",
         "version": _MRCLIB_VERSION,
-        "headers_sha256": "1020629cbdd8218e9a13f72c1b31b284ee79ecbbc10373d44a938c873783e003",
-        "lib_sha256": "505b960fed9f66661fc1f52baa10b85ebcf257bdb9f65dac08b9321169b65dc3",
+        "headers_sha256": "5a259c5bc18f98127f0367bb3de3c75815df63e611d9e1d90248c1ddd0d4cfd0",
+        "lib_sha256": "53bb1c6c7526bdfd12b4713468fd08dcead0cff2a0a1e2640a590092895efa84",
         "so": "libMrcLib.so",
-        # Maven's linuxsystemcore libMrcLib.so is a ~78 KB link-time stub; the
-        # real 2.2 MB implementation talking to MrcCommDaemon lives in the
-        # SystemCore OS at /usr/lib/libMrcLib.so and must NOT be bundled into
-        # runfiles or talos_bundle/lib/.
+        # Maven's linuxsystemcore libMrcLib.so is a ~80 KB link-time stub; the
+        # real implementation talking to MrcCommDaemon lives in the SystemCore
+        # OS at /usr/lib/libMrcLib.so and must NOT be bundled into runfiles or
+        # talos_bundle/lib/.
         "system_provided": True,
         "deps": [],
     },
@@ -38,8 +38,8 @@ _COMPONENTS = {
         "group": "org/wpilib/wpiutil",
         "artifact": "wpiutil-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "30b8a860cee7b46992d0239a345260d9e7271f837a76b071e89c7ccf790f0c0f",
-        "lib_sha256": "bea33b2394ddc4fa8ae3aafbe4ad367e2b230da4db834ce4003a7564a1bfbf72",
+        "headers_sha256": "313a9ba2cb39b33fd35c5cbd11fa31c803247460a0174a651aa7ce1193b7b967",
+        "lib_sha256": "2a21d5c57e75a06e5f6b3755c45eeb91f4dee313e1e242b4cbff5d26c6450477",
         "so": "libwpiutil.so",
         "deps": [],
     },
@@ -48,8 +48,8 @@ _COMPONENTS = {
         "group": "org/wpilib/wpinet",
         "artifact": "wpinet-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "151f22f6c0f2b4a7b174cc4a3957695c8b90c6ab095e66fd92985a3174c55ed0",
-        "lib_sha256": "8e8eccf3ca403505401eb101625d6f2cef4fc1492e47762014c5f9c45f8a0b57",
+        "headers_sha256": "7fa526447950364959772a5c88f39024e5a51c6c5cf51fdc44199e944ec7e4bb",
+        "lib_sha256": "a0462fbe238e5b76dab0bb43cc1cf5d17636ec75fb33c068b9b063b72e7551ad",
         "so": "libwpinet.so",
         "deps": [":wpiutil"],
     },
@@ -58,8 +58,8 @@ _COMPONENTS = {
         "group": "org/wpilib/datalog",
         "artifact": "datalog-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "918b3dbc155ede64d98bec4dc5014023a48a70a720d778142dc16a3ee9352d69",
-        "lib_sha256": "2d34dba68e253a8f0e47273bc156ae3ff1afa9f0ff67f7bc3e945c26f42d69f5",
+        "headers_sha256": "4324b31673f09079b69706e7e3c90daa63f31c87a046f512a119adc965dbe4e0",
+        "lib_sha256": "9084384a274fa3a78c492e0c624afecc92f4152ba9700c549ff9ac1f1e12d079",
         "so": "libdatalog.so",
         "deps": [":wpiutil"],
     },
@@ -68,8 +68,8 @@ _COMPONENTS = {
         "group": "org/wpilib/ntcore",
         "artifact": "ntcore-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "4bb6e3ab53410f10e769c38102029d08ecaaf01425ab181929458f2f7a0f2b43",
-        "lib_sha256": "6ffc450f39c5d76d5c90ce96fade63988d0bacb1e04aba5e70bf3c1a0de51d07",
+        "headers_sha256": "b2195b46b24f992e46664b6accb7c0905cdfcecd0d6a3f17c88eb6fb3cd56ab1",
+        "lib_sha256": "abdbcc37eab14b6bc6c4f46dd1ae7e376dc7998102a91e4d65b0df0d0b58ac7c",
         "so": "libntcore.so",
         "deps": [":datalog", ":wpinet", ":wpiutil"],
     },
@@ -78,8 +78,8 @@ _COMPONENTS = {
         "group": "org/wpilib/telemetry",
         "artifact": "telemetry-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "a6c326e257c6cf08b25a5b98b106010d8ac8f7ae2fb18f5571fbbd2453b5fbde",
-        "lib_sha256": "1ea32a824d1141929a301cd62ba340e95f03f781476823ae552b15dd125fdcd9",
+        "headers_sha256": "935036fc814e22df6239334233a55d6df95ae1424a752c17236358b0813f0fa4",
+        "lib_sha256": "d9a336f6f8ddc016a1e9faaf2be5a871776c08dac4aa9b4b0e1c6fe2cd7eb195",
         "so": "libtelemetry.so",
         "deps": [":wpiutil"],
     },
@@ -88,8 +88,8 @@ _COMPONENTS = {
         "group": "org/wpilib/tunables",
         "artifact": "tunables-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "4538b44ca503ce366635cfb7ce1fa0dc644ba9c844ee9538149196c7522213d8",
-        "lib_sha256": "f620ce6dc9ad059661810b832fb0466d340f44e5a7d5acf4221bfb5d55f427a2",
+        "headers_sha256": "cd53952c577156ef0c97973aaa83c15c0df083e30e3190e3d648c142512dd54d",
+        "lib_sha256": "d6a624a578dc8cfb28342e95aca19995c61bc597e1175e5a94b93c7b0097f908",
         "so": "libtunables.so",
         "deps": [":wpiutil"],
     },
@@ -98,8 +98,8 @@ _COMPONENTS = {
         "group": "org/wpilib/wpimath",
         "artifact": "wpimath-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "5de3ba845f5da514a0a92589b831d6f18d4de3ea60d25c285150ba4972340e02",
-        "lib_sha256": "ebf8b3f5ad10b1a84f5ec7d17cd41580373ede5fe1d692d859ba3a06b358d1a5",
+        "headers_sha256": "c6f62fc21174249df2af866352ba312f419eefb0669a1e4bcf7e18c7cc2ee85f",
+        "lib_sha256": "12715d0f3d6ada43cf87fe461dab6ed3c2f3d21f37fb6e7b36d59c8f26e37edc",
         "so": "libwpimath.so",
         "deps": [":telemetry", ":tunables", ":wpiutil"],
     },
@@ -108,8 +108,8 @@ _COMPONENTS = {
         "group": "org/wpilib/fields",
         "artifact": "fields-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "75caeeacd5d602b4fc78342b4ac7abd8e61de474f2e6533ac2fdf4c03d594113",
-        "lib_sha256": "768a88c35fb25b378264c34aab684af29a488f053660fcb1c7b74ca1767373f8",
+        "headers_sha256": "216176526ab1ee69561fa81b48b6b3b69879cc29e7a138b12936852bdb01c824",
+        "lib_sha256": "f315594e60abc11c1335e0a8f917df73ab3fa40674fb7cd0ef276ff4fbd604b1",
         "so": "libfields.so",
         "deps": [":wpimath", ":wpiutil"],
     },
@@ -118,8 +118,8 @@ _COMPONENTS = {
         "group": "org/wpilib/hal",
         "artifact": "hal-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "c274de2e1dded6b518fbe66f68c234bd8d889c3e5f283cf185d2f6797289066e",
-        "lib_sha256": "8f257ed605c8cb128ff82fdc6085458ebffe63b3c6a3688b99045da1957b72a9",
+        "headers_sha256": "685045e349de94f9aedfe1981712b619396558dd95e4fce737d9739ec2209b33",
+        "lib_sha256": "6191e773ddd7eee5f4eb30f9ceb5b20be904eba08af06229ffba037a4eb64dfb",
         "so": "libwpiHal.so",
         "deps": [":datalog", ":mrclib", ":ntcore", ":wpinet", ":wpiutil"],
     },
@@ -128,8 +128,8 @@ _COMPONENTS = {
         "group": "org/wpilib/wpilibc",
         "artifact": "wpilibc-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "fe71afe131304963a50fbcb595147f9f45511ae9a87b009ed7fafd8d008ce59c",
-        "lib_sha256": "75d26553b4f2e9f6e1c2e719ef1afb4b1ac340cfda2c28a1edc0f7e34759e622",
+        "headers_sha256": "428b044732b6a13f8e28393a85c26d9e33e390a636d9871e6d414f694613466e",
+        "lib_sha256": "145ae4213e692c1150b460419c0e43f834c7e0b0ccb2677dfc65eaeb0ecf98b4",
         "so": "libwpilibc.so",
         "deps": [
             ":datalog",
@@ -148,8 +148,8 @@ _COMPONENTS = {
         "group": "org/wpilib/drivers",
         "artifact": "drivers-cpp",
         "version": _WPI_VERSION,
-        "headers_sha256": "3b043572a8488b0e7f96570894a7ec49f4472c7284c189a03937910bc9ddc44c",
-        "lib_sha256": "eb925ce944d8cb6cab7fe75e0719dfa671c8ac89e3c4961da73c49d9caff9d34",
+        "headers_sha256": "79a08bb90ff209c073bd2c26b734b8cd3f630ca1f05011b4d9d415849d2017e9",
+        "lib_sha256": "c5b69d17812942dfceb7508487ce74a210bb5677300a3a06a33f96c24f801009",
         "so": "libdrivers.so",
         "deps": [":wpilibc"],
     },
@@ -158,8 +158,8 @@ _COMPONENTS = {
         "group": "com/ctre/phoenix6",
         "artifact": "tools",
         "version": _PHOENIX6_VERSION,
-        "headers_sha256": "e746398fca3a71270c45ff0b3d147da2f187ff957fe8ff096c97d3dd0fe857c0",
-        "lib_sha256": "94f47e069e88b6c478024c4fda179ea9b90ef490813bfcc3874be7bb9e96bd61",
+        "headers_sha256": "c597c0dac034b41b80f94461cfdf85627bf002fa6616ec82f7c016117d13a2a1",
+        "lib_sha256": "b8c192a10c003d924094860581ae2af962abbd42a6ba737f760253106b878233",
         "so": "libCTRE_PhoenixTools.so",
         "deps": [":mrclib"],
     },
@@ -168,8 +168,8 @@ _COMPONENTS = {
         "group": "com/ctre/phoenix6",
         "artifact": "wpiapi-cpp",
         "version": _PHOENIX6_VERSION,
-        "headers_sha256": "94207cb16417a81470877b761ccbc27aeae008b9299884c17a48f32c047b3d4a",
-        "lib_sha256": "8b7f59e7661b0dca815ed5fd0daa9d21d8c648809e1c0b4164cdfda355d2595d",
+        "headers_sha256": "301eccbaf54b858677521e10b667db3b9bae54d43b81704fc90e431dd051b540",
+        "lib_sha256": "deb7e9ad1aaffd0cc42c19d0a9f72e338786c5c38c0ed21185d0a7a22f7a5295",
         "so": "libCTRE_Phoenix6_WPI.so",
         "deps": [
             ":drivers",
@@ -208,6 +208,7 @@ def _systemcore_sdk_repo_impl(rctx):
             output = "include/" + key,
             sha256 = spec["headers_sha256"],
         )
+
         # Upstream archives (notably wpimath) ship stray BUILD.bazel/MODULE.bazel
         # files that would create nested packages and break root globs.
         for stray in ("BUILD", "BUILD.bazel", "MODULE.bazel"):

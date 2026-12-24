@@ -184,7 +184,10 @@ bool RealSystemCoreBackend::Configure(const hw::Config& c) {
   };
 
   for (const auto& s : c.sensors) {
-    const ph::CANBus bus{ResolveSystemCoreCanBusName(s.bus.str())};
+    // Phoenix 6 27.0.0+ CANBus stores std::string_view, so keep the resolved
+    // string alive across device construction (DeviceIdentifier copies it).
+    const std::string bus_name = ResolveSystemCoreCanBusName(s.bus.str());
+    const ph::CANBus bus{bus_name};
     SensorDevice dev;
     if (s.kind == hw::SensorKind::kCANcoder) {
       dev.encoder = std::make_unique<ph::hardware::CANcoder>(s.can_id, bus);
@@ -215,7 +218,8 @@ bool RealSystemCoreBackend::Configure(const hw::Config& c) {
 
   for (std::size_t i = 0; i < c.motors.size(); ++i) {
     const auto& m = c.motors[i];
-    const ph::CANBus bus{ResolveSystemCoreCanBusName(m.bus.str())};
+    const std::string bus_name = ResolveSystemCoreCanBusName(m.bus.str());
+    const ph::CANBus bus{bus_name};
     ph::hardware::traits::CommonTalon* talon = nullptr;
     if (m.controller == hw::ControllerKind::kTalonFXS) {
       auto motor = std::make_unique<ph::hardware::TalonFXS>(m.can_id, bus);
@@ -249,7 +253,8 @@ bool RealSystemCoreBackend::Configure(const hw::Config& c) {
   }
 
   for (const auto& l : c.leds) {
-    const ph::CANBus bus{ResolveSystemCoreCanBusName(l.bus.str())};
+    const std::string bus_name = ResolveSystemCoreCanBusName(l.bus.str());
+    const ph::CANBus bus{bus_name};
     auto led = std::make_unique<ph::hardware::CANdle>(l.can_id, bus);
     apply_config(l, led.get(), phoenix_detail::BuildCandleConfig(l),
                  "apply_candle_config");

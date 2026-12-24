@@ -22,6 +22,7 @@
 namespace talos::systemcore::phoenix_detail {
 
 inline constexpr double kDegreesPerRot = 360.0;
+inline constexpr double kSignedDiscontinuityPoint = 0.5;
 inline constexpr double kMinValidBatteryV =
     talos::systemcore::kMinValidBatteryV;
 inline constexpr uint8_t kMaxClosedLoopSlot = 2;
@@ -253,7 +254,8 @@ inline ctre::phoenix6::configs::CANcoderConfiguration BuildCanCoderConfig(
   namespace sig = ctre::phoenix6::signals;
   ctre::phoenix6::configs::CANcoderConfiguration cfg;
   cfg.MagnetSensor.MagnetOffset = wpi::units::turn_t{s.offset_rot};
-  cfg.MagnetSensor.AbsoluteSensorDiscontinuityPoint = wpi::units::turn_t{0.5};
+  cfg.MagnetSensor.AbsoluteSensorDiscontinuityPoint =
+      wpi::units::scalar_t{kSignedDiscontinuityPoint};
   cfg.MagnetSensor.SensorDirection =
       s.inverted ? sig::SensorDirectionValue::Clockwise_Positive
                  : sig::SensorDirectionValue::CounterClockwise_Positive;
