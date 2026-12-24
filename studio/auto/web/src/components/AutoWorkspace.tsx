@@ -3,7 +3,11 @@
 
 import React from 'react';
 import type {ActionCatalogEntry} from '../action_catalog';
-import {DEFAULT_ROBOT_FOOTPRINT, reversePathSpec} from '../field_math';
+import {
+  DEFAULT_ROBOT_FOOTPRINT,
+  resolveEffectiveRobotFootprint,
+  reversePathSpec,
+} from '../field_math';
 import {
   insertWaypointAfter,
   resolveHardwareMaxModuleSpeedMps,
@@ -19,6 +23,7 @@ import type {
   LeftRailTab,
   PlaybackSpeed,
   ProjectResponse,
+  RobotFootprintOverride,
   RoutineEvaluateSuccessResponse,
   RoutineValidateResponse,
   Selection,
@@ -59,6 +64,7 @@ export interface AutoWorkspaceProps {
   angleSnap: boolean;
   showAprilTags: boolean;
   dynamicsOverride: DynamicsOverride;
+  footprintOverride: RobotFootprintOverride;
   isDemo: boolean;
   isViewerMode: boolean;
   isEvalStale: boolean;
@@ -75,6 +81,7 @@ export interface AutoWorkspaceProps {
   onToggleAngleSnap: () => void;
   onToggleAprilTags: () => void;
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
+  onFootprintOverrideChange: (next: RobotFootprintOverride) => void;
   onRequestStampPose: () => void;
 }
 
@@ -101,6 +108,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
   angleSnap,
   showAprilTags,
   dynamicsOverride,
+  footprintOverride,
   isDemo,
   isViewerMode,
   isEvalStale,
@@ -117,8 +125,15 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
   onToggleAngleSnap,
   onToggleAprilTags,
   onDynamicsOverrideChange,
+  onFootprintOverrideChange,
   onRequestStampPose,
-}) => (
+}) => {
+  const baseRobotFootprint = project.robot_footprint ?? DEFAULT_ROBOT_FOOTPRINT;
+  const effectiveRobotFootprint = resolveEffectiveRobotFootprint(
+    baseRobotFootprint,
+    footprintOverride,
+  );
+  return (
   <div className="workspace">
     <LeftRail
       activeTab={leftTab}
@@ -203,7 +218,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         evaluation={evaluation}
         routineEval={routineEval}
         routineStartPose={routineCtrl.activeRoutine?.start_pose}
-        robotFootprint={project.robot_footprint ?? DEFAULT_ROBOT_FOOTPRINT}
+        robotFootprint={effectiveRobotFootprint}
         apriltags={project.apriltags ?? []}
         alliance={alliance}
         flip={flip}
@@ -273,6 +288,8 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       subsystems={project.subsystems ?? []}
       baseDynamics={project.dynamics}
       dynamicsOverride={dynamicsOverride}
+      baseRobotFootprint={baseRobotFootprint}
+      footprintOverride={footprintOverride}
       autonomousPeriodS={project.autonomous_period_s}
       alliance={alliance}
       selection={selection}
@@ -280,6 +297,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       onSelect={onSelect}
       onMutateSpec={pathCtrl.mutateActiveSpec}
       onDynamicsOverrideChange={onDynamicsOverrideChange}
+      onFootprintOverrideChange={onFootprintOverrideChange}
       onInsertWaypointAfter={idx => {
         const {nextSpec, insertedIndex} = insertWaypointAfter(activeSpec, idx);
         pathCtrl.mutateActiveSpec(() => nextSpec);
@@ -296,4 +314,5 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       }}
     />
   </div>
-);
+  );
+};

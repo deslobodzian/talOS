@@ -17,7 +17,7 @@ import {RecordedSource, type ReviewClock} from '../src/data/recorded';
 import type {FetchLike, ReviewBounds} from '../src/data/review';
 import {createStaticStudio, type Studio, StudioProvider} from '../src/data/studio';
 import type {ChannelInfo} from '../src/data/types';
-import {fieldPanel} from '../src/panels/field';
+import {bodyVelocityToField, fieldPanel} from '../src/panels/field';
 import {
   PX_PER_M,
   followViewport,
@@ -382,6 +382,59 @@ test('a camera observation\'s heading tick points along its yaw', () => {
     assert.ok(Math.abs(drawn.length - 11) < 1e-9, `yaw ${yaw} rad: tick ${drawn.length} px`);
     assertNear(drawn.u, direction(from, ahead).u, `yaw ${yaw} rad: tick`);
   }
+});
+
+// PoseEstimate publishes velocity.{vx_mps, vy_mps} in robot-body frame (+x
+// forward, +y left); the Field panel must rotate it by chassis.yaw into
+// WPILib NWU field frame before plotting the velocity arrow.
+test('the Field panel rotates robot-body velocity by chassis yaw into field frame', () => {
+  const drawnVelocity = (yaw: number, vx: number, vy: number) => {
+    const sample = frame(0);
+    sample.chassis = {x: 2.0, y: 3.0, z: 0, roll: 0, pitch: 0, yaw};
+    sample.channels[`${POSE_EST}/pose/x_m`] = 2.0;
+    sample.channels[`${POSE_EST}/pose/y_m`] = 3.0;
+    sample.channels[`${POSE_EST}/pose/yaw_rad`] = yaw;
+    sample.channels[`${POSE_EST}/velocity/vx_mps`] = vx;
+    sample.channels[`${POSE_EST}/velocity/vy_mps`] = vy;
+    const html = renderField(createStaticStudio({
+      frames: [sample], playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns},
+      manifest: sessionWith(FIELD)
+    }));
+    const line = /<line x1="([^"]+)" y1="([^"]+)" x2="([^"]+)" y2="([^"]+)"[^>]*marker-end="url\(#velocity-arrow\)"/
+        .exec(html);
+    assert.ok(line, 'expected velocity arrow line');
+    const [x1, y1, x2, y2] = line.slice(1).map(Number);
+    return {from: [x1, y1], to: [x2, y2]};
+  };
+
+  // At yaw = 0, body velocity (1, 0.5) maps unchanged to field delta (1, 0.5).
+  const atZero = drawnVelocity(0, 1.0, 0.5);
+  assertNear(atZero.from, canvas(2.0, 3.0), 'yaw 0: velocity start');
+  assertNear(atZero.to, canvas(3.0, 3.5), 'yaw 0: velocity end (1, 0.5)');
+
+  // At yaw = pi/2 (facing field +Y), robot-forward (1, 0) points along field +Y (0, 1).
+  const atHalfPiForward = drawnVelocity(Math.PI / 2, 1.0, 0.0);
+  assertNear(atHalfPiForward.from, canvas(2.0, 3.0), 'yaw pi/2 forward: velocity start');
+  assertNear(atHalfPiForward.to, canvas(2.0, 4.0), 'yaw pi/2 forward: velocity end (0, 1)');
+
+  // At yaw = pi/2, robot-left (0, 1) points along field -X (-1, 0).
+  const atHalfPiLeft = drawnVelocity(Math.PI / 2, 0.0, 1.0);
+  assertNear(atHalfPiLeft.from, canvas(2.0, 3.0), 'yaw pi/2 left: velocity start');
+  assertNear(atHalfPiLeft.to, canvas(1.0, 3.0), 'yaw pi/2 left: velocity end (-1, 0)');
+
+  // For every heading, body velocity (1, 0.5) rotates by R(yaw) into field frame.
+  for (const yaw of headings()) {
+    const {from, to} = drawnVelocity(yaw, 1.0, 0.5);
+    const fieldVx = Math.cos(yaw) * 1.0 - Math.sin(yaw) * 0.5;
+    const fieldVy = Math.sin(yaw) * 1.0 + Math.cos(yaw) * 0.5;
+    assertNear(from, canvas(2.0, 3.0), `yaw ${yaw} rad: velocity start`);
+    assertNear(to, canvas(2.0 + fieldVx, 3.0 + fieldVy), `yaw ${yaw} rad: velocity end`);
+  }
+
+  // Non-finite velocity or heading fails closed to null.
+  assert.equal(bodyVelocityToField(NaN, 0, 0), null);
+  assert.equal(bodyVelocityToField(1, Infinity, 0), null);
+  assert.equal(bodyVelocityToField(1, 0, NaN), null);
 });
 
 // The panel's viewBox and its outline rectangle (class field-outline), if

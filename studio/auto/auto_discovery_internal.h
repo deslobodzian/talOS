@@ -18,7 +18,10 @@ namespace studio::auto_builder::internal {
 RobotFootprint ComputeRobotFootprint(
     const frc::trajectory::SwerveDynamicModel& dynamics,
     const std::vector<talos::config::SimulationSwerveModule>& sim_modules,
-    const toml::table* chassis_tbl);
+    const toml::table* chassis_tbl,
+    const toml::table* drivetrain_geometry_tbl = nullptr,
+    const std::optional<std::filesystem::path>& mujoco_robot_model_path =
+        std::nullopt);
 
 std::optional<std::filesystem::path> FindVisionLayoutPath(
     const talos::config::RobotConfig& cfg,

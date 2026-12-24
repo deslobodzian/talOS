@@ -26,6 +26,8 @@ import type {
   EvaluateSuccessResponse,
   NamedPose,
   ProjectPathEntry,
+  RobotFootprint,
+  RobotFootprintOverride,
   RoutineEvaluateSuccessResponse,
   RoutineSpec,
   RoutineValidateResponse,
@@ -49,6 +51,8 @@ export interface RightInspectorProps {
   subsystems: string[];
   baseDynamics: DynamicsSummary;
   dynamicsOverride: DynamicsOverride;
+  baseRobotFootprint?: RobotFootprint;
+  footprintOverride?: RobotFootprintOverride;
   autonomousPeriodS?: number;
   alliance: Alliance;
   selection: Selection;
@@ -59,6 +63,7 @@ export interface RightInspectorProps {
     recordHistory?: boolean,
   ) => void;
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
+  onFootprintOverrideChange?: (next: RobotFootprintOverride) => void;
   onInsertWaypointAfter: (index: number) => void;
   onUpdateStep: (index: number, nextValue: string) => void;
   onRequestDeleteSelection: () => void;
@@ -76,6 +81,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   subsystems,
   baseDynamics,
   dynamicsOverride,
+  baseRobotFootprint,
+  footprintOverride,
   autonomousPeriodS,
   alliance,
   selection,
@@ -83,6 +90,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onSelect,
   onMutateSpec,
   onDynamicsOverrideChange,
+  onFootprintOverrideChange,
   onInsertWaypointAfter,
   onUpdateStep,
   onRequestDeleteSelection,
@@ -140,10 +148,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             evaluation={evaluation}
             baseDynamics={baseDynamics}
             dynamicsOverride={dynamicsOverride}
+            baseRobotFootprint={baseRobotFootprint}
+            footprintOverride={footprintOverride}
             autonomousPeriodS={autonomousPeriodS}
             isViewerMode={isViewerMode}
             onMutateSpec={onMutateSpec}
             onDynamicsOverrideChange={onDynamicsOverrideChange}
+            onFootprintOverrideChange={onFootprintOverrideChange}
           />
         )}
 

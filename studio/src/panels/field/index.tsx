@@ -168,6 +168,22 @@ export function samplePathChevrons(
   return out;
 }
 
+// PoseEstimate publishes velocity.{vx_mps, vy_mps} in robot-body frame
+// (+x forward, +y left); rotate by chassis yaw (CCW from field +X) into
+// WPILib NWU field frame before plotting on the field canvas.
+export function bodyVelocityToField(
+    vxMps: number, vyMps: number, yawRad: number): PointM|null {
+  if (!Number.isFinite(vxMps) || !Number.isFinite(vyMps) || !Number.isFinite(yawRad)) {
+    return null;
+  }
+  const cosYaw = Math.cos(yawRad);
+  const sinYaw = Math.sin(yawRad);
+  return {
+    x: cosYaw * vxMps - sinYaw * vyMps,
+    y: sinYaw * vxMps + cosYaw * vyMps
+  };
+}
+
 // Distinct hues for up to eight cameras, assigned by discovery order (which is
 // alphabetical, so the mapping is stable across renders).
 const cameraPalette =
@@ -340,9 +356,9 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   }, [cameras, cameraSeries, cursorNs]);
 
   const velocity =
-      estimate?.vx && estimate.vy && Number.isFinite(velocityVx) &&
-              Number.isFinite(velocityVy) ?
-          {x: velocityVx as number, y: velocityVy as number} :
+      estimate?.vx && estimate.vy && chassis &&
+              velocityVx !== undefined && velocityVy !== undefined ?
+          bodyVelocityToField(velocityVx, velocityVy, chassis.yaw) :
           null;
 
   const positionError = useChannelValue('derived/pose_error_m');

@@ -2,7 +2,12 @@
 // UI/safety/Python-action unit & SSR tests (zero client-side physics solver).
 
 import type {AutoApiClient} from '../web/src/api_client';
-import {DEFAULT_ROBOT_FOOTPRINT, sampleAtArcLength} from '../web/src/field_math';
+import {
+  DEFAULT_ROBOT_FOOTPRINT,
+  orientedBoxCircleClearanceM,
+  resolveEffectiveRobotFootprint,
+  sampleAtArcLength,
+} from '../web/src/field_math';
 import {
   DEFAULT_AUTONOMOUS_PERIOD_S,
   estimateElectricalMaxModuleSpeedMps,
@@ -108,7 +113,12 @@ export function createMockProject(): T.ProjectResponse {
 export function createMockPathEvaluation(
   spec: T.SpatialPathSpec,
   hardwareCapMps = MOCK_DYNAMICS.max_module_speed_mps ?? 4.8,
+  footprintOverride?: T.RobotFootprintOverride,
 ): T.EvaluateSuccessResponse {
+  const footprint = resolveEffectiveRobotFootprint(
+    DEFAULT_ROBOT_FOOTPRINT,
+    footprintOverride,
+  );
   const speed = Math.min(spec.default_max_speed_mps, hardwareCapMps);
   const samples: T.EvaluatedSample[] = [];
   const mk = (s_m: number, t_s: number, x_m: number, y_m: number, heading_rad: number, v: number): T.EvaluatedSample => ({
@@ -137,12 +147,32 @@ export function createMockPathEvaluation(
       const sp = sampleAtArcLength(samples, Math.min(s, Math.max(0, ev.s_m))) ?? samples[0];
       return {name: ev.name, s_m: ev.s_m, t_s: sp.t_s, x_m: sp.x_m, y_m: sp.y_m, action: ev.action};
     });
+  const obstacles = spec.obstacles.map(o => {
+    let minClear = Number.POSITIVE_INFINITY;
+    for (const sp of samples) {
+      const clr = orientedBoxCircleClearanceM(
+        sp.x_m,
+        sp.y_m,
+        sp.heading_rad,
+        footprint.length_m,
+        footprint.width_m,
+        o.x_m,
+        o.y_m,
+        o.radius_m,
+      );
+      if (clr < minClear) minClear = clr;
+    }
+    if (!Number.isFinite(minClear)) minClear = 0;
+    return {name: o.name, min_clearance_m: minClear, collided: minClear < 0};
+  });
   return {
     ok: true, duration_s: t, total_length_m: s, samples, markers,
-    obstacles: spec.obstacles.map(o => ({name: o.name, min_clearance_m: 0.5, collided: false})),
+    obstacles,
     warnings: [],
     requested_vs_actual: {max_requested_speed_mps: spec.default_max_speed_mps, max_actual_speed_mps: speed, max_wheel_grip: 0.4, clamped_samples: 0},
-    peak_module_speed_mps: speed, hardware_max_module_speed_mps: hardwareCapMps, solver_source: 'cpp',
+    peak_module_speed_mps: speed, hardware_max_module_speed_mps: hardwareCapMps,
+    robot_footprint: {length_m: footprint.length_m, width_m: footprint.width_m},
+    solver_source: 'cpp',
   };
 }
 
@@ -154,7 +184,11 @@ export class MockAutoClient implements AutoApiClient {
   getProject = async () => structuredClone(this.project);
   reload = async (): Promise<T.ReloadResponse> => ({ok: true, ...structuredClone(this.project)});
   evaluate = async (req: T.EvaluateRequest): Promise<T.EvaluateResponse> =>
-    createMockPathEvaluation(req.spec, req.dynamics_override?.max_module_speed_mps);
+    createMockPathEvaluation(
+      req.spec,
+      req.dynamics_override?.max_module_speed_mps,
+      req.robot_footprint,
+    );
   savePath = async (): Promise<T.PathSaveResponse> => ({ok: false, code: 'demo_readonly', error: 'Demo mode is read-only.'});
   deletePath = async (): Promise<T.PathDeleteResponse> => ({ok: false, code: 'demo_readonly', error: 'Demo mode is read-only.'});
   renamePath = async (): Promise<T.PathRenameResponse> => ({ok: false, code: 'demo_readonly', error: 'Demo mode is read-only.'});

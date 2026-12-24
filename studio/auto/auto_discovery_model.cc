@@ -34,6 +34,12 @@ constexpr double kDefaultBumperMargin_m = 0.14;
 constexpr double kDefaultFootprintDim_m = 0.88;
 constexpr double kMinQuatNorm = 1e-9;
 constexpr std::size_t kMaxAprilTagFileBytes = std::size_t{4} << 20;
+constexpr std::size_t kMaxRobotParamsFileBytes = std::size_t{1} << 20;
+
+struct OptionalFootprintDims {
+  std::optional<double> length_m;
+  std::optional<double> width_m;
+};
 
 std::string DefaultModuleName(std::size_t idx, double x_m, double y_m) {
   if (x_m >= 0.0 && y_m >= 0.0) return "front_left";
@@ -62,13 +68,90 @@ std::optional<double> JsonFiniteNumber(const json& obj, const char* key,
   return std::isfinite(v) ? std::optional<double>(v) : std::nullopt;
 }
 
+std::string ResolveModuleName(
+    std::size_t idx, double mx, double my,
+    const std::vector<talos::config::SimulationSwerveModule>& sim_modules,
+    const toml::array* dt_geom_modules) {
+  if (idx < sim_modules.size() && !sim_modules[idx].drive.empty()) {
+    return CleanModuleNameFromDrive(sim_modules[idx].drive);
+  }
+  if (sim_modules.empty() && dt_geom_modules != nullptr &&
+      idx < dt_geom_modules->size()) {
+    if (const auto* entry = (*dt_geom_modules)[idx].as_table()) {
+      if (const auto name = (*entry)["name"].value<std::string_view>();
+          name && !name->empty()) {
+        return std::string(*name);
+      }
+      if (const auto drive = (*entry)["drive"].value<std::string_view>();
+          drive && !drive->empty()) {
+        return CleanModuleNameFromDrive(*drive);
+      }
+    }
+  }
+  return DefaultModuleName(idx, mx, my);
+}
+
+// Reads optional bumper-inclusive dimensions from `robot_params.toml` placed
+// alongside `[simulation.mujoco].robot_model` (`[frame] length_m, width_m` +
+// optional `[bumpers] thickness_m`). Refuses symlinks and malformed files.
+OptionalFootprintDims ReadAdjacentRobotParamsFootprint(
+    const fs::path& robot_model_path) {
+  OptionalFootprintDims dims;
+  if (robot_model_path.empty()) return dims;
+  const fs::path params_path =
+      robot_model_path.parent_path() / "robot_params.toml";
+  std::error_code ec;
+  if (fs::is_symlink(params_path, ec) ||
+      !fs::is_regular_file(params_path, ec)) {
+    return dims;
+  }
+  std::string read_err;
+  const auto text =
+      ReadRegularFileBounded(params_path, kMaxRobotParamsFileBytes, read_err);
+  if (!text) return dims;
+  try {
+    const toml::table doc = toml::parse(*text);
+    const auto* frame = doc["frame"].as_table();
+    if (frame == nullptr) return dims;
+    double bumper_thickness_m = 0.0;
+    if (const auto* bumpers = doc["bumpers"].as_table()) {
+      if (const auto t = (*bumpers)["thickness_m"].value<double>();
+          t && std::isfinite(*t) && *t >= 0.0) {
+        bumper_thickness_m = *t;
+      }
+    }
+    if (const auto flen = (*frame)["length_m"].value<double>();
+        flen && std::isfinite(*flen) && *flen > 0.0) {
+      dims.length_m = *flen + 2.0 * bumper_thickness_m;
+    }
+    if (const auto fwid = (*frame)["width_m"].value<double>();
+        fwid && std::isfinite(*fwid) && *fwid > 0.0) {
+      dims.width_m = *fwid + 2.0 * bumper_thickness_m;
+    }
+  } catch (...) {
+    return {};
+  }
+  return dims;
+}
+
 }  // namespace
 
+// Precedence for overall bumper-to-bumper footprint dimensions:
+//   1. Explicit `[simulation.chassis]` `length_m` / `width_m` in `robot.toml`
+//   2. Adjacent `robot_params.toml` next to `[simulation.mujoco].robot_model`
+//      (`[frame] length_m/width_m + 2 * [bumpers] thickness_m`)
+//   3. Discovered swerve module extents + `2 * kDefaultBumperMargin_m`
+//   4. Default fallback (`kDefaultFootprintDim_m`)
 RobotFootprint ComputeRobotFootprint(
     const SwerveDynamicModel& dynamics,
     const std::vector<talos::config::SimulationSwerveModule>& sim_modules,
-    const toml::table* chassis_tbl) {
+    const toml::table* chassis_tbl, const toml::table* drivetrain_geometry_tbl,
+    const std::optional<fs::path>& mujoco_robot_model_path) {
   RobotFootprint fp;
+  const toml::array* dt_geom_modules =
+      drivetrain_geometry_tbl != nullptr
+          ? (*drivetrain_geometry_tbl)["modules"].as_array()
+          : nullptr;
   const std::size_t count =
       std::min(dynamics.module_count, SwerveDynamicModel::kMaxModules);
   double max_abs_x = 0.0;
@@ -78,9 +161,7 @@ RobotFootprint ComputeRobotFootprint(
     const double mx = dynamics.modules[i].x_m;
     const double my = dynamics.modules[i].y_m;
     std::string mname =
-        (i < sim_modules.size() && !sim_modules[i].drive.empty())
-            ? CleanModuleNameFromDrive(sim_modules[i].drive)
-            : DefaultModuleName(i, mx, my);
+        ResolveModuleName(i, mx, my, sim_modules, dt_geom_modules);
     fp.modules.push_back({std::move(mname), mx, my});
     max_abs_x = std::max(max_abs_x, std::abs(mx));
     max_abs_y = std::max(max_abs_y, std::abs(my));
@@ -91,6 +172,12 @@ RobotFootprint ComputeRobotFootprint(
   } else {
     fp.length_m = kDefaultFootprintDim_m;
     fp.width_m = kDefaultFootprintDim_m;
+  }
+  if (mujoco_robot_model_path) {
+    const OptionalFootprintDims params_dims =
+        ReadAdjacentRobotParamsFootprint(*mujoco_robot_model_path);
+    if (params_dims.length_m) fp.length_m = *params_dims.length_m;
+    if (params_dims.width_m) fp.width_m = *params_dims.width_m;
   }
   if (chassis_tbl != nullptr) {
     if (const auto len = (*chassis_tbl)["length_m"].value<double>();
@@ -178,9 +265,21 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
     state.dynamics.battery.base_current_a = bat->base_current_a;
     state.dynamics.battery.brownout_voltage_v = bat->brownout_voltage_v;
   }
-  const double wheel_r = cfg.simulation.wheel_radius_m > 0.0
-                             ? cfg.simulation.wheel_radius_m
-                             : kDefaultWheelRadius_m;
+  const toml::table* dt = cfg.GetSubsystemTable("drivetrain");
+  const toml::table* dt_geom =
+      dt != nullptr ? (*dt)["geometry"].as_table() : nullptr;
+
+  bool sim_has_wheel_radius = false;
+  if (const auto* sim_tbl = cfg.toml_data["simulation"].as_table()) {
+    sim_has_wheel_radius =
+        (*sim_tbl)["wheel_radius_m"].value<double>().has_value();
+  }
+  double wheel_r = cfg.simulation.wheel_radius_m > 0.0
+                       ? cfg.simulation.wheel_radius_m
+                       : kDefaultWheelRadius_m;
+  if (!sim_has_wheel_radius && dt_geom != nullptr) {
+    apply_pos(*dt_geom, "wheel_radius_m", wheel_r);
+  }
   if (!cfg.simulation.swerve_modules.empty() &&
       cfg.simulation.swerve_modules.size() <= SwerveDynamicModel::kMaxModules) {
     state.dynamics.module_count = cfg.simulation.swerve_modules.size();
@@ -190,9 +289,46 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
                                    wheel_r};
     }
   } else {
-    for (auto& m : state.dynamics.modules) m.wheel_radius_m = wheel_r;
+    bool applied_drivetrain_modules = false;
+    if (dt_geom != nullptr) {
+      if (const auto* geom_mods = (*dt_geom)["modules"].as_array();
+          geom_mods != nullptr && !geom_mods->empty() &&
+          geom_mods->size() <= SwerveDynamicModel::kMaxModules) {
+        SwerveDynamicModel candidate = state.dynamics;
+        candidate.module_count = geom_mods->size();
+        bool all_valid = true;
+        for (std::size_t i = 0; i < geom_mods->size(); ++i) {
+          const auto* entry = (*geom_mods)[i].as_table();
+          if (entry == nullptr) {
+            all_valid = false;
+            break;
+          }
+          const auto mx = (*entry)["x_m"].value<double>();
+          const auto my = (*entry)["y_m"].value<double>();
+          if (!(mx && my && std::isfinite(*mx) && std::isfinite(*my) &&
+                (*mx != 0.0 || *my != 0.0))) {
+            all_valid = false;
+            break;
+          }
+          candidate.modules[i] = {*mx, *my, wheel_r};
+        }
+        if (all_valid) {
+          try {
+            candidate.Validate();
+            state.dynamics.module_count = candidate.module_count;
+            state.dynamics.modules = candidate.modules;
+            applied_drivetrain_modules = true;
+          } catch (...) {
+            // Fall back to default layout if drivetrain geometry is singular.
+          }
+        }
+      }
+    }
+    if (!applied_drivetrain_modules) {
+      for (auto& m : state.dynamics.modules) m.wheel_radius_m = wheel_r;
+    }
   }
-  if (const auto* dt = cfg.GetSubsystemTable("drivetrain")) {
+  if (dt != nullptr) {
     apply_pos(*dt, "max_steer_radps", state.dynamics.max_steer_radps);
     if (const auto* motors = (*dt)["motors"].as_table()) {
       const toml::table* primary_drive = nullptr;

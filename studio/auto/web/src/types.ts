@@ -48,6 +48,11 @@ export interface RobotFootprint {
   modules: RobotModuleFootprint[];
 }
 
+export interface RobotFootprintOverride {
+  length_m?: number;
+  width_m?: number;
+}
+
 export interface AprilTagMarker {
   id: number;
   x_m: number;
@@ -204,6 +209,7 @@ export interface EvaluateRequest {
   alliance: Alliance;
   flip?: AllianceFlip;
   dynamics_override?: DynamicsOverride;
+  robot_footprint?: RobotFootprintOverride;
 }
 
 export interface EvaluatedSample {
@@ -265,6 +271,7 @@ export interface EvaluateSuccessResponse {
   requested_vs_actual: RequestedVsActualSummary;
   peak_module_speed_mps?: number;
   hardware_max_module_speed_mps?: number;
+  robot_footprint?: {length_m: number; width_m: number};
   solver_source: 'cpp';
 }
 
@@ -460,6 +467,7 @@ export interface RoutineEvaluateRequest {
   alliance?: Alliance;
   flip?: AllianceFlip;
   dynamics_override?: DynamicsOverride;
+  robot_footprint?: RobotFootprintOverride;
   path_overrides?: Record<string, SpatialPathSpec>;
 }
 

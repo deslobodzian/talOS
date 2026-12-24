@@ -1372,5 +1372,116 @@ TEST(AutoApiExtendedTest, BuildUnifiedDiffBoundsLcsAndFallsBackLinearly) {
   EXPECT_NE(big_diff.find("+b_649\n"), std::string::npos);
 }
 
+// REQ-DEV-13, REQ-DEV-14: Path and routine evaluation compute exact oriented
+// rectangular robot-to-circle obstacle clearance and honor `robot_footprint`
+// length/width overrides independently while rejecting malformed dimensions.
+TEST(AutoApiExtendedTest, RectangularFootprintObstacleClearanceAndOverride) {
+  Options demo_opts;
+  demo_opts.demo = true;
+  AutoApi api(demo_opts);
+
+  auto make_line_spec = [](double heading_rad) {
+    return json{
+        {"version", 1},
+        {"name", "side_pass"},
+        {"sample_spacing_m", 0.05},
+        {"default_corridor_m", 0.3},
+        {"default_max_speed_mps", 3.0},
+        {"default_max_accel_mps2", 3.0},
+        {"waypoints", json::array({
+                          {{"x_m", 2.0},
+                           {"y_m", 4.0},
+                           {"heading_rad", heading_rad},
+                           {"stop", true}},
+                          {{"x_m", 6.0},
+                           {"y_m", 4.0},
+                           {"heading_rad", heading_rad},
+                           {"stop", true}},
+                      })},
+        {"zones", json::array()},
+        {"obstacles", json::array({{{"name", "side_post"},
+                                    {"x_m", 4.0},
+                                    {"y_m", 5.0},
+                                    {"radius_m", 0.4}}})},
+        {"events", json::array()},
+    };
+  };
+  auto eval_fp = [&](double heading_rad, const json& fp) {
+    return json::parse(api
+                           .PostEvaluate(json{
+                               {"spec", make_line_spec(heading_rad)},
+                               {"alliance", "blue"},
+                               {"robot_footprint",
+                                fp}}.dump())
+                           .body);
+  };
+
+  // Heading 0 (+X): long-narrow (1.40 x 0.60 m) has 0.30 m side clearance.
+  const json long_narrow = eval_fp(0.0, {{"length_m", 1.4}, {"width_m", 0.6}});
+  ASSERT_TRUE(long_narrow["ok"].get<bool>()) << long_narrow.dump();
+  EXPECT_NEAR(long_narrow["obstacles"][0]["min_clearance_m"].get<double>(), 0.3,
+              1e-3);
+  EXPECT_FALSE(long_narrow["obstacles"][0]["collided"].get<bool>());
+  EXPECT_DOUBLE_EQ(long_narrow["robot_footprint"]["length_m"].get<double>(),
+                   1.4);
+  EXPECT_DOUBLE_EQ(long_narrow["robot_footprint"]["width_m"].get<double>(),
+                   0.6);
+
+  // Widening width to 1.40 m (0.60 x 1.40 m) causes a -0.10 m side collision.
+  const json short_wide = eval_fp(0.0, {{"length_m", 0.6}, {"width_m", 1.4}});
+  ASSERT_TRUE(short_wide["ok"].get<bool>()) << short_wide.dump();
+  EXPECT_NEAR(short_wide["obstacles"][0]["min_clearance_m"].get<double>(), -0.1,
+              1e-3);
+  EXPECT_TRUE(short_wide["obstacles"][0]["collided"].get<bool>());
+  bool saw_collision = false;
+  for (const auto& w : short_wide["warnings"]) {
+    if (w["kind"] == "obstacle_collision") {
+      saw_collision = true;
+      // Front bumper reaches x=4.0 at s=2.0-0.3=1.7 m; side edge holds -0.10 m
+      // clearance across s in [1.7, 2.3] m.
+      EXPECT_GE(w["s_m"].get<double>(), 1.65);
+      EXPECT_LE(w["s_m"].get<double>(), 2.35);
+    }
+  }
+  EXPECT_TRUE(saw_collision) << short_wide["warnings"].dump();
+
+  // Rotating heading to +pi/2 turns the 1.40 m length toward the side post.
+  const json rotated =
+      eval_fp(0.5 * std::numbers::pi, {{"length_m", 1.4}, {"width_m", 0.6}});
+  ASSERT_TRUE(rotated["ok"].get<bool>()) << rotated.dump();
+  EXPECT_NEAR(rotated["obstacles"][0]["min_clearance_m"].get<double>(), -0.1,
+              1e-3);
+  EXPECT_TRUE(rotated["obstacles"][0]["collided"].get<bool>());
+
+  // Invalid `robot_footprint` overrides are rejected cleanly.
+  for (const json& bad_fp :
+       {json(42), json{{"length_m", 0.0}}, json{{"width_m", -0.5}},
+        json{{"length_m", "wide"}}}) {
+    EXPECT_FALSE(eval_fp(0.0, bad_fp)["ok"].get<bool>()) << bad_fp.dump();
+  }
+
+  // Routine evaluation applies `robot_footprint` override and rejects invalid.
+  const auto eval_routine_fp = [&](const json& fp) {
+    return api.PostRoutineEvaluate(
+        json{{"name", "side_check"},
+             {"steps", json::array({"mpcc side_pass"})},
+             {"alliance", "blue"},
+             {"robot_footprint", fp},
+             {"path_overrides", {{"side_pass", make_line_spec(0.0)}}}}
+            .dump());
+  };
+  const json rt_clear =
+      json::parse(eval_routine_fp({{"length_m", 1.4}, {"width_m", 0.6}}).body);
+  ASSERT_TRUE(rt_clear["ok"].get<bool>()) << rt_clear.dump();
+  EXPECT_TRUE(rt_clear["warnings"].empty()) << rt_clear["warnings"].dump();
+
+  const json rt_hit =
+      json::parse(eval_routine_fp({{"length_m", 0.6}, {"width_m", 1.4}}).body);
+  ASSERT_TRUE(rt_hit["ok"].get<bool>()) << rt_hit.dump();
+  ASSERT_FALSE(rt_hit["warnings"].empty());
+  EXPECT_EQ(rt_hit["warnings"][0]["kind"], "obstacle_collision");
+  EXPECT_EQ(eval_routine_fp({{"width_m", -1.0}}).status, 400);
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

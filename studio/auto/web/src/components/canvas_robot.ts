@@ -28,6 +28,45 @@ const MIN_MODULE_SPEED_EPS_MPS = 0.05;
 const FALLBACK_SPEED_EPS_MPS = 1e-3;
 const SWERVE_POD_LENGTH_M = 0.16;
 const SWERVE_POD_WIDTH_M = 0.08;
+const FRONT_CHEVRON_MIN_PX = 5;
+const FRONT_CHEVRON_MAX_PX = 9;
+
+function drawFrontIndicator(
+  ctx: CanvasRenderingContext2D,
+  hl: number,
+  hw: number,
+  color: string,
+  tipExtensionRatio = 1.0,
+): void {
+  const arrowTipX = hl * tipExtensionRatio;
+  const chevronPx = clamp(
+    Math.min(hl, hw) * 0.42,
+    FRONT_CHEVRON_MIN_PX,
+    FRONT_CHEVRON_MAX_PX,
+  );
+  // Emphasize the +X front bumper edge so length vs width orientation is clear.
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(hl, -hw);
+  ctx.lineTo(hl, hw);
+  ctx.stroke();
+
+  // Centerline heading shaft + forward chevron pointing along +X.
+  ctx.lineWidth = 1.75;
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(arrowTipX, 0);
+  ctx.stroke();
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(arrowTipX, 0);
+  ctx.lineTo(arrowTipX - chevronPx, -chevronPx * 0.65);
+  ctx.lineTo(arrowTipX - chevronPx, chevronPx * 0.65);
+  ctx.closePath();
+  ctx.fill();
+}
 
 export function drawLiveTelemetryOverlay(params: {
   ctx: CanvasRenderingContext2D;
@@ -95,20 +134,14 @@ export function drawLiveTelemetryOverlay(params: {
     ctx.save();
     ctx.translate(c.x, c.y);
     ctx.rotate(-yaw);
+    const hl = halfLenM * proj.scale;
+    const hw = halfWidM * proj.scale;
     ctx.strokeStyle = color;
     ctx.lineWidth = 2;
     ctx.setLineDash([4, 3]);
-    ctx.strokeRect(
-      -halfLenM * proj.scale,
-      -halfWidM * proj.scale,
-      fp.length_m * proj.scale,
-      fp.width_m * proj.scale,
-    );
+    ctx.strokeRect(-hl, -hw, fp.length_m * proj.scale, fp.width_m * proj.scale);
     ctx.setLineDash([]);
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(halfLenM * proj.scale * 1.15, 0);
-    ctx.stroke();
+    drawFrontIndicator(ctx, hl, hw, color, 1.15);
     ctx.restore();
   }
 }
@@ -152,10 +185,7 @@ export function drawScrubbedRobotGhost(params: {
   ctx.fillRect(-hl, -hw, hl * 2, hw * 2);
   ctx.strokeRect(-hl, -hw, hl * 2, hw * 2);
 
-  ctx.beginPath();
-  ctx.moveTo(0, 0);
-  ctx.lineTo(hl, 0);
-  ctx.stroke();
+  drawFrontIndicator(ctx, hl, hw, pal.ghostStroke);
 
   // Compute fallback module kinematics if a fixture omitted module_angles_rad.
   let fallbackKin: {

@@ -138,6 +138,7 @@ struct LeafEvalOutcome {
 struct RoutineEvalContext {
   const WorkspaceState& state;
   const SwerveDynamicModel& model;
+  const RobotFootprint& footprint;
   const StraightLineLimits& straight_limits;
   const std::map<std::string, SpatialPathSpec>& path_overrides;
   bool alliance_red = false;
@@ -269,8 +270,9 @@ LeafEvalOutcome EvaluateLeafStep(const RoutineEvalContext& ctx,
         if (ctx.alliance_red) path = path.flipped(ctx.flip, ctx.state.field);
         CheckDiscontinuity(ctx, step_index, step.target, prior_pose,
                            path.initial_pose());
-        const SpatialPathEvaluation eval = EvaluateSpatialPath(path, ctx.model);
-        AppendPathEvalWarnings(path, eval, step_index,
+        SpatialPathEvaluation eval = EvaluateSpatialPath(path, ctx.model);
+        EvaluateFootprintObstacles(path, ctx.footprint, eval);
+        AppendPathEvalWarnings(path, eval, ctx.footprint, step_index,
                                /*include_budget_warning=*/false,
                                ctx.state.autonomous_period_s, ctx.warnings);
         json jmarkers = json::array();
@@ -500,6 +502,11 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
     return JsonResponse(kHttpStatusBadRequest, {{"ok", false}, {"error", err}});
   }
 
+  RobotFootprint footprint;
+  if (!ApplyFootprintOverride(state.robot_footprint, req, footprint, err)) {
+    return JsonResponse(kHttpStatusBadRequest, {{"ok", false}, {"error", err}});
+  }
+
   std::map<std::string, SpatialPathSpec> path_overrides;
   if (const auto po_it = req.find("path_overrides");
       po_it != req.end() && !po_it->is_null()) {
@@ -523,9 +530,9 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
   json segments = json::array();
   json discontinuities = json::array();
   json warnings = json::array();
-  RoutineEvalContext ctx{state,          model,           straight_limits,
-                         path_overrides, alliance_red,    flip,
-                         segments,       discontinuities, warnings};
+  RoutineEvalContext ctx{
+      state,        model, footprint, straight_limits, path_overrides,
+      alliance_red, flip,  segments,  discontinuities, warnings};
 
   double t_cursor_s = 0.0;
   try {

@@ -751,10 +751,12 @@ mass_kg = 54.5
 moment_of_inertia_kg_m2 = 6.2
 traction_coefficient = 1.15
 cg_height_m = 0.25
+length_m = 0.753
+width_m = 0.905
 )");
   ASSERT_TRUE(full.simulation.chassis.has_value());
   EXPECT_EQ(*full.simulation.chassis,
-            (SimulationChassisConfig{54.5, 6.2, 1.15, 0.25}));
+            (SimulationChassisConfig{54.5, 6.2, 1.15, 0.25, 0.753, 0.905}));
   ExpectOffWire(full, plain);
 
   const auto zero_cg =
@@ -779,6 +781,10 @@ cg_height_m = 0.25
                      {"0.0", "-0.5", "nan", "inf", "-inf", "\"1.1\"", "true"});
   ExpectKeyBadValues(kWithMass, "cg_height_m",
                      {"-0.1", "nan", "inf", "-inf", "\"0.25\"", "true"});
+  ExpectKeyBadValues(kWithMass, "length_m",
+                     {"0.0", "-0.8", "nan", "inf", "-inf", "\"0.8\"", "true"});
+  ExpectKeyBadValues(kWithMass, "width_m",
+                     {"0.0", "-0.9", "nan", "inf", "-inf", "\"0.9\"", "false"});
 }
 
 // REQ-CONTRACT-17, REQ-DEV-10: [[simulation.mechanisms]] configures per-motor

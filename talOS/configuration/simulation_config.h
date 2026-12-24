@@ -51,6 +51,8 @@ struct SimulationChassisConfig {
   std::optional<double> moment_of_inertia_kg_m2;  // optional > 0
   std::optional<double> traction_coefficient;     // optional > 0
   double cg_height_m{0.0};                        // optional >= 0
+  std::optional<double> length_m;  // optional > 0 (X incl. bumpers)
+  std::optional<double> width_m;   // optional > 0 (Y incl. bumpers)
 
   bool operator==(const SimulationChassisConfig&) const = default;
 };

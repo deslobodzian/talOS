@@ -274,8 +274,17 @@ void LoadDiskWorkspace(WorkspaceState& state) {
   if (const auto* sim_tbl = cfg.toml_data["simulation"].as_table()) {
     chassis_tbl = (*sim_tbl)["chassis"].as_table();
   }
-  state.robot_footprint = ComputeRobotFootprint(
-      state.dynamics, cfg.simulation.swerve_modules, chassis_tbl);
+  const toml::table* dt_geom_tbl = nullptr;
+  if (const auto* dt_tbl = cfg.GetSubsystemTable("drivetrain")) {
+    dt_geom_tbl = (*dt_tbl)["geometry"].as_table();
+  }
+  std::optional<fs::path> mujoco_robot_model;
+  if (cfg.simulation.mujoco && !cfg.simulation.mujoco->robot_model.empty()) {
+    mujoco_robot_model = fs::path(cfg.simulation.mujoco->robot_model);
+  }
+  state.robot_footprint =
+      ComputeRobotFootprint(state.dynamics, cfg.simulation.swerve_modules,
+                            chassis_tbl, dt_geom_tbl, mujoco_robot_model);
 
   if (const auto it = subsystem_files.find("autonomous");
       it != subsystem_files.end()) {

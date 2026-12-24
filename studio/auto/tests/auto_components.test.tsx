@@ -21,6 +21,7 @@ import {AutoDialogs} from '../web/src/components/AutoDialogs';
 import {DiskConflictBanner} from '../web/src/components/ConflictBanner';
 import {ErrorBoundary} from '../web/src/components/ErrorBoundary';
 import {HeaderBar} from '../web/src/components/HeaderBar';
+import {PathSettingsInspector} from '../web/src/components/PathSettingsInspector';
 import {PathsTab} from '../web/src/components/PathsTab';
 import {RoutineTab} from '../web/src/components/RoutineTab';
 import {StepInspector} from '../web/src/components/StepInspector';
@@ -38,7 +39,15 @@ import {
   PitTelemetryClient,
   type WebSocketLike,
 } from '../web/src/telemetry_client';
-import type {EvaluatedSample, TelemetryConnectionState} from '../web/src/types';
+import type {
+  EvaluateRequest,
+  EvaluatedSample,
+  RobotFootprint,
+  RobotFootprintOverride,
+  RoutineEvaluateRequest,
+  TelemetryConnectionState,
+} from '../web/src/types';
+import {useAutoEvaluators} from '../web/src/useAutoEvaluators';
 import {useAutoKeyboardShortcuts} from '../web/src/useAutoKeyboardShortcuts';
 import {
   collectUnsavedWorkspaceSummary,
@@ -889,6 +898,175 @@ test('TractionStrip guards NaN and Infinity values without emitting NaN readouts
     assert.ok(!text.includes('Infinity'), `unexpected Infinity in TractionStrip: ${text}`);
     assert.ok(text.includes('—'));
   } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-13, REQ-DEV-14: PathSettingsInspector exposes independent Robot Length
+// and Robot Width inputs with live readout and Reset to robot config.
+test('PathSettingsInspector edits Robot Length and Width independently and resets to config', () => {
+  const project = createMockProject();
+  const baseFootprint: RobotFootprint = {
+    length_m: 0.753,
+    width_m: 0.905,
+    modules: [
+      {name: 'back_left', x_m: -0.3175, y_m: 0.2413},
+      {name: 'back_right', x_m: -0.3175, y_m: -0.2413},
+      {name: 'front_left', x_m: 0.3175, y_m: 0.2413},
+      {name: 'front_right', x_m: 0.3175, y_m: -0.2413},
+    ],
+  };
+  let latestOverride: RobotFootprintOverride = {};
+
+  const Harness: React.FC = () => {
+    const [fpOverride, setFpOverride] = React.useState<RobotFootprintOverride>(
+      {},
+    );
+    latestOverride = fpOverride;
+    return (
+      <PathSettingsInspector
+        spec={project.paths[0].spec}
+        evaluation={createMockPathEvaluation(project.paths[0].spec)}
+        baseDynamics={project.dynamics}
+        dynamicsOverride={{}}
+        baseRobotFootprint={baseFootprint}
+        footprintOverride={fpOverride}
+        autonomousPeriodS={project.autonomous_period_s}
+        isViewerMode={false}
+        onMutateSpec={noop}
+        onDynamicsOverrideChange={noop}
+        onFootprintOverrideChange={setFpOverride}
+      />
+    );
+  };
+
+  const mounted = mountTest(() => <Harness />);
+  try {
+    const {container} = mounted;
+    const lenInput = container.querySelector(
+      '[data-testid="robot-length-input"]',
+    ) as ShimHTMLElement;
+    const widInput = container.querySelector(
+      '[data-testid="robot-width-input"]',
+    ) as ShimHTMLElement;
+    const readout = container.querySelector(
+      '[data-testid="robot-footprint-readout"]',
+    ) as ShimHTMLElement;
+    assert.ok(lenInput && widInput && readout);
+    assert.equal((lenInput as unknown as {value: string}).value, '0.753');
+    assert.equal((widInput as unknown as {value: string}).value, '0.905');
+    assert.match(readout.textContent, /0\.75 × 0\.91 m/);
+    assert.equal(
+      container.querySelector('[data-testid="reset-footprint-button"]'),
+      null,
+    );
+
+    // Edit length independently -> width stays at robot config.
+    act(() => {
+      changeControlValue(lenInput, '1.12');
+    });
+    assert.deepEqual(latestOverride, {length_m: 1.12});
+    assert.match(readout.textContent, /1\.12 × 0\.91 m/);
+    assert.ok(
+      container.querySelector('[data-testid="footprint-override-badge"]'),
+    );
+
+    // Edit width independently -> length override is preserved.
+    act(() => {
+      changeControlValue(widInput, '0.64');
+    });
+    assert.deepEqual(latestOverride, {length_m: 1.12, width_m: 0.64});
+    assert.match(readout.textContent, /1\.12 × 0\.64 m/);
+
+    // Reset clears both overrides and restores configured rectangle.
+    const resetBtn = container.querySelector(
+      '[data-testid="reset-footprint-button"]',
+    ) as ShimHTMLElement;
+    assert.ok(resetBtn);
+    act(() => {
+      resetBtn.click();
+    });
+    assert.deepEqual(latestOverride, {});
+    assert.match(readout.textContent, /0\.75 × 0\.91 m/);
+    assert.equal(
+      container.querySelector('[data-testid="reset-footprint-button"]'),
+      null,
+    );
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-13: useAutoEvaluators forwards robot_footprint overrides to both
+// `/api/evaluate` and `/api/routine/evaluate`.
+test('useAutoEvaluators forwards robot_footprint length/width overrides to path and routine evaluators', async () => {
+  const project = createMockProject();
+  const baseClient = new MockAutoClient(project);
+  const seenPathReqs: EvaluateRequest[] = [];
+  const seenRoutineReqs: RoutineEvaluateRequest[] = [];
+  const spyClient = {
+    ...baseClient,
+    evaluate: async (req: EvaluateRequest) => {
+      seenPathReqs.push(req);
+      return baseClient.evaluate(req);
+    },
+    evaluateRoutine: async (req: RoutineEvaluateRequest) => {
+      seenRoutineReqs.push(req);
+      return baseClient.evaluateRoutine(req);
+    },
+  };
+
+  const EvalHarness: React.FC<{fpOverride: RobotFootprintOverride}> = ({
+    fpOverride,
+  }) => {
+    useAutoEvaluators({
+      activeClient: spyClient,
+      activeSpec: project.paths[0].spec,
+      activeRoutine: project.routines[0],
+      paths: project.paths,
+      alliance: 'blue',
+      flip: 'rotate',
+      dynamicsOverride: {},
+      footprintOverride: fpOverride,
+      isPlaying: false,
+      playbackSpeed: 1,
+      onBackendError: noop,
+    });
+    return <div />;
+  };
+
+  const pendingTimers: Array<() => void> = [];
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = ((cb: () => void) => {
+    pendingTimers.push(cb);
+    return pendingTimers.length as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = (() => {}) as typeof clearTimeout;
+
+  const mounted = mountTest(() => (
+    <EvalHarness fpOverride={{length_m: 1.15, width_m: 0.68}} />
+  ));
+  try {
+    await act(async () => {
+      while (pendingTimers.length > 0) {
+        pendingTimers.shift()?.();
+      }
+      await Promise.resolve();
+    });
+    assert.ok(seenPathReqs.length >= 1);
+    assert.deepEqual(seenPathReqs[seenPathReqs.length - 1].robot_footprint, {
+      length_m: 1.15,
+      width_m: 0.68,
+    });
+    assert.ok(seenRoutineReqs.length >= 1);
+    assert.deepEqual(
+      seenRoutineReqs[seenRoutineReqs.length - 1].robot_footprint,
+      {length_m: 1.15, width_m: 0.68},
+    );
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
     mounted.unmount();
   }
 });

@@ -28,6 +28,8 @@ import {
   findInsertAfterIndex,
   hitTestFieldCanvas,
 } from '../web/src/components/canvas_hit';
+import {drawScrubbedRobotGhost} from '../web/src/components/canvas_robot';
+import type {CanvasPalette} from '../web/src/components/canvas_field';
 import {OfflineBackendNotice} from '../web/src/components/ConflictBanner';
 import {FieldCanvas} from '../web/src/components/FieldCanvas';
 import {
@@ -55,6 +57,8 @@ import {
   computeModuleKinematics,
   DEFAULT_ROBOT_FOOTPRINT,
   fieldToCanvas,
+  orientedBoxCircleClearanceM,
+  resolveEffectiveRobotFootprint,
   reversePathSpec,
   sampleAtTime,
   snapAngleRad,
@@ -1308,4 +1312,102 @@ test('hardware speed limits, dynamics override parity, header 3-col layout, and 
   assert.ok(collapsedSettingsHtml.includes('data-testid="speed-preset-75"'));
   assert.ok(collapsedSettingsHtml.includes('data-testid="dyn-max-module-speed"'));
   assert.ok(!/<details[^>]*data-testid="dynamics-override-disclosure"[^>]*open/.test(collapsedSettingsHtml));
+  assert.ok(collapsedSettingsHtml.includes('data-testid="robot-length-input"'));
+  assert.ok(collapsedSettingsHtml.includes('data-testid="robot-width-input"'));
+});
+
+// REQ-DEV-13, REQ-DEV-14: Rectangular robot footprint override math, exact
+// oriented-box obstacle clearance, and non-square canvas rendering.
+test('rectangular robot footprint overrides scale modules, evaluate oriented clearance, and draw non-square ghost', () => {
+  const rectBase = {
+    length_m: 0.753,
+    width_m: 0.905,
+    modules: [
+      {name: 'front_left', x_m: 0.3175, y_m: 0.2413},
+      {name: 'front_right', x_m: 0.3175, y_m: -0.2413},
+      {name: 'rear_left', x_m: -0.3175, y_m: 0.2413},
+      {name: 'rear_right', x_m: -0.3175, y_m: -0.2413},
+    ],
+  };
+
+  // Unoverridden footprint preserves exact configured module offsets.
+  const unchanged = resolveEffectiveRobotFootprint(rectBase, {});
+  assert.equal(unchanged.length_m, 0.753);
+  assert.equal(unchanged.width_m, 0.905);
+  assert.equal(unchanged.modules[0].x_m, 0.3175);
+  assert.equal(unchanged.modules[0].y_m, 0.2413);
+
+  // Independent length and width overrides scale X and Y independently.
+  const resized = resolveEffectiveRobotFootprint(rectBase, {
+    length_m: 1.506,
+    width_m: 0.4525,
+  });
+  assert.equal(resized.length_m, 1.506);
+  assert.equal(resized.width_m, 0.4525);
+  assert.ok(Math.abs(resized.modules[0].x_m - 0.635) < 1e-6);
+  assert.ok(Math.abs(resized.modules[0].y_m - 0.12065) < 1e-6);
+
+  // Exact oriented-box vs circle clearance distinguishes length vs width.
+  const sideClear = orientedBoxCircleClearanceM(
+    4.0, 4.0, 0.0, 1.4, 0.6, 4.0, 5.0, 0.4,
+  );
+  const sideHit = orientedBoxCircleClearanceM(
+    4.0, 4.0, 0.0, 0.6, 1.4, 4.0, 5.0, 0.4,
+  );
+  const rotatedHit = orientedBoxCircleClearanceM(
+    4.0, 4.0, Math.PI / 2, 1.4, 0.6, 4.0, 5.0, 0.4,
+  );
+  assert.ok(Math.abs(sideClear - 0.3) < 1e-6);
+  assert.ok(Math.abs(sideHit - -0.1) < 1e-6);
+  assert.ok(Math.abs(rotatedHit - -0.1) < 1e-6);
+
+  // Canvas robot ghost draws exact rectangular (length * scale, width * scale).
+  const fillRects: Array<[number, number, number, number]> = [];
+  const strokeRects: Array<[number, number, number, number]> = [];
+  const fakeCtx = {
+    save() {},
+    restore() {},
+    translate() {},
+    rotate() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    closePath() {},
+    stroke() {},
+    fill() {},
+    fillRect(x: number, y: number, w: number, h: number) {
+      fillRects.push([x, y, w, h]);
+    },
+    strokeRect(x: number, y: number, w: number, h: number) {
+      strokeRects.push([x, y, w, h]);
+    },
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    globalAlpha: 1,
+  } as unknown as CanvasRenderingContext2D;
+  const pal = {
+    field: '#fff',
+    ghostFill: '#111',
+    ghostStroke: '#222',
+    gripCalm: '#0a0',
+    gripWarn: '#aa0',
+    gripOver: '#a00',
+  } as CanvasPalette;
+  const proj = {scale: 100, originX: 0, originY: 1000};
+  const ev = createMockPathEvaluation(createMockProject().paths[0].spec);
+  drawScrubbedRobotGhost({
+    ctx: fakeCtx,
+    proj,
+    pal,
+    samples: ev.samples,
+    scrubS: 0,
+    halfLenM: 0.6,
+    halfWidM: 0.35,
+    modules: rectBase.modules,
+    isEvalStale: false,
+  });
+  assert.ok(fillRects.length >= 1);
+  assert.deepEqual(fillRects[0], [-60, -35, 120, 70]);
+  assert.deepEqual(strokeRects[0], [-60, -35, 120, 70]);
 });

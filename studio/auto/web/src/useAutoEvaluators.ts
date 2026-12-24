@@ -12,6 +12,7 @@ import type {
   EvaluateSuccessResponse,
   PlaybackSpeed,
   ProjectPathEntry,
+  RobotFootprintOverride,
   RoutineEvaluateSuccessResponse,
   RoutineSpec,
   RoutineValidateResponse,
@@ -37,6 +38,7 @@ export interface UseAutoEvaluatorsParams {
   alliance: Alliance;
   flip: AllianceFlip;
   dynamicsOverride: Partial<DynamicsSummary>;
+  footprintOverride?: RobotFootprintOverride;
   isPlaying: boolean;
   playbackSpeed: PlaybackSpeed;
   reconnectEpoch?: number;
@@ -65,6 +67,7 @@ export function useAutoEvaluators(
     alliance,
     flip,
     dynamicsOverride,
+    footprintOverride,
     isPlaying,
     playbackSpeed,
     reconnectEpoch = 0,
@@ -121,6 +124,10 @@ export function useAutoEvaluators(
     evalAbortRef.current = ac;
 
     const hasDynOverride = Object.keys(dynamicsOverride).length > 0;
+    const hasFootprintOverride =
+      footprintOverride !== undefined &&
+      (footprintOverride.length_m !== undefined ||
+        footprintOverride.width_m !== undefined);
     const timer = setTimeout(async () => {
       try {
         const res = await activeClient.evaluate(
@@ -129,6 +136,9 @@ export function useAutoEvaluators(
             alliance,
             flip,
             ...(hasDynOverride ? {dynamics_override: dynamicsOverride} : {}),
+            ...(hasFootprintOverride
+              ? {robot_footprint: footprintOverride}
+              : {}),
           },
           ac.signal,
         );
@@ -165,6 +175,7 @@ export function useAutoEvaluators(
     alliance,
     dynamicsOverride,
     flip,
+    footprintOverride,
     onBackendError,
     reconnectEpoch,
   ]);
@@ -216,6 +227,10 @@ export function useAutoEvaluators(
     }
     const ac = new AbortController();
     const hasDynOverride = Object.keys(dynamicsOverride).length > 0;
+    const hasFootprintOverride =
+      footprintOverride !== undefined &&
+      (footprintOverride.length_m !== undefined ||
+        footprintOverride.width_m !== undefined);
     const pathOverrides: Record<string, SpatialPathSpec> = {};
     for (const entry of paths) {
       pathOverrides[entry.spec.name] = entry.spec;
@@ -231,6 +246,9 @@ export function useAutoEvaluators(
             alliance,
             flip,
             ...(hasDynOverride ? {dynamics_override: dynamicsOverride} : {}),
+            ...(hasFootprintOverride
+              ? {robot_footprint: footprintOverride}
+              : {}),
             path_overrides: pathOverrides,
           },
           ac.signal,
@@ -254,6 +272,7 @@ export function useAutoEvaluators(
     alliance,
     dynamicsOverride,
     flip,
+    footprintOverride,
     paths,
     reconnectEpoch,
   ]);

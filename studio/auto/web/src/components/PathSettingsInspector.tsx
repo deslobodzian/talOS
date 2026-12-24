@@ -2,6 +2,7 @@
 // Dynamics Preview Override (shown when no individual item is selected).
 
 import React, {useState} from 'react';
+import {resolveEffectiveRobotFootprint} from '../field_math';
 import {
   resolveAutonomousPeriodS,
   resolveHardwareMaxModuleSpeedMps,
@@ -10,6 +11,8 @@ import type {
   DynamicsOverride,
   DynamicsSummary,
   EvaluateSuccessResponse,
+  RobotFootprint,
+  RobotFootprintOverride,
   SpatialPathSpec,
 } from '../types';
 import {NumberField, parseFiniteInput, TextField} from './FormFields';
@@ -20,6 +23,8 @@ export interface PathSettingsInspectorProps {
   evaluation: EvaluateSuccessResponse | null;
   baseDynamics: DynamicsSummary;
   dynamicsOverride: DynamicsOverride;
+  baseRobotFootprint?: RobotFootprint;
+  footprintOverride?: RobotFootprintOverride;
   autonomousPeriodS?: number;
   isViewerMode: boolean;
   onMutateSpec: (
@@ -27,6 +32,7 @@ export interface PathSettingsInspectorProps {
     recordHistory?: boolean,
   ) => void;
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
+  onFootprintOverrideChange?: (next: RobotFootprintOverride) => void;
 }
 
 const SPEED_CAP_PRESETS = [
@@ -37,19 +43,47 @@ const SPEED_CAP_PRESETS = [
 
 const PRESET_MATCH_EPS_MPS = 0.05;
 const CAP_EXCEEDED_EPS_MPS = 0.02;
+const FOOTPRINT_MATCH_EPS_M = 1e-4;
+const FOOTPRINT_DISPLAY_DECIMALS = 3;
 
 export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   spec,
   evaluation,
   baseDynamics,
   dynamicsOverride,
+  baseRobotFootprint,
+  footprintOverride = {},
   autonomousPeriodS,
   isViewerMode,
   onMutateSpec,
   onDynamicsOverrideChange,
+  onFootprintOverrideChange,
 }) => {
   const hasOverride = Object.keys(dynamicsOverride).length > 0;
   const [dynOpen, setDynOpen] = useState(() => hasOverride);
+
+  const baseFootprint = resolveEffectiveRobotFootprint(baseRobotFootprint);
+  const effectiveFootprint = resolveEffectiveRobotFootprint(
+    baseFootprint,
+    footprintOverride,
+  );
+  const hasFootprintOverride =
+    footprintOverride.length_m !== undefined ||
+    footprintOverride.width_m !== undefined;
+
+  const setFootprintDim = (key: 'length_m' | 'width_m', valueM: number) => {
+    if (!onFootprintOverrideChange || !(Number.isFinite(valueM) && valueM > 0)) {
+      return;
+    }
+    const next: RobotFootprintOverride = {...footprintOverride};
+    const baseVal = baseFootprint[key];
+    if (Math.abs(valueM - baseVal) <= FOOTPRINT_MATCH_EPS_M) {
+      delete next[key];
+    } else {
+      next[key] = valueM;
+    }
+    onFootprintOverrideChange(next);
+  };
 
   const reqVsActual = evaluation?.requested_vs_actual;
   const {robotCapMps, effectiveCapMps} = resolveHardwareMaxModuleSpeedMps(
@@ -261,6 +295,75 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
           if (v > 0) onMutateSpec(prev => ({...prev, default_corridor_m: v}));
         }}
       />
+
+      <div className="section-head" data-testid="robot-footprint-section">
+        <h3 className="section-title">Robot footprint</h3>
+        <span className="inline-badges">
+          {hasFootprintOverride && (
+            <span
+              className="status-tag dyn-override-badge"
+              data-tone="warn"
+              data-testid="footprint-override-badge"
+            >
+              Override
+            </span>
+          )}
+          <span
+            className="item-meta mono"
+            data-testid="robot-footprint-readout"
+          >
+            {effectiveFootprint.length_m.toFixed(2)} ×{' '}
+            {effectiveFootprint.width_m.toFixed(2)} m
+          </span>
+        </span>
+      </div>
+
+      <div className="field-grid-2">
+        <NumberField
+          id="robot-footprint-length"
+          label="Robot length"
+          unit="m"
+          hint="Front-to-back (+X), incl. bumpers"
+          step="0.01"
+          min="0.1"
+          max="3"
+          value={Number(
+            effectiveFootprint.length_m.toFixed(FOOTPRINT_DISPLAY_DECIMALS),
+          )}
+          onNumber={v => {
+            if (v > 0) setFootprintDim('length_m', v);
+          }}
+          testId="robot-length-input"
+        />
+        <NumberField
+          id="robot-footprint-width"
+          label="Robot width"
+          unit="m"
+          hint="Left-to-right (+Y), incl. bumpers"
+          step="0.01"
+          min="0.1"
+          max="3"
+          value={Number(
+            effectiveFootprint.width_m.toFixed(FOOTPRINT_DISPLAY_DECIMALS),
+          )}
+          onNumber={v => {
+            if (v > 0) setFootprintDim('width_m', v);
+          }}
+          testId="robot-width-input"
+        />
+      </div>
+
+      {hasFootprintOverride && (
+        <button
+          type="button"
+          className="btn btn-compact"
+          onClick={() => onFootprintOverrideChange?.({})}
+          data-testid="reset-footprint-button"
+        >
+          Reset to robot config ({baseFootprint.length_m.toFixed(2)} ×{' '}
+          {baseFootprint.width_m.toFixed(2)} m)
+        </button>
+      )}
 
       <details
         className="collapsible-box dyn-disclosure"

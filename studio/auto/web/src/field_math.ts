@@ -12,6 +12,7 @@ import type {
   GridSnapM,
   Pose2D,
   RobotFootprint,
+  RobotFootprintOverride,
   SpatialPathSpec,
   SpatialWaypoint,
 } from './types';
@@ -92,6 +93,82 @@ export const DEFAULT_ROBOT_FOOTPRINT: RobotFootprint = {
     {name: 'rear_right', x_m: -0.3, y_m: -0.3},
   ],
 };
+
+// Combines discovered robot footprint dimensions with optional UI preview
+// length/width overrides, scaling module draw coordinates proportionally when
+// dimensions are overridden so swerve pods stay inset inside the bumper box.
+export function resolveEffectiveRobotFootprint(
+  base?: RobotFootprint | null,
+  override?: RobotFootprintOverride | null,
+): RobotFootprint {
+  const safeBase =
+    base &&
+    Number.isFinite(base.length_m) &&
+    base.length_m > 0 &&
+    Number.isFinite(base.width_m) &&
+    base.width_m > 0
+      ? base
+      : DEFAULT_ROBOT_FOOTPRINT;
+  const length_m =
+    override?.length_m !== undefined &&
+    Number.isFinite(override.length_m) &&
+    override.length_m > 0
+      ? override.length_m
+      : safeBase.length_m;
+  const width_m =
+    override?.width_m !== undefined &&
+    Number.isFinite(override.width_m) &&
+    override.width_m > 0
+      ? override.width_m
+      : safeBase.width_m;
+  const baseModules =
+    safeBase.modules.length > 0
+      ? safeBase.modules
+      : DEFAULT_ROBOT_FOOTPRINT.modules;
+  const scaleX = length_m / safeBase.length_m;
+  const scaleY = width_m / safeBase.width_m;
+  if (Math.abs(scaleX - 1) <= 1e-9 && Math.abs(scaleY - 1) <= 1e-9) {
+    return {length_m, width_m, modules: baseModules};
+  }
+  return {
+    length_m,
+    width_m,
+    modules: baseModules.map(m => ({
+      ...m,
+      x_m: m.x_m * scaleX,
+      y_m: m.y_m * scaleY,
+    })),
+  };
+}
+
+// Exact signed clearance (m) from an oriented rectangular robot footprint
+// (`length_m` along heading +X, `width_m` along +Y) to a circular obstacle
+// (matches C++ `OrientedBoxCircleClearanceM` in `studio/auto/auto_eval.cc`).
+export function orientedBoxCircleClearanceM(
+  robotXM: number,
+  robotYM: number,
+  headingRad: number,
+  lengthM: number,
+  widthM: number,
+  obsXM: number,
+  obsYM: number,
+  obsRadiusM: number,
+): number {
+  const dx = obsXM - robotXM;
+  const dy = obsYM - robotYM;
+  const c = Math.cos(headingRad);
+  const s = Math.sin(headingRad);
+  const localX = c * dx + s * dy;
+  const localY = -s * dx + c * dy;
+  const halfL = Number.isFinite(lengthM) && lengthM > 0 ? lengthM * 0.5 : 0;
+  const halfW = Number.isFinite(widthM) && widthM > 0 ? widthM * 0.5 : 0;
+  const qx = Math.abs(localX) - halfL;
+  const qy = Math.abs(localY) - halfW;
+  const outside = Math.hypot(Math.max(qx, 0), Math.max(qy, 0));
+  const inside = Math.min(Math.max(qx, qy), 0);
+  const r = Number.isFinite(obsRadiusM) && obsRadiusM > 0 ? obsRadiusM : 0;
+  return outside + inside - r;
+}
 
 export function clamp(v: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, v));

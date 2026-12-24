@@ -1271,5 +1271,110 @@ TEST(AutoApiTest, SpawnedConfigSha256IsolatesEnvAndTimesOutHangingChild) {
   EXPECT_EQ(errno, ESRCH);
 }
 
+// REQ-DEV-13: Auto Builder discovers rectangular module footprints from
+// `[subsystems.drivetrain.geometry].modules` when `[simulation].swerve_modules`
+// is absent, honors adjacent `robot_params.toml`, and gives
+// `[simulation.chassis]` `length_m`/`width_m` highest precedence.
+TEST(AutoApiTest, DrivetrainGeometryAndChassisFootprintPrecedence) {
+  const ScopedTempDir ws;
+  const fs::path root = ws.path();
+  const fs::path cfg = root / "main_processor" / "configuration";
+
+  WriteTextFile(cfg / "subsystems" / "autonomous.toml",
+                "[subsystem]\n"
+                "name = \"autonomous\"\n"
+                "node = \"//main_processor/autonomous:node\"\n"
+                "period_us = 20000\n"
+                "default_routine = \"taxi\"\n"
+                "routines = [\"taxi\"]\n"
+                "[subsystem.routine.taxi]\n"
+                "steps = [\"wait 0.5\"]\n");
+  WriteTextFile(cfg / "subsystems" / "drivetrain.toml",
+                "[subsystem]\n"
+                "name = \"drivetrain\"\n"
+                "node = \"//main_processor/drivetrain:node\"\n"
+                "period_us = 4000\n"
+                "[geometry]\n"
+                "wheel_radius_m = 0.05045075\n"
+                "modules = [\n"
+                "  { name = \"back_left\", x_m = -0.3175, y_m = 0.2413 },\n"
+                "  { name = \"back_right\", x_m = -0.3175, y_m = -0.2413 },\n"
+                "  { name = \"front_left\", x_m = 0.3175, y_m = 0.2413 },\n"
+                "  { name = \"front_right\", x_m = 0.3175, y_m = -0.2413 },\n"
+                "]\n");
+
+  const std::string base_robot_toml =
+      "[robot]\n"
+      "name = \"rect_bot\"\n"
+      "period_us = 4000\n"
+      "command_timeout_us = 100000\n"
+      "commissioned = false\n"
+      "[field]\n"
+      "length_m = 16.5\n"
+      "width_m = 8.2\n"
+      "[[subsystems]]\n"
+      "name = \"autonomous\"\n"
+      "path = \"subsystems/autonomous.toml\"\n"
+      "[[subsystems]]\n"
+      "name = \"drivetrain\"\n"
+      "path = \"subsystems/drivetrain.toml\"\n";
+  WriteTextFile(cfg / "robot.toml", base_robot_toml);
+
+  Options opts;
+  opts.robot_dir = root;
+
+  // 1. Modules from `[subsystems.drivetrain.geometry]` (+ 0.14 m bumper
+  // margin per side) yield a true non-square rectangle and real wheel radius.
+  {
+    AutoApi api(opts);
+    const json proj = json::parse(api.GetProject().body);
+    EXPECT_NEAR(proj["dynamics"]["wheel_radius_m"].get<double>(), 0.05045075,
+                1e-7);
+    EXPECT_NEAR(proj["robot_footprint"]["length_m"].get<double>(), 0.915, 1e-6);
+    EXPECT_NEAR(proj["robot_footprint"]["width_m"].get<double>(), 0.7626, 1e-6);
+    ASSERT_EQ(proj["robot_footprint"]["modules"].size(), 4U);
+    EXPECT_EQ(proj["robot_footprint"]["modules"][0]["name"], "back_left");
+    EXPECT_NEAR(proj["robot_footprint"]["modules"][0]["x_m"].get<double>(),
+                -0.3175, 1e-6);
+    EXPECT_NEAR(proj["robot_footprint"]["modules"][0]["y_m"].get<double>(),
+                0.2413, 1e-6);
+  }
+
+  // 2. Adjacent `robot_params.toml` next to `[simulation.mujoco].robot_model`
+  // overrides the module-margin estimate with exact frame + 2 * bumpers.
+  WriteTextFile(cfg / "mujoco" / "robot.xml", "<mujoco/>\n");
+  WriteTextFile(cfg / "mujoco" / "robot_params.toml",
+                "[frame]\n"
+                "length_m = 0.639\n"
+                "width_m = 0.791\n"
+                "[bumpers]\n"
+                "thickness_m = 0.057\n");
+  WriteTextFile(cfg / "robot.toml", base_robot_toml +
+                                        "[simulation.mujoco]\n"
+                                        "robot_model = \"mujoco/robot.xml\"\n");
+  {
+    AutoApi api(opts);
+    const json proj = json::parse(api.GetProject().body);
+    EXPECT_NEAR(proj["robot_footprint"]["length_m"].get<double>(), 0.753, 1e-6);
+    EXPECT_NEAR(proj["robot_footprint"]["width_m"].get<double>(), 0.905, 1e-6);
+  }
+
+  // 3. Explicit `[simulation.chassis]` `length_m`/`width_m` take highest
+  // precedence over both `robot_params.toml` and module extents.
+  WriteTextFile(cfg / "robot.toml", base_robot_toml +
+                                        "[simulation.chassis]\n"
+                                        "mass_kg = 58.0\n"
+                                        "length_m = 0.96\n"
+                                        "width_m = 0.72\n"
+                                        "[simulation.mujoco]\n"
+                                        "robot_model = \"mujoco/robot.xml\"\n");
+  {
+    AutoApi api(opts);
+    const json proj = json::parse(api.GetProject().body);
+    EXPECT_NEAR(proj["robot_footprint"]["length_m"].get<double>(), 0.96, 1e-6);
+    EXPECT_NEAR(proj["robot_footprint"]["width_m"].get<double>(), 0.72, 1e-6);
+  }
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

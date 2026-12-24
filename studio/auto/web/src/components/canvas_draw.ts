@@ -409,8 +409,10 @@ export function drawFieldScene(params: DrawFieldParams): void {
     drawAprilTags({ctx, proj, pal, field, apriltags, alliance, flip});
   }
 
+  const maxHalfDimM = Math.max(halfLenM, halfWidM);
+
   // 4. Multi-path routine ghost segments, start_pose & discontinuity bridges
-  drawRoutineOverlay(params, halfWidM, isEvalStale, placedLabels);
+  drawRoutineOverlay(params, maxHalfDimM, isEvalStale, placedLabels);
 
   // 5. Active path corridor band, zone highlights & grip-colored centerline
   const samples = evaluation?.samples ?? [];
@@ -445,7 +447,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
   drawEventMarkers(params, placedLabels);
 
   // 8. Waypoints, per-waypoint corridor hints, heading arrows, tangent handles
-  drawWaypoints(params, halfWidM, placedLabels);
+  drawWaypoints(params, maxHalfDimM, placedLabels);
 
   // 9. Live / recorded pit pose trail & robot pose reticle
   drawLiveTelemetryOverlay({

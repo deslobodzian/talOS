@@ -806,22 +806,22 @@ export class AutoOverlayStore {
 
     // After a completed or aborted auto (HOLD/ABORTED), POST /api/sim/reset_pose
     // advances the simulated match number on sim_gateway's next tick so
-    // autonomous resets HOLD/ABORTED -> IDLE (~10-25 ms). Poll /api/auto briefly
-    // until IDLE before issuing POST /api/auto/select so the autonomous node
-    // accepts the new selection & pose seed cleanly.
-    if (data.phase === 'HOLD' || data.phase === 'ABORTED') {
-      for (let attempt = 0; attempt < RESET_IDLE_MAX_ATTEMPTS; attempt++) {
-        await this.sleepFn(RESET_IDLE_POLL_INTERVAL_MS);
-        const probe = await fetchJsonResult(`${this.bridgeHttpUrl}/api/auto`, {
-          cache: 'no-store',
-          fetchFn: this.fetchFn
-        });
-        if (!probe.ok) continue;
-        const parsedProbe = parseEnrichedAutoResponse(probe.body);
-        if (parsedProbe && parsedProbe.phase !== 'HOLD' && parsedProbe.phase !== 'ABORTED') {
-          this.patchState({data: parsedProbe});
-          break;
-        }
+    // autonomous resets HOLD/ABORTED -> IDLE (~10-25 ms). Always probe /api/auto
+    // briefly (never trusting the cached poll snapshot, which may still show
+    // IDLE right after disabling) until phase is neither HOLD nor ABORTED before
+    // issuing POST /api/auto/select so the autonomous node accepts the new
+    // selection & pose seed cleanly.
+    for (let attempt = 0; attempt < RESET_IDLE_MAX_ATTEMPTS; attempt++) {
+      await this.sleepFn(RESET_IDLE_POLL_INTERVAL_MS);
+      const probe = await fetchJsonResult(`${this.bridgeHttpUrl}/api/auto`, {
+        cache: 'no-store',
+        fetchFn: this.fetchFn
+      });
+      if (!probe.ok) continue;
+      const parsedProbe = parseEnrichedAutoResponse(probe.body);
+      if (parsedProbe && parsedProbe.phase !== 'HOLD' && parsedProbe.phase !== 'ABORTED') {
+        this.patchState({data: parsedProbe});
+        break;
       }
     }
 

@@ -78,6 +78,8 @@ SimulationChassisConfig ParseSimulationChassis(const toml::table& tbl) {
       .moment_of_inertia_kg_m2 = r.OptPositive("moment_of_inertia_kg_m2"),
       .traction_coefficient = r.OptPositive("traction_coefficient"),
       .cg_height_m = r.NonNegative("cg_height_m", 0.0),
+      .length_m = r.OptPositive("length_m"),
+      .width_m = r.OptPositive("width_m"),
   };
   r.Finish();
   return chassis;

@@ -34,6 +34,7 @@ import type {
   PlaybackSpeed,
   Pose2D,
   ProjectResponse,
+  RobotFootprintOverride,
   Selection,
   TelemetryConnectionState,
   ThemeMode,
@@ -101,6 +102,8 @@ export const App: React.FC<AppProps> = ({
   const [dynamicsOverride, setDynamicsOverride] = useState<DynamicsOverride>(
     {},
   );
+  const [footprintOverride, setFootprintOverride] =
+    useState<RobotFootprintOverride>({});
   const [isViewerMode, setIsViewerMode] = useState(detectViewerMode);
 
   const [telemetry, setTelemetry] = useState<TelemetryConnectionState>(() =>
@@ -218,6 +221,7 @@ export const App: React.FC<AppProps> = ({
     alliance,
     flip,
     dynamicsOverride,
+    footprintOverride,
     isPlaying,
     playbackSpeed,
     reconnectEpoch: lifecycle.reconnectEpoch,
@@ -441,6 +445,7 @@ export const App: React.FC<AppProps> = ({
           angleSnap={angleSnap}
           showAprilTags={showAprilTags}
           dynamicsOverride={dynamicsOverride}
+          footprintOverride={footprintOverride}
           isDemo={Boolean(isDemo)}
           isViewerMode={isViewerMode}
           isEvalStale={backendError !== null}
@@ -457,6 +462,7 @@ export const App: React.FC<AppProps> = ({
           onToggleAngleSnap={() => setAngleSnap(a => !a)}
           onToggleAprilTags={() => setShowAprilTags(s => !s)}
           onDynamicsOverrideChange={setDynamicsOverride}
+          onFootprintOverrideChange={setFootprintOverride}
           onRequestStampPose={handleRequestStampPose}
         />
       )}

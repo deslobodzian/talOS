@@ -50,6 +50,7 @@ constexpr double kGripClampThreshold = 0.99;
 constexpr double kPercentScale = 100.0;
 constexpr double kDefaultChoreoSpacing_m = 1.0;
 constexpr double kDefaultChoreoCorridor_m = 0.25;
+constexpr double kDefaultFootprintDim_m = 0.88;
 constexpr double kTau = 2.0 * std::numbers::pi;
 
 json EvalSampleToJson(const SpatialEvalSample& s,
@@ -80,17 +81,28 @@ json EvalSampleToJson(const SpatialEvalSample& s,
 }
 
 double FindObstacleCollisionArcLength(const SpatialPath& path,
-                                      std::size_t obs_idx) {
+                                      std::size_t obs_idx,
+                                      const RobotFootprint& footprint) {
   const std::span<const SpatialObstacle> obstacles = path.obstacles();
   const std::span<const SpatialSample> samples = path.samples();
   if (obs_idx >= obstacles.size() || samples.empty()) return 0.0;
   const SpatialObstacle& obs = obstacles[obs_idx];
-  double best_dist = std::numeric_limits<double>::infinity();
+  const double length_m =
+      (std::isfinite(footprint.length_m) && footprint.length_m > 0.0)
+          ? footprint.length_m
+          : kDefaultFootprintDim_m;
+  const double width_m =
+      (std::isfinite(footprint.width_m) && footprint.width_m > 0.0)
+          ? footprint.width_m
+          : kDefaultFootprintDim_m;
+  double best_clear_m = std::numeric_limits<double>::infinity();
   double best_s_m = 0.0;
   for (const SpatialSample& s : samples) {
-    const double d = std::hypot(s.x_m - obs.x_m, s.y_m - obs.y_m);
-    if (d < best_dist) {
-      best_dist = d;
+    const double clear_m =
+        OrientedBoxCircleClearanceM(s.x_m, s.y_m, s.heading_rad, length_m,
+                                    width_m, obs.x_m, obs.y_m, obs.radius_m);
+    if (clear_m < best_clear_m) {
+      best_clear_m = clear_m;
       best_s_m = s.s_m;
     }
   }
@@ -278,6 +290,98 @@ bool ApplyDynamicsOverride(const SwerveDynamicModel& base, const json& req,
   return true;
 }
 
+bool ApplyFootprintOverride(const RobotFootprint& base, const json& req,
+                            RobotFootprint& out, std::string& error_out) {
+  out = base;
+  if (!(std::isfinite(out.length_m) && out.length_m > 0.0)) {
+    out.length_m = kDefaultFootprintDim_m;
+  }
+  if (!(std::isfinite(out.width_m) && out.width_m > 0.0)) {
+    out.width_m = kDefaultFootprintDim_m;
+  }
+  const auto fp_it = req.find("robot_footprint");
+  if (fp_it == req.end() || fp_it->is_null()) return true;
+  if (!fp_it->is_object()) {
+    error_out = "robot_footprint must be an object";
+    return false;
+  }
+  const json& fp = *fp_it;
+  auto opt_pos = [&](const char* key, double& dst) -> bool {
+    const auto it = fp.find(key);
+    if (it == fp.end() || it->is_null()) return true;
+    if (!it->is_number()) {
+      error_out =
+          std::string("robot_footprint.") + key + " must be a finite number";
+      return false;
+    }
+    const double v = it->get<double>();
+    if (!(std::isfinite(v) && v > 0.0)) {
+      error_out = std::string("robot_footprint.") + key +
+                  " must be finite and positive";
+      return false;
+    }
+    dst = v;
+    return true;
+  };
+  return opt_pos("length_m", out.length_m) && opt_pos("width_m", out.width_m);
+}
+
+double OrientedBoxCircleClearanceM(double robot_x_m, double robot_y_m,
+                                   double heading_rad, double length_m,
+                                   double width_m, double obs_x_m,
+                                   double obs_y_m,
+                                   double obs_radius_m) noexcept {
+  const double dx = obs_x_m - robot_x_m;
+  const double dy = obs_y_m - robot_y_m;
+  const double c = std::cos(heading_rad);
+  const double s = std::sin(heading_rad);
+  // Rotate obstacle center into robot body frame (+X forward, +Y left).
+  const double local_x = c * dx + s * dy;
+  const double local_y = -s * dx + c * dy;
+  const double half_l =
+      (std::isfinite(length_m) && length_m > 0.0) ? (0.5 * length_m) : 0.0;
+  const double half_w =
+      (std::isfinite(width_m) && width_m > 0.0) ? (0.5 * width_m) : 0.0;
+  const double qx = std::abs(local_x) - half_l;
+  const double qy = std::abs(local_y) - half_w;
+  const double outside_dist = std::hypot(std::max(qx, 0.0), std::max(qy, 0.0));
+  const double inside_dist = std::min(std::max(qx, qy), 0.0);
+  const double radius_m =
+      (std::isfinite(obs_radius_m) && obs_radius_m > 0.0) ? obs_radius_m : 0.0;
+  return (outside_dist + inside_dist) - radius_m;
+}
+
+void EvaluateFootprintObstacles(const SpatialPath& path,
+                                const RobotFootprint& footprint,
+                                SpatialPathEvaluation& eval) {
+  const std::span<const SpatialObstacle> obstacles = path.obstacles();
+  const std::span<const SpatialSample> samples = path.samples();
+  const double length_m =
+      (std::isfinite(footprint.length_m) && footprint.length_m > 0.0)
+          ? footprint.length_m
+          : kDefaultFootprintDim_m;
+  const double width_m =
+      (std::isfinite(footprint.width_m) && footprint.width_m > 0.0)
+          ? footprint.width_m
+          : kDefaultFootprintDim_m;
+  eval.obstacles.clear();
+  eval.obstacles.reserve(obstacles.size());
+  for (std::size_t oi = 0; oi < obstacles.size(); ++oi) {
+    const SpatialObstacle& obs = obstacles[oi];
+    double min_clear_m = std::numeric_limits<double>::infinity();
+    for (const SpatialSample& rk : samples) {
+      const double clear_m =
+          OrientedBoxCircleClearanceM(rk.x_m, rk.y_m, rk.heading_rad, length_m,
+                                      width_m, obs.x_m, obs.y_m, obs.radius_m);
+      min_clear_m = std::min(min_clear_m, clear_m);
+    }
+    if (!std::isfinite(min_clear_m)) min_clear_m = 0.0;
+    eval.obstacles.push_back(
+        {obs.name.empty() ? ("obstacle_" + std::to_string(oi)) : obs.name,
+         min_clear_m, min_clear_m < 0.0});
+  }
+}
+
 double EffectiveAutonomousBudgetS(double configured_s) noexcept {
   return (std::isfinite(configured_s) && configured_s > 0.0 &&
           configured_s <= kMaxAutonomousPeriodS)
@@ -287,6 +391,7 @@ double EffectiveAutonomousBudgetS(double configured_s) noexcept {
 
 void AppendPathEvalWarnings(const SpatialPath& path,
                             const SpatialPathEvaluation& eval,
+                            const RobotFootprint& footprint,
                             std::optional<std::size_t> step_index,
                             bool include_budget_warning,
                             double autonomous_period_s, json& out_warnings) {
@@ -303,7 +408,8 @@ void AppendPathEvalWarnings(const SpatialPath& path,
   for (std::size_t oi = 0; oi < eval.obstacles.size(); ++oi) {
     const auto& o = eval.obstacles[oi];
     if (o.collided) {
-      push_warn("obstacle_collision", FindObstacleCollisionArcLength(path, oi),
+      push_warn("obstacle_collision",
+                FindObstacleCollisionArcLength(path, oi, footprint),
                 "Obstacle \"" + o.name + "\" collided (clearance " +
                     FormatFixed(o.min_clearance_m, 2) + " m)");
     }
@@ -456,12 +562,19 @@ Response EvaluatePathRequest(const WorkspaceState& state,
     return JsonResponse(kHttpStatusOk, {{"ok", false}, {"error", err}});
   }
 
+  RobotFootprint footprint;
+  if (!ApplyFootprintOverride(state.robot_footprint, req, footprint, err)) {
+    return JsonResponse(kHttpStatusOk, {{"ok", false}, {"error", err}});
+  }
+
   try {
     SpatialPath path = SpatialPath::FromSpec(parsed.spec);
     if (alliance == "red") path = path.flipped(flip, state.field);
 
-    // EvaluateSpatialPath includes stop dwells directly in duration_s and t_s.
-    const SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
+    // EvaluateSpatialPath includes stop dwells directly in duration_s and t_s;
+    // recompute obstacle clearances against the oriented rectangular footprint.
+    SpatialPathEvaluation eval = EvaluateSpatialPath(path, model);
+    EvaluateFootprintObstacles(path, footprint, eval);
 
     json jmarkers = json::array();
     for (const auto& m : eval.markers) {
@@ -485,7 +598,7 @@ Response EvaluatePathRequest(const WorkspaceState& state,
     }
 
     json jwarnings = json::array();
-    AppendPathEvalWarnings(path, eval, /*step_index=*/std::nullopt,
+    AppendPathEvalWarnings(path, eval, footprint, /*step_index=*/std::nullopt,
                            /*include_budget_warning=*/true,
                            state.autonomous_period_s, jwarnings);
     if (state.auto_max_linear_mps &&
@@ -533,6 +646,11 @@ Response EvaluatePathRequest(const WorkspaceState& state,
                  {"max_actual_speed_mps", eval.max_actual_speed_mps},
                  {"max_wheel_grip", eval.max_wheel_grip},
                  {"clamped_samples", eval.clamped_samples},
+             }},
+            {"robot_footprint",
+             {
+                 {"length_m", footprint.length_m},
+                 {"width_m", footprint.width_m},
              }},
             {"solver_source", "cpp"},
         });

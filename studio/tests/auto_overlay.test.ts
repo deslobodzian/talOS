@@ -397,6 +397,132 @@ test('AutoOverlayStore stageAtStartPose teleports (alliance-flipped), waits for 
   assert.equal(store.getSnapshot().feedbackError, '');
 });
 
+// REQ-DEV-05, REQ-SAFE-35, REQ-SAFE-49: even when the cached poll still shows
+// phase 'IDLE' right after disabling, stageAtStartPose must probe live /api/auto
+// after POST /api/sim/reset_pose so a live HOLD settles to IDLE before
+// POST /api/auto/select fires (and return on the first probe when already IDLE).
+test('AutoOverlayStore stageAtStartPose probes live /api/auto even when cached phase is stale IDLE', async () => {
+  const calls: Array<{url: string; method: string; body: unknown}> = [];
+  let postResetProbes = 0;
+  let livePhase = 'IDLE';
+  let phaseAtSelect = '';
+
+  const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({url, method, body});
+
+    if (url.endsWith('/api/auto') && method === 'GET') {
+      if (calls.some(c => c.url.endsWith('/api/sim/reset_pose'))) {
+        postResetProbes++;
+        // First live probe still reports HOLD; second settles to IDLE.
+        livePhase = postResetProbes === 1 ? 'HOLD' : 'IDLE';
+      }
+      return jsonResponse(makeEnrichedPayload({phase: livePhase}));
+    }
+    if (url.endsWith('/api/sim/ds') && method === 'GET') {
+      return jsonResponse({
+        simulation: true,
+        sim_ds_enabled: true,
+        port_ready: true,
+        reset_pose_available: true,
+        last_sequence: 1,
+        last_sent_age_ms: 5
+      });
+    }
+    if (url.endsWith('/api/sim/reset_pose') && method === 'POST') {
+      return jsonResponse({
+        ok: true,
+        reset_nonce: 11,
+        sequence: 12,
+        port: 40000,
+        pose: body
+      });
+    }
+    if (url.endsWith('/api/auto/select') && method === 'POST') {
+      phaseAtSelect = livePhase;
+      return jsonResponse({
+        ok: true,
+        requested_index: (body as {routine_index: number}).routine_index,
+        request_id: 4,
+        seed_pose: (body as {seed_pose: boolean}).seed_pose,
+        disabled_gate: makeGate()
+      });
+    }
+    return jsonResponse({ok: false, error: 'not found'}, 404);
+  };
+
+  let sleepCalls = 0;
+  const store = new AutoOverlayStore(
+      'http://127.0.0.1:5800', fakeFetch, 500, async () => { sleepCalls++; });
+  await store.refresh();
+
+  // Cached snapshot is stale IDLE (before poll could observe HOLD).
+  assert.equal(store.getSnapshot().data?.phase, 'IDLE');
+  const routine = activeRoutineFromOverlay(store.getSnapshot()) as EnrichedAutoRoutine;
+
+  const ok = await store.stageAtStartPose(routine, 'Blue');
+  assert.equal(ok, true);
+
+  const resetIdx = calls.findIndex(c => c.url.endsWith('/api/sim/reset_pose'));
+  const selectIdx = calls.findIndex(c => c.url.endsWith('/api/auto/select'));
+  assert.ok(resetIdx >= 0 && selectIdx > resetIdx);
+
+  const probesBetween = calls
+      .slice(resetIdx + 1, selectIdx)
+      .filter(c => c.url.endsWith('/api/auto') && c.method === 'GET');
+  assert.equal(probesBetween.length, 2, 'must probe past live HOLD until IDLE');
+  assert.equal(phaseAtSelect, 'IDLE', 'auto/select must only fire after live phase settles to IDLE');
+  assert.ok(sleepCalls >= 2, 'must wait while live phase is HOLD');
+
+  // Fast path: when live /api/auto is already IDLE, return on the first probe.
+  calls.length = 0;
+  sleepCalls = 0;
+  const fastFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({url, method, body});
+    if (url.endsWith('/api/auto') && method === 'GET') {
+      return jsonResponse(makeEnrichedPayload({phase: 'IDLE'}));
+    }
+    if (url.endsWith('/api/sim/ds') && method === 'GET') {
+      return jsonResponse({
+        simulation: true,
+        sim_ds_enabled: true,
+        port_ready: true,
+        reset_pose_available: true,
+        last_sequence: 2,
+        last_sent_age_ms: 5
+      });
+    }
+    if (url.endsWith('/api/sim/reset_pose') && method === 'POST') {
+      return jsonResponse({ok: true, reset_nonce: 12, sequence: 13, port: 40000, pose: body});
+    }
+    if (url.endsWith('/api/auto/select') && method === 'POST') {
+      return jsonResponse({
+        ok: true,
+        requested_index: (body as {routine_index: number}).routine_index,
+        request_id: 5,
+        seed_pose: (body as {seed_pose: boolean}).seed_pose,
+        disabled_gate: makeGate()
+      });
+    }
+    return jsonResponse({}, 404);
+  };
+  const fastStore = new AutoOverlayStore(
+      'http://127.0.0.1:5800', fastFetch, 500, async () => { sleepCalls++; });
+  await fastStore.refresh();
+  calls.length = 0;
+  sleepCalls = 0;
+  assert.equal(await fastStore.stageAtStartPose(routine, 'Blue'), true);
+  const fastResetIdx = calls.findIndex(c => c.url.endsWith('/api/sim/reset_pose'));
+  const fastSelectIdx = calls.findIndex(c => c.url.endsWith('/api/auto/select'));
+  const fastProbes = calls
+      .slice(fastResetIdx + 1, fastSelectIdx)
+      .filter(c => c.url.endsWith('/api/auto') && c.method === 'GET');
+  assert.equal(fastProbes.length, 1, 'already-IDLE fast path must return on the first probe');
+});
+
 test('AutoOverlayStore handles 409 enabled refusal and selectAndMaybeStage gating cleanly', async () => {
   const calls: string[] = [];
   let resetStatus = 409;
