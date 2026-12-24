@@ -41,11 +41,18 @@ cc_library(
 )
 
 cc_library(
+    name = "can_fd_setup",
+    hdrs = ["can_fd_setup.h"],
+    visibility = ["//talOS/systemcore:__pkg__"],
+)
+
+cc_library(
     name = "hal_backend",
     srcs = select({
         ":is_systemcore": [
             "phoenix_backend.cc",
             "phoenix_backend.h",
+            "phoenix_can_fd.h",
             "phoenix_config.h",
             "phoenix_controls.h",
             "systemcore_hal_backend.cc",
@@ -55,6 +62,7 @@ cc_library(
     visibility = ["//talOS/systemcore:__pkg__"],
     deps = [
         ":can_budget",
+        ":can_fd_setup",
         ":ds_adapter",
         ":hal_interface",
         "//talOS/hardware:codecs",
@@ -130,6 +138,16 @@ cc_test(
     srcs = ["can_budget_test.cc"],
     deps = [
         ":can_budget",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "can_fd_setup_test",
+    size = "small",
+    srcs = ["can_fd_setup_test.cc"],
+    deps = [
+        ":can_fd_setup",
         "@googletest//:gtest_main",
     ],
 )

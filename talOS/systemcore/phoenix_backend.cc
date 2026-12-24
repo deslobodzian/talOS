@@ -17,6 +17,7 @@
 #include "talOS/hardware/feedback.h"
 #include "talOS/hardware/gate.h"
 #include "talOS/systemcore/ds_adapter.h"
+#include "talOS/systemcore/phoenix_can_fd.h"
 #include "talOS/systemcore/phoenix_config.h"
 #include "talOS/systemcore/phoenix_controls.h"
 
@@ -132,30 +133,12 @@ bool RealSystemCoreBackend::Configure(const hw::Config& c) {
   // construction (and after HAL_Initialize()). Fail closed if switching fails
   // so hardware never silently runs on a mismatched CAN bitrate.
   if (can_s2_fd_enabled_ && !can_s2_fd_applied_) {
-    const auto fd_status = ph::CANBus::SetSystemcoreCANSpeed(
-        wpi::CANPort::CAN_S2, ph::CANSpeed::CANFD_CTRE);
-    if (!fd_status.IsOK()) {
-      hw::ConfigError err;
-      err.device_name = "can_s2";
-      err.bus = "can_s2";
-      err.can_id = -1;
-      err.operation = "set_systemcore_can_speed";
-      err.vendor_status = static_cast<int>(fd_status);
-      err.message = fd_status.GetName();
-      last_error_ = err;
-      std::fprintf(
-          stderr,
-          "systemcore_node: [phoenix] failed to enable CTRE CAN FD on can_s2 "
-          "(%s) — ensure ctre-canfd IPK is installed\n",
-          fd_status.GetName());
+    hw::ConfigError fd_error;
+    if (!phoenix_detail::EnableSystemCoreCanS2CtreFd(&fd_error)) {
+      last_error_ = std::move(fd_error);
       return false;
     }
     can_s2_fd_applied_ = true;
-    const bool is_fd = ph::CANBus{wpi::CANPort::CAN_S2}.IsNetworkFD();
-    std::fprintf(stderr,
-                 "systemcore_node: [phoenix] enabled CTRE CAN FD on can_s2 "
-                 "(is_fd=%d)\n",
-                 is_fd ? 1 : 0);
   }
   if (can_s2_fd_enabled_) {
     const auto uses_s2 = [](std::string_view bus) {

@@ -602,7 +602,7 @@ for parent, dirs, files in os.walk(root, onerror=lambda e: sys.exit(str(e))):
   # still starting dies of it, failing the session and the unit.
   local unit="[Unit]
 Description=talOS robot bundle
-After=network-online.target
+After=network-online.target limelight_canbusprocess.service limelight_canbusconfig.service
 Wants=network-online.target
 StartLimitIntervalSec=0
 

@@ -356,6 +356,12 @@ esac
                 self.assertEqual(
                     stat.S_IMODE(os.stat(unit_path).st_mode), 0o644
                 )
+                with open(unit_path, encoding="utf-8") as f:
+                    unit_text = f.read()
+                self.assertIn(
+                    "After=network-online.target limelight_canbusprocess.service limelight_canbusconfig.service",
+                    unit_text,
+                )
                 with open(sudo_log, encoding="utf-8") as f:
                     log = f.read()
                 self.assertIn(
