@@ -219,7 +219,8 @@ void Autonomous::update() {
     shooter_intake_lane_.release();
   }
 
-  state_pub_.send(::autonomous::AutonomousState{res.phase, res.routine_index});
+  state_pub_.send(::autonomous::AutonomousState{res.phase, res.routine_index,
+                                                res.step_index});
   status_pub_.send(::autonomous::AutonomousStatus{res.start_pose_mismatch});
 }
 

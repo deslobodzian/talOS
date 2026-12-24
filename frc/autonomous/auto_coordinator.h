@@ -114,6 +114,8 @@ struct AutoStepResult {
   DriveCommand drive{};
   ::autonomous::Phase phase = ::autonomous::Phase::INHIBITED;
   std::uint8_t routine_index = 0;
+  // AutonomousState::step_index.
+  std::uint16_t step_index = 0;
   bool start_pose_mismatch = false;
 };
 

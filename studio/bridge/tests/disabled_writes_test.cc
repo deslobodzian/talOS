@@ -536,7 +536,7 @@ TEST(DisabledWritesManagerTest, OptInValidationStatusPatchAndSaveLifecycle) {
   // Feed fresh configured disabled HW + connected disabled DS + Auto state.
   mgr.ObserveHardwareState(MakeHwState(true, false), kBaseTimeNs);
   mgr.ObserveDriverStation(MakeDsState(true, false), kBaseTimeNs);
-  ::autonomous::AutonomousState auto_state(::autonomous::Phase::IDLE, 1);
+  ::autonomous::AutonomousState auto_state(::autonomous::Phase::IDLE, 1, 0);
   mgr.ObserveAutonomousState(auto_state, kBaseTimeNs);
 
   const json auto_doc = json::parse(mgr.HandleGetAuto(kBaseTimeNs + 1000).body);
@@ -1316,7 +1316,8 @@ default_routine = "DoNothing"
               WriteResult::SUCCESS);
 
     const ::autonomous::AutonomousState state(::autonomous::Phase::DRIVE,
-                                              /*_routine_index=*/1);
+                                              /*_routine_index=*/1,
+                                              /*_step_index=*/0);
     ASSERT_EQ(
         auto_state_pub.write(std::as_bytes(std::span{&state, 1}), kBaseTimeNs),
         WriteResult::SUCCESS);

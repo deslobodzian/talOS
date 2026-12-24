@@ -891,6 +891,7 @@ AutoStepResult AutoCoordinator::StepRoutine(
       .drive = out.drive,
       .phase = phase_,
       .routine_index = session_.reported_routine(Armed()),
+      .step_index = static_cast<std::uint16_t>(action_),
       .start_pose_mismatch = start_pose_mismatch_,
   };
 }
@@ -912,6 +913,7 @@ AutoStepResult AutoCoordinator::StopResult() noexcept {
       .drive = {},
       .phase = phase_,
       .routine_index = session_.reported_routine(Armed()),
+      .step_index = static_cast<std::uint16_t>(action_),
       .start_pose_mismatch = start_pose_mismatch_,
   };
 }

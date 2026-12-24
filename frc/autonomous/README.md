@@ -43,7 +43,8 @@ class Autonomous {
     } else {
       drive_.release();
     }
-    state_.send(autonomous::AutonomousState{res.phase, res.routine_index});
+    state_.send(autonomous::AutonomousState{
+        res.phase, res.routine_index, res.step_index});
     status_.send(autonomous::AutonomousStatus{res.start_pose_mismatch});
   }
 };

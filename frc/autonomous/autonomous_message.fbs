@@ -24,6 +24,9 @@ struct AutonomousState {
   phase:Phase;
   // Index in autonomous.toml's routines: selected while disabled, latched in auto.
   routine_index:ubyte;
+  // Index in that routine's steps of the step running now; the step count once
+  // the routine has finished.
+  step_index:ushort;
 }
 
 // Published every update on /autonomous/status. Alerts follow NAMING.md:

@@ -687,8 +687,8 @@ struct TestAutoNode {
     flushed_active = last_result.active;
     flushed_cmd_active = last_result.active && staged_cmd_active;
     flushed_cmd_rps = flushed_cmd_active ? staged_cmd_rps : 0.0;
-    state_pub.send(::autonomous::AutonomousState{last_result.phase,
-                                                 last_result.routine_index});
+    state_pub.send(::autonomous::AutonomousState{
+        last_result.phase, last_result.routine_index, last_result.step_index});
     status_pub.send(
         ::autonomous::AutonomousStatus{last_result.start_pose_mismatch});
   }
@@ -1083,6 +1083,10 @@ steps = [
     ASSERT_TRUE(saved.has_value());
     EXPECT_EQ(saved->armed, 1u);
     EXPECT_EQ(saved->action, 1u);
+    // the published step is the one running, for Studio's list.
+    EXPECT_EQ(sim1.latest<::autonomous::AutonomousState>("/autonomous/state")
+                  ->step_index(),
+              1u);
     EXPECT_EQ(saved->match_number, 7u);
     EXPECT_GE(saved->user_elapsed_ns, 140'000'000LL);
   }

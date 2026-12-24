@@ -158,7 +158,7 @@ RoutineProgress MakeSampleProgress(std::uint32_t action_index,
 // ---------------------------------------------------------------------------
 
 TEST(AutonomousMessages, WireLayoutAndTopicsMatchContract) {
-  static_assert(sizeof(::autonomous::AutonomousState) == 2);
+  static_assert(sizeof(::autonomous::AutonomousState) == 4);
   static_assert(sizeof(::autonomous::AutonomousStatus) == 1);
 
   EXPECT_STREQ(::autonomous::topics::kState, "/autonomous/state");
@@ -174,9 +174,10 @@ TEST(AutonomousMessages, WireLayoutAndTopicsMatchContract) {
   EXPECT_EQ(static_cast<std::uint8_t>(::autonomous::Phase::RUNNING), 7u);
   EXPECT_EQ(static_cast<std::uint8_t>(::autonomous::Phase::WAIT), 8u);
 
-  const ::autonomous::AutonomousState state(::autonomous::Phase::DRIVE, 3);
+  const ::autonomous::AutonomousState state(::autonomous::Phase::DRIVE, 3, 300);
   EXPECT_EQ(state.phase(), ::autonomous::Phase::DRIVE);
   EXPECT_EQ(state.routine_index(), 3u);
+  EXPECT_EQ(state.step_index(), 300u);
 
   const ::autonomous::AutonomousStatus status(true);
   EXPECT_TRUE(status.alert_warning_start_pose_mismatch());

@@ -147,7 +147,7 @@ int main() {
         iss >> routine_index >> phase_int;
         const ::autonomous::AutonomousState msg(
             static_cast<::autonomous::Phase>(phase_int),
-            static_cast<std::uint8_t>(routine_index));
+            static_cast<std::uint8_t>(routine_index), /*_step_index=*/0);
         std::cout << (WriteMsg(auto_state_pub, msg) ? "ok\n" : "err\n")
                   << std::flush;
       } else if (cmd == "tuning_status") {
