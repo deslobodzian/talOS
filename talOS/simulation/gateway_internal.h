@@ -28,6 +28,7 @@ struct GatewayArgs {
   std::vector<driver_station::SchedulePhase> phases;
   std::vector<driver_station::JoystickEvent> joysticks;
   std::vector<FaultEvent> faults;
+  std::vector<PushEvent> pushes;
   driver_station::Alliance alliance{driver_station::Alliance::kBlue};
   uint64_t session_id{0};
   // Where a harness writes the node-clock time the schedules count from;

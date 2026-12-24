@@ -26,6 +26,25 @@ TEST(Schedules, RejectsMalformedFaultsRatherThanSilentlySkippingThem) {
   }
 }
 
+// REQ-DEV-53: a mistyped push must be refused, not run as a different load.
+TEST(Schedules, RejectsMalformedPushes) {
+  for (const auto* spec : {"", "1:2:100:0", "1:2:100:0:0:0", "2:2:100:0:0",
+                           "-1:2:100:0:0", "1:2:nan:0:0", "1:2:inf:0:0",
+                           "1:2:100::0", "1:2:2500:2500:0", "1:2:0:0:-3001"}) {
+    EXPECT_THROW(ParsePushes(spec), std::invalid_argument) << spec;
+  }
+}
+
+// REQ-DEV-53: a push acts on [start, end), and overlapping pushes add.
+TEST(Schedules, PushesAddWhileActive) {
+  const auto pushes = ParsePushes("1:3:100:-50:5|2:4:20:0:0");
+  EXPECT_EQ(PushAt(pushes, 0.999), PlanarWrench{});
+  EXPECT_EQ(PushAt(pushes, 1.0), (PlanarWrench{100, -50, 5}));
+  EXPECT_EQ(PushAt(pushes, 2.0), (PlanarWrench{120, -50, 5}));
+  EXPECT_EQ(PushAt(pushes, 3.0), (PlanarWrench{20, 0, 0}));
+  EXPECT_EQ(PushAt(pushes, 4.0), PlanarWrench{});
+}
+
 TEST(Schedules, FaultIntervalsUseExistingHooksAndRestoreOnTheirEnd) {
   talos::hardware::Config config;
   config.motors.push_back({.id = 1, .name = "drive", .can_id = 1});

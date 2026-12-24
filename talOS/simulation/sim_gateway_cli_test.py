@@ -53,6 +53,11 @@ REFUSED = (
      "--sim-ds-port"),
     (("--describe", "--sim-ds-port-file"), "--sim-ds-port-file"),
     (("--describe", "--sim-ds-port-file", ""), "--sim-ds-port-file"),
+    (("--describe", "--push-schedule"), "--push-schedule"),
+    (("--describe", "--push-schedule", "1:2:300"), "--push-schedule"),
+    (("--describe", "--push-schedule", "2:1:300:0:0"), "--push-schedule"),
+    (("--describe", "--push-schedule", "1:2:nan:0:0"), "--push-schedule"),
+    (("--describe", "--push-schedule", "1:2:3001:0:0"), "--push-schedule"),
     (("--describe", "--bogus"), "--bogus"),
     (("--describe", "--schedule-start-file", ""), "--schedule-start-file"),
     # Without a config the gateway would stamp config_id 0, which every
@@ -251,6 +256,9 @@ class SimGatewayCliTest(unittest.TestCase):
                   "--cg-offset-m", "0.01,0,0"), "--cg-offset-m"),
                 (("--physics", "--config", str(plain_cfg),
                   "--cg-offset-m", "0,-0.01,0"), "--cg-offset-m"),
+                # The analytic plant has no body to push.
+                (("--physics", "--config", str(plain_cfg),
+                  "--push-schedule", "1:2:300:0:0"), "--push-schedule"),
                 (("--physics", "--config", str(plain_cfg),
                   "--mass-scale", "1.2"), "--mass-scale"),
                 (("--physics", "--config", str(plain_cfg),

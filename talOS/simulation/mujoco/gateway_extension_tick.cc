@@ -145,7 +145,9 @@ void MujocoGatewayExtension::BeforeTick(const TickInput& tick) {
         "MujocoGatewayExtension::BeforeTick called reentrantly");
   }
   internal::ScopedHook guard(in_hook_);
-  if (plant_ != nullptr) plant_->SetMatchInput(MatchInputOf(tick));
+  if (plant_ == nullptr) return;
+  plant_->SetMatchInput(MatchInputOf(tick));
+  plant_->SetPush(tick.push);
 }
 
 void MujocoGatewayExtension::Stamp(FmsStamp& fms) {

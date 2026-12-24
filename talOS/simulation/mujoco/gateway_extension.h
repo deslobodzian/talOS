@@ -136,6 +136,7 @@ class MujocoGatewayExtension final : public GatewayExtension {
   // invalid bounds, std::logic_error if called after Configure.
   void SetPerturbations(
       const hardware::sim::PlantPerturbations& perturbations) override;
+  bool SupportsPush() const override { return true; }
   // Path for exporting the bounded (<= kMaxSimSceneBytes) static scene JSON
   // once at Configure (REQ-DEV-56). Throws std::invalid_argument if empty or
   // containing NUL, std::logic_error if called after Configure.

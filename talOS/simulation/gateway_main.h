@@ -12,6 +12,7 @@
 #include "talOS/events/manifest.h"
 #include "talOS/events/time.h"
 #include "talOS/hardware/sim_physics.h"
+#include "talOS/simulation/schedules.h"
 
 // The lightweight simulator's program (README.md): flag parsing, --describe,
 // the robot config applied to the physics backend, the UDP endpoint, the
@@ -29,6 +30,8 @@ struct TickInput {
   // it goes out in this tick's packet if one is due, stamped then with its
   // mode generation (driver_station::Sampler). Valid during the call.
   const driver_station::DriverStationData* driver_station{};
+  // --push-schedule's load on the chassis this tick, zero while none is due.
+  PlanarWrench push;
 };
 
 // The FMS fields a Driver Station packet carries that only an extension sets.
@@ -66,6 +69,9 @@ class GatewayExtension {
   // perturbation flags were supplied). Throw: exit 1.
   virtual void SetPerturbations(
       const hardware::sim::PlantPerturbations& /*perturbations*/) {}
+  // Whether BeforeTick applies TickInput::push. The gateway refuses
+  // --push-schedule otherwise, so a push is never silently ignored.
+  virtual bool SupportsPush() const { return false; }
   // Output path from `--sim-scene-out` for exporting a scene descriptor JSON
   // (REQ-DEV-56). Called before Configure only when `--sim-scene-out` is set.
   // Throw: exit 1.

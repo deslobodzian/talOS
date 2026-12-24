@@ -44,6 +44,7 @@ constexpr const char* kUsage =
     "[--mode-schedule mode:seconds,...] [--alliance blue|red] "
     "[--joystick-schedule 'time:axes=...;buttons=MASK;pov=DEG|...'] "
     "[--fault-schedule 'start:end:kind:target[:volts]|...'] "
+    "[--push-schedule 'start:end:fx_n:fy_n:torque_nm|...'] "
     "[--schedule-start-file PATH] [--gamepad none|auto|PATH] "
     "[--sim-ds-port PORT] [--sim-ds-port-file PATH] [--port N] "
     "[--remote-port N] [--session-id N]";
@@ -259,6 +260,9 @@ GatewayArgs ParseGatewayArgs(int argc, char** argv,
     } else if (arg == "--fault-schedule") {
       physics_options = true;
       args.faults = parse_schedule(i, "--fault-schedule", ParseFaults);
+    } else if (arg == "--push-schedule") {
+      physics_options = true;
+      args.pushes = parse_schedule(i, "--push-schedule", ParsePushes);
     } else if (arg == "--alliance") {
       const std::string value = require_value(i, "--alliance");
       if (value == "blue") {
@@ -281,6 +285,11 @@ GatewayArgs ParseGatewayArgs(int argc, char** argv,
   if (physics_options && !args.physics) {
     throw std::invalid_argument(
         std::string{"physics options require --physics\n"} + kUsage);
+  }
+  if (!args.pushes.empty() &&
+      (extension == nullptr || !extension->SupportsPush())) {
+    throw std::invalid_argument(
+        "--push-schedule needs a rigid-body gateway (MuJoCo)");
   }
   if (args.port_flag != 0 && args.remote_port_flag != 0 &&
       args.port_flag == args.remote_port_flag) {

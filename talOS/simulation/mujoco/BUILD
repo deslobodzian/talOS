@@ -50,6 +50,7 @@ cc_library(
         ":world_rules_internal",
         "//talOS/hardware:codecs",
         "//talOS/hardware:sim_physics",
+        "//talOS/simulation:schedules",
         "@mujoco",
     ],
 )

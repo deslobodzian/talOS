@@ -419,12 +419,15 @@ bool MujocoPlant::Step(int steps,
       }
     }
     ApplyMotorControls(drives, step_kinematics_fresh_ && !before_mutated_qpos);
+    // Added only around the engine step, so world rules see their own loads.
+    ApplyPush();
     std::array<char, 512> engine_err{};
     const internal::AdaptiveStepResult step_result =
         internal::StepSubstepWithAdaptiveFallback(m, d, engine_err.data(),
                                                   engine_err.size());
     const bool used_cg_fallback = step_result.used_cg_fallback;
     const int active_iterations = step_result.active_iterations;
+    RemovePush();
     ClearMotorQfrcDeltas();
     step_kinematics_fresh_ = false;
     if (!step_result.ok) {
@@ -679,6 +682,7 @@ bool MujocoPlant::Reset(uint64_t seed) {
   health_ = PlantHealthMetrics{};
   step_kinematics_fresh_ = false;
   match_input_ = MatchInput{};
+  push_ = PlanarWrench{};
   bemf_qfrc_deltas_.clear();
 
   contact_filter_->Reset(*m);
@@ -763,6 +767,35 @@ bool MujocoPlant::Reset(uint64_t seed) {
                     hardware::Gateway::kMaxRotorRps;
   }
   return true;
+}
+
+void MujocoPlant::SetPush(const PlanarWrench& push) {
+  if (!std::isfinite(push.fx_n) || !std::isfinite(push.fy_n) ||
+      !std::isfinite(push.torque_nm)) {
+    Fail("non-finite push");
+    return;
+  }
+  push_ = push;
+}
+
+// Row layout of mjData::xfrc_applied: force xyz, then torque xyz, both in the
+// world frame at the body's centre of mass.
+constexpr int kLoadTorqueZ = 5;
+
+void MujocoPlant::ApplyPush() {
+  mjtNum* load = At(data_->xfrc_applied, 6, root_body_);
+  load_before_push_ = {load[0], load[1], load[kLoadTorqueZ]};
+  load[0] += push_.fx_n;
+  load[1] += push_.fy_n;
+  load[kLoadTorqueZ] += push_.torque_nm;
+}
+
+void MujocoPlant::RemovePush() {
+  // Restored, not subtracted: subtracting would leave rounding error behind.
+  mjtNum* load = At(data_->xfrc_applied, 6, root_body_);
+  load[0] = load_before_push_[0];
+  load[1] = load_before_push_[1];
+  load[kLoadTorqueZ] = load_before_push_[2];
 }
 
 void MujocoPlant::SetMatchInput(const MatchInput& input) {

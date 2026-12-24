@@ -60,6 +60,69 @@ struct FaultEvent {
   bool finished{false};
 };
 
+// External load on the chassis: a planar force through the robot's centre of
+// mass and a yaw torque, in the field frame (blue origin, +X toward red).
+struct PlanarWrench {
+  double fx_n{0.0};
+  double fy_n{0.0};
+  double torque_nm{0.0};
+
+  bool operator==(const PlanarWrench&) const = default;
+};
+
+// A push from another robot, held for start_s <= t < end_s.
+struct PushEvent {
+  double start_s{};
+  double end_s{};
+  PlanarWrench wrench;
+};
+
+// Above any force one FRC robot can put on another: two 68 kg robots pushing
+// at a tire friction coefficient of 1.5 make about 2 kN. Larger is a typo.
+inline constexpr double kMaxPushForceN = 3000.0;
+inline constexpr double kMaxPushTorqueNm = 3000.0;
+
+// Parses `start:end:fx_n:fy_n:torque_nm|...`. Pushes may overlap; they add.
+inline std::vector<PushEvent> ParsePushes(const std::string& spec) {
+  constexpr std::size_t kPushFields = 5;
+  std::vector<PushEvent> pushes;
+  for (const auto& entry : Split(spec, '|')) {
+    const auto fields = Split(entry, ':');
+    if (fields.size() != kPushFields) {
+      throw std::invalid_argument("push needs start:end:fx_n:fy_n:torque_nm");
+    }
+    const PushEvent push{
+        .start_s = Number(fields[0]),
+        .end_s = Number(fields[1]),
+        .wrench = {.fx_n = Number(fields[2]),
+                   .fy_n = Number(fields[3]),
+                   .torque_nm = Number(fields[4])},
+    };
+    if (push.start_s < 0 || push.end_s <= push.start_s) {
+      throw std::invalid_argument("push needs 0 <= start < end");
+    }
+    if (std::hypot(push.wrench.fx_n, push.wrench.fy_n) > kMaxPushForceN ||
+        std::abs(push.wrench.torque_nm) > kMaxPushTorqueNm) {
+      throw std::invalid_argument("push must be at most 3000 N and 3000 Nm");
+    }
+    pushes.push_back(push);
+  }
+  return pushes;
+}
+
+// The sum of the pushes active at elapsed_s.
+inline PlanarWrench PushAt(const std::vector<PushEvent>& pushes,
+                           double elapsed_s) {
+  PlanarWrench total;
+  for (const PushEvent& push : pushes) {
+    if (elapsed_s < push.start_s || elapsed_s >= push.end_s) continue;
+    total.fx_n += push.wrench.fx_n;
+    total.fy_n += push.wrench.fy_n;
+    total.torque_nm += push.wrench.torque_nm;
+  }
+  return total;
+}
+
 inline std::vector<FaultEvent> ParseFaults(const std::string& spec) {
   std::vector<FaultEvent> events;
   for (const auto& entry : Split(spec, '|')) {

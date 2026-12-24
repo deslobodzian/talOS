@@ -1422,5 +1422,43 @@ TEST(MujocoPlant, BodyHasAnyContactIgnoreTracksLifecycleAndAllocatesZero) {
   EXPECT_FALSE(observed_after);
 }
 
+// REQ-DEV-53: a push accelerates the robot by F/m and torque/J in the field
+// frame while it is set, and leaves no load behind once cleared.
+TEST(MujocoPlant, PushAcceleratesRobotUntilCleared) {
+  constexpr double kMassKg = 50.0;
+  constexpr double kYawInertiaKgM2 = 4.0;
+  constexpr double kForceXN = 200.0;
+  constexpr double kForceYN = -100.0;
+  constexpr double kTorqueNm = 8.0;
+  constexpr int kPushSteps = 40;
+  constexpr double kPushS = kPushSteps * kStepS;
+  constexpr double kTolerance = 1e-6;
+  PlantModel pose;
+  pose.start_yaw_rad = 1.0;  // the force must not turn with the robot
+  auto plant =
+      Make("push", RobotXml(R"(<body name="base" pos="0 0 5"><freejoint/>
+                      <inertial pos="0 0 0" mass="50" diaginertia="4 4 4"/>
+                    </body>)"),
+           {}, pose);
+  Bind(*plant, {});
+  plant->SetPush({kForceXN, kForceYN, kTorqueNm});
+  ASSERT_TRUE(plant->Step(kPushSteps, {})) << plant->failure();
+  const mjtNum* qvel = plant->data()->qvel;
+  EXPECT_NEAR(qvel[0], kForceXN / kMassKg * kPushS, kTolerance);
+  EXPECT_NEAR(qvel[1], kForceYN / kMassKg * kPushS, kTolerance);
+  EXPECT_NEAR(qvel[5], kTorqueNm / kYawInertiaKgM2 * kPushS, kTolerance);
+  for (int i = 0; i < 6 * plant->model()->nbody; ++i) {
+    EXPECT_EQ(plant->data()->xfrc_applied[i], 0.0) << i;
+  }
+
+  const double released_mps = qvel[0];
+  plant->SetPush({});
+  ASSERT_TRUE(plant->Step(kPushSteps, {})) << plant->failure();
+  EXPECT_NEAR(plant->data()->qvel[0], released_mps, kTolerance);
+
+  plant->SetPush({std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0});
+  EXPECT_FALSE(plant->Step(1, {}));
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

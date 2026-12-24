@@ -18,6 +18,7 @@
 
 #include "talOS/hardware/sim_plant.h"
 #include "talOS/simulation/mujoco/world_rules.h"
+#include "talOS/simulation/schedules.h"
 
 // MuJoCo's model and data (mujoco.h typedefs them as mjModel and mjData).
 struct mjModel_;
@@ -232,6 +233,9 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // Updates MatchInput for rules and calls WorldRules::ObserveMatch immediately
   // (permanently fails the plant on false return or exception).
   void SetMatchInput(const MatchInput& input);
+  // Load on the robot from now on (field frame, through its root body's centre
+  // of mass), until the next call or Reset. A non-finite one fails the plant.
+  void SetPush(const PlanarWrench& push);
 
  private:
   friend std::unique_ptr<MujocoPlant> MakePlant(
@@ -323,6 +327,8 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
                                  bool& non_leaf_qvel_changed);
   void ApplyMotorControls(std::span<const hardware::sim::PlantDrive> drives,
                           bool pos_kinematics_fresh);
+  void ApplyPush();
+  void RemovePush();
   void ClearMotorQfrcDeltas();
   // Brings positions, tendons, transmissions and (for a free root or swerve
   // wheels) body velocities up to the current qpos and qvel, then the rotors
@@ -377,6 +383,8 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   std::vector<double> qvel_snapshot_;
   bool step_kinematics_fresh_{false};
   MatchInput match_input_{};
+  PlanarWrench push_{};
+  std::array<double, 3> load_before_push_{};  // root body's fx, fy, torque z
   uint64_t steps_{};  // MuJoCo steps taken, the rules' step count
   bool in_hook_{false};
   bool failed_{false};

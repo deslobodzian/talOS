@@ -486,9 +486,11 @@ int Run(int argc, char** argv,
         if (start_ns && tick_time.nanos() >= *start_ns) {
           schedule_us = static_cast<uint64_t>(elapsed.count());
         }
-        extension->BeforeTick({.now_us = now,
-                               .schedule_us = schedule_us,
-                               .driver_station = &driver_station});
+        extension->BeforeTick(
+            {.now_us = now,
+             .schedule_us = schedule_us,
+             .driver_station = &driver_station,
+             .push = talos::simulation::PushAt(args.pushes, elapsed_s)});
       }
       if (!socket_open && now >= next_reopen_us) {
         const auto reopen_status = endpoint.Reopen();
