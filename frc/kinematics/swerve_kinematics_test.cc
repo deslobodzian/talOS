@@ -14,6 +14,7 @@
 #include <string>
 
 #include "frc/kinematics/geometry.h"
+#include "frc/kinematics/geometry_toml.h"
 #include "frc/kinematics/swerve.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 #include "talOS/configuration/config_parser.h"

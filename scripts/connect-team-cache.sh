@@ -11,19 +11,19 @@
 #     --role="roles/iap.tunnelResourceAccessor"
 #
 # Everyday developer/student usage (works in both talOS and dependent robot
-# repositories that import talos.bazelrc, e.g. 2027-robot):
+# repositories that import talos.bazelrc, e.g. robot-repo):
 #   PROJECT_ID=<your-gcp-project> scripts/connect-team-cache.sh
 #   # In another terminal:
 #   bazel test --config=team_cache --config=fast //...
 #   bazel build --config=team_cache --config=systemcore //main_processor:robot_bundle
 #
-# Warming the cache for a dependent robot repo (e.g. 2027-robot with talos/ as
-# a git submodule): Bazel gives the submodule canonical repo name `@@talos+`,
-# which differs from root `@@//` inside talOS itself. Run one CI build on
-# 2027-robot's `main` (via scripts/gcp-spot-run.sh --include-submodules
-# --cache-upload true) whenever you bump the talos/ submodule so every student
-# cloning 2027-robot gets 100% cache hits on @talos//..., @mujoco//...,
-# @tomlplusplus//..., and @googletest//... .
+# Warming the cache for a dependent robot repo (e.g. a season robot repo with
+# talos/ as a git submodule): Bazel gives the submodule canonical repo name
+# `@@talos+`, which differs from root `@@//` inside talOS itself. Run one CI
+# build on the robot repo's `main` (via scripts/gcp-spot-run.sh
+# --include-submodules --cache-upload true) whenever you bump the talos/
+# submodule so every student cloning the robot repo gets 100% cache hits on
+# @talos//..., @mujoco//..., @tomlplusplus//..., and @googletest//... .
 #
 # Flags:
 #   --port PORT      Local loopback port to bind (default: 9092)

@@ -25,7 +25,11 @@ cc_library(
 # Loads and validates [subsystems.<name>.geometry] into SwerveGeometry.
 cc_library(
     name = "swerve_geometry",
-    hdrs = ["geometry.h"],
+    srcs = ["geometry.cc"],
+    hdrs = [
+        "geometry.h",
+        "geometry_toml.h",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         ":swerve_kinematics",

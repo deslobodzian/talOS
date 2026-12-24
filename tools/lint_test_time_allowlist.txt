@@ -88,8 +88,8 @@ talOS/rtms/test.cc clock 2 fast: the host clock is the subject: two CLOCK_MONOTO
 talOS/simulation/bench_faults_test.py clock 1 perf: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 talOS/simulation/sim_gateway_test.py clock 6 integration: the simulator as a child process; deadlines on its UDP datagrams only bound a hang (TESTING.md §6); two node-clock reads bracket a gateway run to show its State and Driver Station stamps are Poller::now()
 talOS/telemetry/dashboard_layout.cc io 1 construction-only: ParseDashboardLayout reads the [studio] dashboard TOML file via std::ifstream during Telemetry construction, never in update()
-talOS/telemetry/node.h io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()
-talOS/telemetry/node.h random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
+talOS/telemetry/node.cc io 1 construction-only: ReportPages prints the channel/page budget to std::cerr once in Telemetry's constructor (and --describe-only), never in update()
+talOS/telemetry/node.cc random 1 construction-only: RandomStreamId generates a per-process stream_id via std::random_device once in Telemetry's constructor, never in update()
 tools/scaffold_sim_test.py clock 1 e2e: writes --schedule-start-file's time zero, read on the node clock (Poller::now) the real sim_gateway counts its schedules from (talOS/simulation/README.md)
 
 # Observed baseline, not reviewed exemptions. When the lint learned a

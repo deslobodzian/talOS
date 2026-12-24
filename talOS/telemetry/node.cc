@@ -6,10 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -742,6 +744,18 @@ void Telemetry::update() {
       });
   static_cast<void>(encoded);
   ++s.sequence;
+}
+
+std::uint64_t Telemetry::RandomStreamId() {
+  constexpr unsigned kHighWordShiftBits = 32;
+  std::random_device device;
+  const std::uint64_t id =
+      (static_cast<std::uint64_t>(device()) << kHighWordShiftBits) | device();
+  return id != 0 ? id : 1;
+}
+
+void Telemetry::ReportPages(std::string_view summary) {
+  if (!summary.empty()) std::cerr << summary;
 }
 
 }  // namespace talos::telemetry

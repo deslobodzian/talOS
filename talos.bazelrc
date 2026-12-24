@@ -34,21 +34,37 @@ build --incompatible_strict_action_env
 # Linux processwrapper-sandbox; prevent races writing __pycache__/*.pyc files.
 build --test_env=PYTHONDONTWRITEBYTECODE=1
 
-# MuJoCo's engine is C, as are the collision and file libraries it links (ccd,
-# qhull, miniz), and the -O3 below is C++ only (--cxxopt): without this they
-# compile with no -O at all, about three times slower per step. -O2 is what
-# `-c opt` gives them. Matched by source path under the external repository,
-# so no talOS source is touched. It applies under `-c dbg` and the sanitizer
-# configs too (it comes after their -O flags), so MuJoCo's C is never built
-# unoptimised. Matches both root-module (`+mujoco_ext+mujoco`, `ccd+`, ...)
-# and dependent-module (`talos++mujoco_ext+mujoco`, ...) canonical repo names.
-build --per_file_copt=external/(?:.*[+~])?(mujoco|ccd|qhull|miniz)[+]?/.*[.]c$@-O2
-# Build tools (flatc compiles 25+ unused language generators) and the unit-test
-# harness (GoogleTest) run for milliseconds per build; compiling them at -O0
-# cuts cold build CPU cost dramatically with zero robot runtime impact.
+# MuJoCo's physics stepping engine and convex collision detector (libccd) are C,
+# and the -O3 below is C++ only (--cxxopt): without this they compile with no -O
+# at all, about three times slower per step. -O2 is what `-c opt` gives them.
+# Matched by source path under the external repository, so no talOS source is
+# touched. Non-stepping model loaders, XML/URDF/mesh parsers, debug printers,
+# and unused UI/render code compile at -O0 for much faster cold builds with zero
+# effect on mj_step() physics speed. Matches both root-module
+# (`+mujoco_ext+mujoco`, `ccd+`, ...) and dependent-module
+# (`talos++mujoco_ext+mujoco`, ...) canonical repo names.
+build --per_file_copt=external/(?:.*[+~])?(mujoco|ccd)[+]?/.*[.]c$@-O2
+build --per_file_copt=external/(?:.*[+~])?mujoco[+]?/(plugin|src/(batch|render|ui|user|xml))/.*$@-O0,-U_FORTIFY_SOURCE
+build --per_file_copt=external/(?:.*[+~])?mujoco[+]?/src/engine/engine_(io|print|vis_.*)[.]c$@-O0,-U_FORTIFY_SOURCE
+build --per_file_copt=external/(?:.*[+~])?(lodepng|miniz|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@-O0,-U_FORTIFY_SOURCE
+# Build tools (flatc compiles 25+ unused language generators; descriptor_gen,
+# schema_hash, and resolve run for milliseconds per build) and the unit-test
+# harness (GoogleTest) compile at -O0 to cut cold build CPU cost and critical
+# path with zero robot runtime impact. TOML config parsing runs once at boot
+# (<1 ms), so toml_impl.cc stays at -O1 even under --config=release/systemcore.
 # -U_FORTIFY_SOURCE avoids glibc's "#warning _FORTIFY_SOURCE requires -O".
 build --host_per_file_copt=external/(?:.*[+~])?flatbuffers[+]?/.*[.]cpp$@-O0,-U_FORTIFY_SOURCE
+build --host_per_file_copt=(?:external/(?:.*[+~])?talos[+]?/)?(talOS/build/descriptor_gen|talOS/schema/schema_hash|talOS/configuration/resolve)[.]cc$@-O0,-U_FORTIFY_SOURCE
 build --per_file_copt=external/(?:.*[+~])?(flatbuffers|googletest)[+]?/.*[.](cc|cpp)$@-O0,-U_FORTIFY_SOURCE
+build --per_file_copt=external/(?:.*[+~])?tomlplusplus[+]?/.*[.]cc$@-O1
+# Unit test translation units (*_test.cc) expand heavy GoogleTest assertion
+# macros; compiling them at -O0 on default local/dev builds cuts full-repo test
+# build CPU by ~30% while production libraries stay optimized (-O1 default, -O3
+# on release/perf). Eigen-heavy math tests stay at -O1 (faster to compile and
+# run), and --config=perf / --config=opt / --config=asan / --config=tsan
+# override back to -O3 / -O1 below.
+build --per_file_copt=.*_test[.]cc$@-O0,-U_FORTIFY_SOURCE
+build --per_file_copt=(geometry|lie_property|mpcc_controller|se2_.*)_test[.]cc$@-O1
 
 # Default local/student builds use -O1 for fast C++23 compilation while keeping
 # Eigen, MPCC, and simulation tests fast (MuJoCo C stays at -O2 above).
@@ -78,6 +94,7 @@ build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 build:asan --copt=-fsanitize=address,undefined --linkopt=-fsanitize=address,undefined
 build:asan --copt=-fno-omit-frame-pointer --copt=-fno-sanitize-recover=undefined
 build:asan --copt=-O1 --cxxopt=-O1
+build:asan --per_file_copt=.*_test[.]cc$@-O1
 # No dependency exemptions: MuJoCo's two uninitialised flags, its zero-length
 # memcpy, and its non-atomic d->pstack read in mj_stackBytesAvailable are
 # patched portably via //third_party:mujoco.bzl (third_party/mujoco_*.patch)
@@ -85,6 +102,7 @@ build:asan --copt=-O1 --cxxopt=-O1
 test:asan --test_tag_filters=-no_asan,-perf
 build:tsan --copt=-fsanitize=thread --linkopt=-fsanitize=thread
 build:tsan --copt=-fno-omit-frame-pointer --copt=-O1 --cxxopt=-O1
+build:tsan --per_file_copt=.*_test[.]cc$@-O1
 test:tsan --test_tag_filters=-no_tsan,-perf
 
 # A deployable bundle: `bazel build --config=release <bundle>` stamps it, and
@@ -97,6 +115,7 @@ test:tsan --test_tag_filters=-no_tsan,-perf
 # runs in. Without one, the bundle records no revision.
 build:release --stamp --cxxopt=-O3
 build:opt --cxxopt=-O3
+build:opt --per_file_copt=.*_test[.]cc$@-O3
 
 # Test lanes (fast, heavy, integration, e2e, perf). A test's lane is its tag: `heavy`,
 # `integration`, `e2e` or `perf` (talos_sim_test tags its test `e2e`); an
@@ -113,6 +132,7 @@ test:heavy --test_tag_filters=heavy
 test:integration --test_tag_filters=integration
 test:e2e --test_tag_filters=e2e
 build:perf --cxxopt=-O3
+build:perf --per_file_copt=.*_test[.]cc$@-O3
 test:perf --test_tag_filters=perf
 # Deterministic CI suites: exclude host-timing `perf` tests (run locally on a
 # quiet workstation/bench via `--config=perf` or `bazel test //...`). macOS CI

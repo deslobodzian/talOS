@@ -1,9 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <iostream>
 #include <memory>
-#include <random>
 #include <string_view>
 #include <vector>
 
@@ -56,19 +54,11 @@ class Telemetry {
 
   // Construction-only: per-process stream_id drawn once in Telemetry's
   // constructor, never in update().
-  static std::uint64_t RandomStreamId() {
-    constexpr unsigned kHighWordShiftBits = 32;
-    std::random_device device;
-    const std::uint64_t id =
-        (static_cast<std::uint64_t>(device()) << kHighWordShiftBits) | device();
-    return id != 0 ? id : 1;
-  }
+  static std::uint64_t RandomStreamId();
 
   // Construction-only: prints the formatted channel/page budget once in
   // Telemetry's constructor (and --describe-only), never in update().
-  static void ReportPages(std::string_view summary) {
-    if (!summary.empty()) std::cerr << summary;
-  }
+  static void ReportPages(std::string_view summary);
 
   struct Impl;
 
