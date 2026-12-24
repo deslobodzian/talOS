@@ -439,5 +439,72 @@ TEST(VirtualDsTest, ResetPoseDeduplicatesNonceAndPreservesDsState) {
   EXPECT_FALSE(receiver.IngestPacket(bad, 370'000));
 }
 
+// REQ-DEV-05, REQ-SAFE-35, REQ-CONTRACT-26: Without a mode schedule, a closed
+// receiver defaults to Teleop Enabled (headless), whereas an open Virtual-DS
+// receiver defaults fail-closed to Disabled (kDsAttached) both before any
+// packet arrives and after Release, while still honoring explicit schedules.
+TEST(VirtualDsTest,
+     OpenReceiverDefaultsDisabledWithoutScheduleAndHonorsExplicitSchedule) {
+  // 1. Closed receiver without schedule keeps headless Teleop Enabled default.
+  {
+    VirtualDsReceiver closed;
+    ASSERT_FALSE(closed.is_open());
+    ds::DriverStationData out{};
+    closed.ApplyTo(100'000, /*has_schedule=*/false, /*schedule_flags=*/0,
+                   ds::Alliance::kBlue, /*gamepad_connected_mask=*/0, out);
+    EXPECT_EQ(out.fms.flags, ds::kDsAttached | ds::kEnabled | ds::kTeleop);
+    EXPECT_EQ(out.fms.alliance, ds::Alliance::kBlue);
+    EXPECT_EQ(out.fms.station, 0U);
+  }
+
+  // 2. Open receiver without schedule boots Disabled and releases to Disabled.
+  VirtualDsReceiver open_receiver;
+  std::string error;
+  ASSERT_TRUE(open_receiver.Open(0, "", error)) << error;
+  ASSERT_TRUE(open_receiver.is_open());
+
+  ds::DriverStationData boot_zero{};
+  open_receiver.ApplyTo(100'000, /*has_schedule=*/false, /*schedule_flags=*/0,
+                        ds::Alliance::kRed, /*gamepad_connected_mask=*/0,
+                        boot_zero);
+  EXPECT_EQ(boot_zero.fms.flags, ds::kDsAttached);
+  EXPECT_FALSE(ds::GatewayEnabled(boot_zero.fms.flags));
+  EXPECT_EQ(boot_zero.fms.alliance, ds::Alliance::kRed);
+  EXPECT_EQ(boot_zero.fms.station, 0U);
+
+  // Explicit schedule is still honored while open and inactive.
+  ds::DriverStationData scheduled{};
+  open_receiver.ApplyTo(110'000, /*has_schedule=*/true,
+                        ds::kDsAttached | ds::kEnabled | ds::kAutonomous,
+                        ds::Alliance::kRed, /*gamepad_connected_mask=*/0,
+                        scheduled);
+  EXPECT_EQ(scheduled.fms.flags,
+            ds::kDsAttached | ds::kEnabled | ds::kAutonomous);
+
+  // Virtual-DS enables cleanly, then Release returns to Disabled.
+  ASSERT_TRUE(open_receiver.IngestPacket(MakeTeleopPacket(1), 200'000));
+  ds::DriverStationData active_out{};
+  open_receiver.ApplyTo(210'000, /*has_schedule=*/false, /*schedule_flags=*/0,
+                        ds::Alliance::kRed, /*gamepad_connected_mask=*/0,
+                        active_out);
+  EXPECT_EQ(active_out.fms.flags, ds::kDsAttached | ds::kEnabled | ds::kTeleop);
+
+  ds::VirtualDsPacket release{};
+  release.sequence = 2;
+  release.control_flags = ds::kVirtualDsControlRelease;
+  release.data.fms.flags = ds::kDsAttached;
+  ASSERT_TRUE(open_receiver.IngestPacket(release, 220'000));
+  EXPECT_FALSE(open_receiver.active());
+
+  ds::DriverStationData after_release{};
+  open_receiver.ApplyTo(230'000, /*has_schedule=*/false, /*schedule_flags=*/0,
+                        ds::Alliance::kRed, /*gamepad_connected_mask=*/0,
+                        after_release);
+  EXPECT_EQ(after_release.fms.flags, ds::kDsAttached);
+  EXPECT_FALSE(ds::GatewayEnabled(after_release.fms.flags));
+  EXPECT_EQ(after_release.fms.alliance, ds::Alliance::kRed);
+  EXPECT_EQ(after_release.fms.station, 0U);
+}
+
 }  // namespace
 }  // namespace talos::simulation

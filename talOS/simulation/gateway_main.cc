@@ -444,9 +444,16 @@ int Run(int argc, char** argv,
       gamepad.Poll(now);
       const uint8_t gamepad_mask = gamepad.ApplyTo(driver_station.joysticks);
       const bool has_schedule = !args.phases.empty();
+      // When Virtual-DS is open without an explicit --mode-schedule, boot
+      // Disabled (and return to Disabled on Release) so nodes that seed state
+      // while disabled (e.g. pose estimator, REQ-CONTRACT-26) observe a
+      // disabled tick before the operator enables (REQ-DEV-05, REQ-SAFE-35).
+      // Headless runs without Virtual-DS keep the Teleop Enabled default.
+      const uint32_t default_flags =
+          virtual_ds.is_open() ? ds::kDsAttached
+                               : (ds::kDsAttached | ds::kEnabled | ds::kTeleop);
       const uint32_t schedule_flags = ds::ShownFlags(
-          has_schedule ? args.phases[phase].flags
-                       : ds::kDsAttached | ds::kEnabled | ds::kTeleop);
+          has_schedule ? args.phases[phase].flags : default_flags);
       virtual_ds.Poll(now);
       virtual_ds.ApplyTo(now, has_schedule, schedule_flags, args.alliance,
                          gamepad_mask, driver_station);

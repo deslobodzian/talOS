@@ -81,8 +81,10 @@ class VirtualDsReceiver {
   // Applies Virtual-DS state, dead-man timeout, E-Stop latch, and native
   // gamepad joystick arbitration onto `ds_out`:
   // - Never active or released: applies `schedule_flags`/`schedule_alliance`
-  //   (or default Teleop Enabled when `!has_schedule && schedule_flags == 0`)
-  //   and leaves `ds_out.joysticks` untouched.
+  //   (when `!has_schedule && schedule_flags == 0`, defaults to Disabled
+  //   `kDsAttached` while `is_open()` so interactive Virtual-DS sessions boot
+  //   and release fail-closed, or Teleop Enabled when closed) and leaves
+  //   `ds_out.joysticks` untouched.
   // - Active and fresh (`now_us - last_rx_us <= kVirtualDsTimeoutUs`): owns
   //   `fms.flags` (with kDsAttached and E-Stop latch), `fms.alliance`,
   //   `fms.station`, and (if kVirtualDsControlOverrideJoysticks) non-gamepad

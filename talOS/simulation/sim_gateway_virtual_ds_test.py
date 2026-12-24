@@ -27,8 +27,20 @@ RTMS_WRITER_SEQ_OFFSET = 256
 ODOMETRY_SAMPLE_FORMAT = "<Qdddddd"
 
 VDS_MAGIC = 0x534456534F4C4154
+VDS_CTRL_RELEASE = 1 << 0
 VDS_CTRL_OVERRIDE_JOYSTICKS = 1 << 2
 VDS_CTRL_RESET_POSE = 1 << 3
+
+# talOS/driver_station/driver_station.h DsFlags and Alliance values.
+DS_FLAG_ATTACHED = 1 << 0
+DS_FLAG_ENABLED = 1 << 2
+DS_FLAG_TELEOP = 1 << 4
+DS_FLAGS_TELEOP_ENABLED = DS_FLAG_ATTACHED | DS_FLAG_ENABLED | DS_FLAG_TELEOP
+ALLIANCE_RED = 1
+ALLIANCE_BLUE = 2
+PRACTICE_MATCH_TYPE = 1
+RECV_TIMEOUT_S = 0.05
+MAX_RECV_POLLS = 200
 
 
 def binary():
@@ -368,6 +380,287 @@ class SimGatewayVirtualDsTest(unittest.TestCase):
                 self.assertTrue(saw_pose1, stdout + stderr)
                 self.assertTrue(saw_pose2, stdout + stderr)
                 self.assertTrue(saw_hb_preserved_match, stdout + stderr)
+
+    # REQ-DEV-05, REQ-SAFE-35, REQ-CONTRACT-26
+    def test_virtual_ds_without_mode_schedule_boots_disabled_and_releases_disabled(
+            self):
+        """With `--sim-ds-port-file` or `--sim-ds-port` and no `--mode-schedule`,
+        sim_gateway boots Disabled (`kDsAttached`, NOT `kEnabled`) with the
+        configured alliance before any Virtual-DS packet arrives, enables once
+        Virtual-DS takes control, and fails closed back to Disabled on Release."""
+        for mode in ("port_file", "port"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as vds_sender:
+                config = Path(tmp) / "robot.toml"
+                config.write_text(
+                    '[robot]\nname = "virtual_ds_boot_disabled_test"\n'
+                    'period_us = 5000\ncontroller_address = "127.0.0.1"\n'
+                    '[subsystems.test.motors.motor]\ncan_id = 1\n',
+                    encoding="utf-8")
+                receiver.bind(("127.0.0.1", 0))
+                receiver.settimeout(RECV_TIMEOUT_S)
+                gateway_port, explicit_vds_port = udp_ports()
+                port_file = Path(tmp) / "sim_ds_port"
+                cmd = [
+                    str(binary()), "--config", str(config),
+                    "--port", str(gateway_port),
+                    "--remote-port", str(receiver.getsockname()[1]),
+                    "--alliance", "red",
+                    "--duration-s", "3.0",
+                ]
+                if mode == "port_file":
+                    cmd += ["--sim-ds-port-file", str(port_file)]
+                    vds_port = None
+                else:
+                    cmd += ["--sim-ds-port", str(explicit_vds_port)]
+                    vds_port = explicit_vds_port
+
+                env, _ = _isolated_env(self)
+                with subprocess.Popen(
+                        cmd, env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True) as proc:
+                    initial_frames = []
+                    sent_enable = False
+                    saw_enabled = False
+                    sent_release = False
+                    saw_released_disabled = False
+                    try:
+                        for _ in range(MAX_RECV_POLLS):
+                            if vds_port is None and port_file.is_file():
+                                text = port_file.read_text(
+                                    encoding="utf-8").strip()
+                                if text.isdigit():
+                                    vds_port = int(text)
+                            try:
+                                packet = receiver.recv(4096)
+                            except socket.timeout:
+                                if proc.poll() is not None:
+                                    break
+                                continue
+                            ds_info = _decode_ds_frame(packet)
+                            if ds_info is None:
+                                continue
+                            flags, alliance, station, match_type, match_num = (
+                                ds_info)
+
+                            if not sent_enable:
+                                initial_frames.append(ds_info)
+                                self.assertEqual(flags, DS_FLAG_ATTACHED)
+                                self.assertEqual(flags & DS_FLAG_ENABLED, 0)
+                                self.assertEqual(alliance, ALLIANCE_RED)
+                                self.assertEqual(station, 0)
+                                self.assertEqual(match_type,
+                                                 PRACTICE_MATCH_TYPE)
+                                self.assertEqual(match_num, 1)
+                                if (vds_port is not None
+                                        and len(initial_frames) >= 2):
+                                    vds_sender.sendto(
+                                        _encode_virtual_ds(
+                                            seq=1, control_flags=0,
+                                            flags=DS_FLAGS_TELEOP_ENABLED,
+                                            alliance=ALLIANCE_BLUE, station=2),
+                                        ("127.0.0.1", vds_port))
+                                    sent_enable = True
+                                continue
+
+                            if not saw_enabled:
+                                if (flags == DS_FLAGS_TELEOP_ENABLED
+                                        and alliance == ALLIANCE_BLUE
+                                        and station == 2):
+                                    saw_enabled = True
+                                    vds_sender.sendto(
+                                        _encode_virtual_ds(
+                                            seq=2,
+                                            control_flags=VDS_CTRL_RELEASE,
+                                            flags=DS_FLAG_ATTACHED,
+                                            alliance=ALLIANCE_BLUE, station=2),
+                                        ("127.0.0.1", vds_port))
+                                    sent_release = True
+                                continue
+
+                            if sent_release and flags == DS_FLAG_ATTACHED:
+                                self.assertEqual(flags & DS_FLAG_ENABLED, 0)
+                                self.assertEqual(alliance, ALLIANCE_RED)
+                                self.assertEqual(station, 0)
+                                saw_released_disabled = True
+                                break
+
+                        proc.terminate()
+                        stdout, stderr = proc.communicate(timeout=5)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                            proc.communicate()
+
+                    self.assertEqual(proc.returncode, 0, stdout + stderr)
+                    self.assertGreaterEqual(len(initial_frames), 2,
+                                            stdout + stderr)
+                    self.assertTrue(saw_enabled, stdout + stderr)
+                    self.assertTrue(saw_released_disabled, stdout + stderr)
+                    if mode == "port_file":
+                        self.assertFalse(port_file.exists())
+
+    # REQ-DEV-05, REQ-SAFE-35
+    def test_virtual_ds_with_explicit_mode_schedule_honors_schedule(self):
+        """With `--sim-ds-port-file` and an explicit `--mode-schedule`,
+        sim_gateway honors the schedule both before Virtual-DS takes control
+        and after Release."""
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as receiver, socket.socket(
+                    socket.AF_INET, socket.SOCK_DGRAM) as vds_sender:
+            config = Path(tmp) / "robot.toml"
+            config.write_text(
+                '[robot]\nname = "virtual_ds_schedule_test"\nperiod_us = 5000\n'
+                'controller_address = "127.0.0.1"\n'
+                '[subsystems.test.motors.motor]\ncan_id = 1\n',
+                encoding="utf-8")
+            port_file = Path(tmp) / "sim_ds_port"
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(RECV_TIMEOUT_S)
+            gateway_port, _ = udp_ports()
+            env, _ = _isolated_env(self)
+
+            with subprocess.Popen(
+                    [str(binary()), "--config", str(config),
+                     "--port", str(gateway_port),
+                     "--remote-port", str(receiver.getsockname()[1]),
+                     "--mode-schedule", "teleop:5",
+                     "--alliance", "red",
+                     "--sim-ds-port-file", str(port_file),
+                     "--duration-s", "3.0"],
+                    env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True) as proc:
+                vds_port = None
+                saw_scheduled_boot = False
+                sent_disable = False
+                saw_vds_disabled = False
+                sent_release = False
+                saw_scheduled_restore = False
+                try:
+                    for _ in range(MAX_RECV_POLLS):
+                        if vds_port is None and port_file.is_file():
+                            text = port_file.read_text(
+                                encoding="utf-8").strip()
+                            if text.isdigit():
+                                vds_port = int(text)
+                        try:
+                            packet = receiver.recv(4096)
+                        except socket.timeout:
+                            if proc.poll() is not None:
+                                break
+                            continue
+                        ds_info = _decode_ds_frame(packet)
+                        if ds_info is None:
+                            continue
+                        flags, alliance, station, _, _ = ds_info
+
+                        if not sent_disable:
+                            self.assertEqual(flags, DS_FLAGS_TELEOP_ENABLED)
+                            self.assertEqual(alliance, ALLIANCE_RED)
+                            self.assertEqual(station, 0)
+                            saw_scheduled_boot = True
+                            if vds_port is not None:
+                                vds_sender.sendto(
+                                    _encode_virtual_ds(
+                                        seq=1, control_flags=0,
+                                        flags=DS_FLAG_ATTACHED,
+                                        alliance=ALLIANCE_BLUE, station=1),
+                                    ("127.0.0.1", vds_port))
+                                sent_disable = True
+                            continue
+
+                        if not saw_vds_disabled:
+                            if (flags == DS_FLAG_ATTACHED
+                                    and alliance == ALLIANCE_BLUE
+                                    and station == 1):
+                                saw_vds_disabled = True
+                                vds_sender.sendto(
+                                    _encode_virtual_ds(
+                                        seq=2, control_flags=VDS_CTRL_RELEASE,
+                                        flags=DS_FLAG_ATTACHED,
+                                        alliance=ALLIANCE_BLUE, station=1),
+                                    ("127.0.0.1", vds_port))
+                                sent_release = True
+                            continue
+
+                        if (sent_release
+                                and flags == DS_FLAGS_TELEOP_ENABLED
+                                and alliance == ALLIANCE_RED
+                                and station == 0):
+                            saw_scheduled_restore = True
+                            break
+
+                    proc.terminate()
+                    stdout, stderr = proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertTrue(saw_scheduled_boot, stdout + stderr)
+                self.assertTrue(saw_vds_disabled, stdout + stderr)
+                self.assertTrue(saw_scheduled_restore, stdout + stderr)
+                self.assertFalse(port_file.exists())
+
+    # REQ-DEV-05, REQ-SAFE-35
+    def test_headless_without_virtual_ds_or_mode_schedule_defaults_to_teleop_enabled(
+            self):
+        """Without `--sim-ds-port(-file)` and without `--mode-schedule`,
+        headless sim_gateway keeps the `kDsAttached | kEnabled | kTeleop`
+        default."""
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(
+                socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            config = Path(tmp) / "robot.toml"
+            config.write_text(
+                '[robot]\nname = "headless_default_test"\nperiod_us = 5000\n'
+                'controller_address = "127.0.0.1"\n'
+                '[subsystems.test.motors.motor]\ncan_id = 1\n',
+                encoding="utf-8")
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(RECV_TIMEOUT_S)
+            gateway_port, _ = udp_ports()
+            env, _ = _isolated_env(self)
+
+            with subprocess.Popen(
+                    [str(binary()), "--config", str(config),
+                     "--port", str(gateway_port),
+                     "--remote-port", str(receiver.getsockname()[1]),
+                     "--duration-s", "0.3"],
+                    env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True) as proc:
+                observed = []
+                try:
+                    for _ in range(MAX_RECV_POLLS):
+                        try:
+                            packet = receiver.recv(4096)
+                        except socket.timeout:
+                            if proc.poll() is not None:
+                                break
+                            continue
+                        ds_info = _decode_ds_frame(packet)
+                        if ds_info is not None:
+                            observed.append(ds_info)
+                            if len(observed) >= 3:
+                                break
+                    stdout, stderr = proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+
+                self.assertEqual(proc.returncode, 0, stdout + stderr)
+                self.assertGreaterEqual(len(observed), 3, stdout + stderr)
+                for flags, alliance, station, match_type, match_num in observed:
+                    self.assertEqual(flags, DS_FLAGS_TELEOP_ENABLED)
+                    self.assertEqual(alliance, ALLIANCE_BLUE)
+                    self.assertEqual(station, 0)
+                    self.assertEqual(match_type, 0)
+                    self.assertEqual(match_num, 0)
 
 
 if __name__ == "__main__":

@@ -326,11 +326,12 @@ void VirtualDsReceiver::ApplyTo(uint64_t now_us, bool has_schedule,
                                 uint8_t gamepad_connected_mask,
                                 ds::DriverStationData& ds_out) const noexcept {
   if (!active_) {
+    const uint32_t default_flags =
+        is_open() ? ds::kDsAttached
+                  : (ds::kDsAttached | ds::kEnabled | ds::kTeleop);
     const uint32_t fallback_flags =
         has_schedule ? schedule_flags
-                     : (schedule_flags != 0
-                            ? schedule_flags
-                            : (ds::kDsAttached | ds::kEnabled | ds::kTeleop));
+                     : (schedule_flags != 0 ? schedule_flags : default_flags);
     ds_out.fms.flags = ds::ShownFlags(fallback_flags);
     ds_out.fms.alliance = schedule_alliance;
     ds_out.fms.station = 0;
