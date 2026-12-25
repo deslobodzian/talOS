@@ -1280,7 +1280,7 @@ TEST(AutoApiTest, SpawnedConfigSha256IsolatesEnvAndTimesOutHangingChild) {
 // `[simulation.chassis]` `length_m`/`width_m` highest precedence.
 TEST(AutoApiTest, DrivetrainGeometryAndChassisFootprintPrecedence) {
   const ScopedTempDir ws;
-  const fs::path root = ws.path();
+  const fs::path& root = ws.path();
   const fs::path cfg = root / "main_processor" / "configuration";
 
   WriteTextFile(cfg / "subsystems" / "autonomous.toml",

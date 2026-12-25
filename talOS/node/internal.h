@@ -62,7 +62,7 @@ class LoopPort {
                                         std::uint32_t alignment,
                                         const schema::Identity& schema) = 0;
   virtual void arm_timer(std::uint16_t id, Time first, Duration period) = 0;
-  virtual void watch_fd(int, std::function<void()>) {}
+  virtual void watch_fd(int fd, std::function<void()> on_readable) = 0;
   virtual bool send(std::uint16_t id, std::span<const std::byte> bytes) = 0;
   virtual bool send_at(std::uint16_t, std::span<const std::byte>, Time) {
     return false;

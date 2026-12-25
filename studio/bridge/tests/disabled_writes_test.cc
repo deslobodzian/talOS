@@ -1459,7 +1459,7 @@ TEST(DisabledWritesManagerTest,
   const auto concurrent = mgr.StartPostTuningSave(
       R"({"kind":"param","subsystem":"arm","key":"setpoint_rad","value":3.0})",
       kBaseTimeNs + 3000,
-      [](DisabledWritesManager::TuningSaveOutcome, std::uint64_t) {});
+      [](const DisabledWritesManager::TuningSaveOutcome&, std::uint64_t) {});
   ASSERT_TRUE(concurrent.has_value());
   EXPECT_EQ(concurrent->status, 409);
 
