@@ -72,6 +72,7 @@ export interface RightInspectorProps {
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
   onFootprintOverrideChange?: (next: RobotFootprintOverride) => void;
   onRolloutSettingsChange?: (next: RolloutSettings) => void;
+  onScrubToS?: (sM: number) => void;
   onInsertWaypointAfter: (index: number) => void;
   onUpdateStep: (index: number, nextValue: string) => void;
   onRequestDeleteSelection: () => void;
@@ -104,6 +105,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onDynamicsOverrideChange,
   onFootprintOverrideChange,
   onRolloutSettingsChange,
+  onScrubToS,
   onInsertWaypointAfter,
   onUpdateStep,
   onRequestDeleteSelection,
@@ -174,6 +176,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             onDynamicsOverrideChange={onDynamicsOverrideChange}
             onFootprintOverrideChange={onFootprintOverrideChange}
             onRolloutSettingsChange={onRolloutSettingsChange}
+            onScrubToS={onScrubToS}
           />
         )}
 

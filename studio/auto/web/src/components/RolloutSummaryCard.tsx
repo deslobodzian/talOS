@@ -4,13 +4,18 @@
 
 import React from 'react';
 import {RAD_TO_DEG} from '../field_math';
-import {MAX_CLEARANCE_MARGIN_M, MAX_ROLLOUT_LAG_S} from '../path_helpers';
+import {
+  formatStructureName,
+  MAX_CLEARANCE_MARGIN_M,
+  MAX_ROLLOUT_LAG_S,
+} from '../path_helpers';
 import type {
   EvaluateSuccessResponse,
   RolloutSettings,
   RolloutSuccessResponse,
 } from '../types';
 import {NumberField} from './FormFields';
+import {IconChevronDown} from './Icons';
 
 export interface RolloutSummaryCardProps {
   evaluation: EvaluateSuccessResponse | null;
@@ -19,13 +24,16 @@ export interface RolloutSummaryCardProps {
   rolloutError?: string | null;
   rolloutSettings: RolloutSettings;
   onRolloutSettingsChange?: (next: RolloutSettings) => void;
+  onScrubToS?: (sM: number) => void;
 }
 
 export const LAG_ASSUMPTION_LABEL =
-  'Assumed — measure with drivetrain_char (Task 3)';
+  'Lag and delay are estimates. Run the drivetrain_char routine on the robot to measure them.';
 
 const MS_PER_S = 1000;
 const CM_PER_M = 100;
+// Half the 0.1 cm display step: smaller differences read as equal.
+const ALLIANCE_DIFF_EPS_M = 0.0005;
 const MAX_LAG_MS = MAX_ROLLOUT_LAG_S * MS_PER_S;
 const MAX_MARGIN_CM = MAX_CLEARANCE_MARGIN_M * CM_PER_M;
 
@@ -36,6 +44,7 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
   rolloutError = null,
   rolloutSettings,
   onRolloutSettingsChange,
+  onScrubToS,
 }) => {
   const wallClearance =
     rollout?.wall_clearance ?? evaluation?.wall_clearance ?? null;
@@ -54,10 +63,21 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
     (rolloutSettings.clearance_margin_m * CM_PER_M).toFixed(1),
   );
 
+  const worstS = wallClearance
+    ? rollout?.wall_clearance
+      ? rollout.samples[wallClearance.worst_sample_index]?.progress_s_m
+      : evaluation?.samples[wallClearance.worst_sample_index]?.s_m
+    : undefined;
+  const checks = wallClearance?.alliance_checks;
+  const alliancesDiffer =
+    checks !== undefined &&
+    Math.abs(checks.blue.min_clearance_m - checks.red.min_clearance_m) >=
+      ALLIANCE_DIFF_EPS_M;
+
   return (
     <section className="rollout-section" data-testid="rollout-section">
       <div className="section-head">
-        <h3 className="section-title">MPCC rollout &amp; walls</h3>
+        <h3 className="section-title">Predicted drive</h3>
         {rolloutLoading && (
           <span className="item-meta mono" data-testid="rollout-loading">
             Simulating…
@@ -72,71 +92,72 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
       >
         {rollout ? (
           <>
-            <div className="req-actual-row mono">
-              <span>
-                Rollout{' '}
-                <strong data-testid="rollout-duration-value">
-                  {rollout.duration_s.toFixed(2)} s
-                </strong>
-                {evaluation && (
-                  <span className="req-actual-muted">
-                    {' '}
-                    (ideal {evaluation.duration_s.toFixed(2)} s)
-                  </span>
-                )}
-              </span>
-              <span
-                className="status-tag dyn-override-badge"
-                data-tone={
-                  !rollout.finished
-                    ? 'error'
-                    : rollout.any_fallback
-                      ? 'warn'
-                      : 'ok'
-                }
-                data-testid="rollout-status-badge"
+            <div className="rollout-headline">
+              <strong
+                className="rollout-time mono"
+                data-testid="rollout-duration-value"
               >
-                {!rollout.finished
-                  ? 'Did not finish'
-                  : rollout.any_fallback
-                    ? 'Fallback'
-                    : 'Finished'}
-              </span>
+                {rollout.duration_s.toFixed(2)} s
+              </strong>
+              {/* The simulation drives through walls, so finishing means nothing
+                  after a collision. */}
+              {!(rollout.finished && wallClearance?.collided) && (
+                <span
+                  className="status-tag dyn-override-badge"
+                  data-tone={
+                    !rollout.finished
+                      ? 'error'
+                      : rollout.any_fallback
+                        ? 'warn'
+                        : 'ok'
+                  }
+                  data-testid="rollout-status-badge"
+                >
+                  {!rollout.finished
+                    ? 'Did not finish'
+                    : rollout.any_fallback
+                      ? 'Fallback'
+                      : 'Finished'}
+                </span>
+              )}
             </div>
-            <div className="req-actual-row req-actual-sub mono">
-              <span>
-                Contour {(rollout.max_abs_contour_m * CM_PER_M).toFixed(1)} cm
-              </span>
-              <span>
-                Hdg err{' '}
+            <dl className="rollout-facts">
+              {evaluation && (
+                <>
+                  <dt>Planned time</dt>
+                  <dd>{evaluation.duration_s.toFixed(2)} s</dd>
+                </>
+              )}
+              <dt title="Farthest the robot gets from the planned line">
+                Off path by up to
+              </dt>
+              <dd>{(rollout.max_abs_contour_m * CM_PER_M).toFixed(1)} cm</dd>
+              <dt>Heading off by up to</dt>
+              <dd>
                 {(rollout.max_abs_heading_error_rad * RAD_TO_DEG).toFixed(1)}°
-              </span>
-            </div>
+              </dd>
+            </dl>
           </>
         ) : rolloutError ? (
-          <div className="req-actual-row" data-testid="rollout-error-text">
-            <span>Rollout unavailable: {rolloutError}</span>
+          <div data-testid="rollout-error-text">
+            Prediction unavailable: {rolloutError}
           </div>
         ) : (
-          <div className="req-actual-row req-actual-sub">
-            <span>Awaiting closed-loop MPCC rollout…</span>
-          </div>
+          <div className="req-actual-sub">Waiting for the simulation…</div>
         )}
 
         {wallClearance && (
           <div
-            className="rollout-clearance-row mono"
+            className="rollout-clearance-row"
             data-testid="wall-clearance-readout"
           >
-            <span>
-              Min clr{' '}
-              <strong>
-                {(wallClearance.min_clearance_m * CM_PER_M).toFixed(1)} cm
-              </strong>
-              {wallClearance.structure_name
-                ? ` (${wallClearance.structure_name})`
-                : ''}
-            </span>
+              <span>
+                {wallClearance.collided ? 'Hits by ' : 'Tightest gap '}
+                <strong className="mono">
+                  {Math.abs(wallClearance.min_clearance_m * CM_PER_M).toFixed(1)}{' '}
+                  cm
+                </strong>
+              </span>
             <span
               className="status-tag dyn-override-badge"
               data-tone={
@@ -151,49 +172,73 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
               {wallClearance.collided
                 ? 'Collision'
                 : wallClearance.below_margin
-                  ? 'Low clr'
+                  ? 'Too close'
                   : 'Clear'}
             </span>
+            <span className="req-actual-sub">
+              {formatStructureName(wallClearance.structure_name)}
+            </span>
+            {onScrubToS && worstS !== undefined && Number.isFinite(worstS) && (
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={() => onScrubToS(worstS)}
+                title="Move the robot preview to the tightest point"
+                data-testid="show-tightest-button"
+              >
+                Show
+              </button>
+            )}
           </div>
         )}
 
-        {wallClearance?.alliance_checks && (
+        {checks && alliancesDiffer && (
           <div
             className="req-actual-row req-actual-sub mono"
             data-testid="wall-alliance-checks"
           >
             <span>
-              Blue:{' '}
-              {(
-                wallClearance.alliance_checks.blue.min_clearance_m * CM_PER_M
-              ).toFixed(1)}{' '}
-              cm
+              Blue {(checks.blue.min_clearance_m * CM_PER_M).toFixed(1)} cm
             </span>
             <span>
-              Red:{' '}
-              {(
-                wallClearance.alliance_checks.red.min_clearance_m * CM_PER_M
-              ).toFixed(1)}{' '}
-              cm
+              Red {(checks.red.min_clearance_m * CM_PER_M).toFixed(1)} cm
             </span>
           </div>
         )}
       </div>
 
-      {isAssumed && (
-        <div
-          className="status-tag lag-assumption-badge"
-          data-tone="warn"
-          data-testid="lag-assumption-badge"
-        >
-          {LAG_ASSUMPTION_LABEL}
-        </div>
-      )}
-
-      <div className="field-grid-2">
+      <details
+        className="collapsible-box dyn-disclosure"
+        data-testid="rollout-assumptions"
+      >
+        <summary className="collapsible-toggle dyn-summary">
+          <div className="dyn-summary-text">
+            <div className="dyn-summary-head">
+              <span className="section-title">Assumptions</span>
+              {isAssumed && (
+                <span className="status-tag dyn-override-badge" data-tone="warn">
+                  Lag not measured
+                </span>
+              )}
+            </div>
+            <span className="item-meta dyn-summary-line">
+              {plantLagMs} ms lag · {pureDelayMs} ms delay
+            </span>
+          </div>
+          <span className="dyn-chevron" aria-hidden="true">
+            <IconChevronDown size={15} />
+          </span>
+        </summary>
+        <div className="collapsible-body rollout-section">
+          {isAssumed && (
+            <p className="field-hint" data-testid="lag-assumption-badge">
+              {LAG_ASSUMPTION_LABEL}
+            </p>
+          )}
+          <div className="field-grid-2">
         <NumberField
           id="rollout-plant-lag-ms"
-          label="Plant lag"
+          label="Drive lag"
           unit="ms"
           step="5"
           min="0"
@@ -227,13 +272,13 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
           }}
           testId="rollout-pure-delay-input"
         />
-      </div>
+          </div>
 
       <NumberField
         id="wall-clearance-margin-cm"
-        label="Wall clearance margin"
+        label="Smallest safe gap"
         unit="cm"
-        hint="Highlights swept bumper spans closer than this margin to walls or keep-outs."
+        hint="Warns when the bumpers get closer than this to a wall or structure."
         step="1"
         min="0"
         max={String(MAX_MARGIN_CM)}
@@ -248,6 +293,8 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
         }}
         testId="clearance-margin-input"
       />
+        </div>
+      </details>
     </section>
   );
 };

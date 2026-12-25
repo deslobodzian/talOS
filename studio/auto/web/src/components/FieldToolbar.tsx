@@ -328,6 +328,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
           >
             <summary
               className="btn btn-compact toolbar-popover-trigger"
+              aria-label="Field &amp; Snap"
               title="Field background, grid snap, angle snap, AprilTags, and path reversal"
               data-testid="field-snap-trigger"
             >

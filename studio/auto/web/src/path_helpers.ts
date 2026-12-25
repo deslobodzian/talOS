@@ -406,3 +406,9 @@ export function resolveHardwareMaxModuleSpeedMps(
 
   return {robotCapMps, effectiveCapMps};
 }
+
+// Keep-out ids such as `blue_trench_hub_block` as readable text.
+export function formatStructureName(name: string): string {
+  const words = name.replace(/[_\s]+/g, ' ').trim();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}

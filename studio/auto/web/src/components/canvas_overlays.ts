@@ -22,16 +22,20 @@ import type {
   SpatialPathSpec,
   WallClearanceEvaluation,
 } from '../types';
+import {formatStructureName} from '../path_helpers';
 import {type CanvasPalette, drawLabel, type LabelBox} from './canvas_field';
 import {
   classifyTrackSampleStatus,
   computeCorridorRibbonPolygon,
+  computeEnvelopeOutline,
   computeGateLaneGeometry,
   computeSweptBumperEnvelope,
   computeZoneRibbonSlice,
+  type EnvelopeOutlineEdge,
   keepoutToPolygonPoints,
   type Point2D,
   polygonCentroid,
+  type SweptBumperEnvelope,
 } from './canvas_geometry';
 
 const STALE_OVERLAY_ALPHA = 0.35;
@@ -51,12 +55,59 @@ function traceFieldPolygon(
 ): void {
   if (pts.length < 3) return;
   ctx.beginPath();
+  appendFieldPolygon(ctx, pts, proj);
+}
+
+function appendFieldPolygon(
+  ctx: CanvasRenderingContext2D,
+  pts: readonly Point2D[],
+  proj: CanvasProjection,
+): void {
   pts.forEach((p, idx) => {
     const c = fieldToCanvas(p.x_m, p.y_m, proj);
     if (idx === 0) ctx.moveTo(c.x, c.y);
     else ctx.lineTo(c.x, c.y);
   });
   ctx.closePath();
+}
+
+interface SweptShape {
+  segments: SweptBumperEnvelope['segments'];
+  outline: EnvelopeOutlineEdge[];
+  lengthM: number;
+  widthM: number;
+  wallClearance: WallClearanceEvaluation | null;
+}
+
+// The canvas redraws on every scrub tick and pointer move, but the shape only
+// changes with a new evaluation.
+const sweptShapeCache = new WeakMap<object, SweptShape>();
+
+function sweptShape(
+  track: Parameters<typeof computeSweptBumperEnvelope>[0],
+  lengthM: number,
+  widthM: number,
+  wallClearance: WallClearanceEvaluation | null,
+): SweptShape {
+  const hit = sweptShapeCache.get(track);
+  if (
+    hit &&
+    hit.lengthM === lengthM &&
+    hit.widthM === widthM &&
+    hit.wallClearance === wallClearance
+  ) {
+    return hit;
+  }
+  const {segments} = computeSweptBumperEnvelope(
+    track,
+    lengthM,
+    widthM,
+    wallClearance,
+  );
+  const outline = computeEnvelopeOutline(segments);
+  const shape = {segments, outline, lengthM, widthM, wallClearance};
+  sweptShapeCache.set(track, shape);
+  return shape;
 }
 
 // Draws architectural full-field Blue-origin keep-out structures (boxes and
@@ -138,20 +189,18 @@ export function drawFieldKeepouts(params: {
     ctx.stroke();
     ctx.restore();
 
-    if (ko.name) {
+    // The field art already shows what these are; name one only when it is the
+    // problem.
+    if (ko.name && isOffending) {
       const center = polygonCentroid(pts);
       const cc = fieldToCanvas(center.x_m, center.y_m, proj);
       drawLabel(
         ctx,
         pal,
-        ko.name,
+        formatStructureName(ko.name),
         cc.x,
         cc.y + 4,
-        isCollided
-          ? pal.envelopeErrorStroke
-          : isOffending
-            ? pal.envelopeWarnStroke
-            : pal.keepoutStroke,
+        isCollided ? pal.envelopeErrorStroke : pal.envelopeWarnStroke,
         'center',
         placedLabels,
       );
@@ -311,48 +360,53 @@ export function drawSweptBumperEnvelope(params: {
   const track = useRollout ? rollout!.samples : samples;
   if (track.length < 2) return;
 
-  const envelope = computeSweptBumperEnvelope(
+  const {segments, outline} = sweptShape(
     track,
     footprintLengthM,
     footprintWidthM,
-    wallClearance,
+    wallClearance ?? null,
   );
 
   ctx.save();
   if (isEvalStale) ctx.globalAlpha = STALE_OVERLAY_ALPHA;
 
-  // Render clear swept quads first, then below-margin, then collided on top.
+  // One path per status: hulls share a winding, so the nonzero fill paints
+  // their union once instead of darkening where consecutive poses overlap.
   for (const pass of ['clear', 'below_margin', 'collided'] as const) {
-    const fill =
-      pass === 'collided'
-        ? pal.envelopeErrorFill
-        : pass === 'below_margin'
-          ? pal.envelopeWarnFill
-          : pal.envelopeFill;
-    const stroke =
+    ctx.beginPath();
+    let any = false;
+    for (const seg of segments) {
+      if (seg.status !== pass || seg.hull.length < 3) continue;
+      any = true;
+      appendFieldPolygon(ctx, seg.hull, proj);
+    }
+    if (any) {
+      ctx.fillStyle =
+        pass === 'collided'
+          ? pal.envelopeErrorFill
+          : pass === 'below_margin'
+            ? pal.envelopeWarnFill
+            : pal.envelopeFill;
+      ctx.fill();
+    }
+
+    ctx.beginPath();
+    for (const edge of outline) {
+      if (edge.status !== pass) continue;
+      const p0 = fieldToCanvas(edge.a.x_m, edge.a.y_m, proj);
+      const p1 = fieldToCanvas(edge.b.x_m, edge.b.y_m, proj);
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+    }
+    ctx.lineCap = 'round';
+    ctx.lineWidth = pass === 'clear' ? 1.25 : 2.25;
+    ctx.strokeStyle =
       pass === 'collided'
         ? pal.envelopeErrorStroke
         : pass === 'below_margin'
           ? pal.envelopeWarnStroke
           : pal.envelopeStroke;
-    ctx.fillStyle = fill;
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = pass === 'clear' ? 0.85 : 1.6;
-
-    for (const seg of envelope.segments) {
-      if (seg.status !== pass || seg.hull.length < 3) continue;
-      traceFieldPolygon(ctx, seg.hull, proj);
-      ctx.fill();
-      if (pass !== 'clear') ctx.stroke();
-    }
-    if (pass === 'clear') {
-      // Subtle outer boundary outline for clear envelope frames.
-      for (const seg of envelope.segments) {
-        if (seg.status !== 'clear' || seg.hull.length < 3) continue;
-        traceFieldPolygon(ctx, seg.hull, proj);
-        ctx.stroke();
-      }
-    }
+    ctx.stroke();
   }
   ctx.restore();
 }
@@ -397,8 +451,8 @@ export function drawRolloutTrack(params: {
   ctx.restore();
 }
 
-// Draws an explicit oriented-bumper marker and callout at
-// `wall_clearance.worst_pose` whenever clearance falls below margin or collides.
+// Outlines the robot at `wall_clearance.worst_pose` with the gap in cm: a quiet
+// callout when there is room, amber below the margin, red on a collision.
 export function drawWorstWallClearanceMarker(params: {
   ctx: CanvasRenderingContext2D;
   proj: CanvasProjection;
@@ -417,9 +471,8 @@ export function drawWorstWallClearanceMarker(params: {
     footprintWidthM,
     placedLabels,
   } = params;
-  if (!wallClearance || (!wallClearance.collided && !wallClearance.below_margin)) {
-    return;
-  }
+  if (!wallClearance || !Number.isFinite(wallClearance.min_clearance_m)) return;
+  const isClear = !wallClearance.collided && !wallClearance.below_margin;
   const pose = wallClearance.worst_pose;
   if (
     !Number.isFinite(pose.x_m) ||
@@ -436,33 +489,34 @@ export function drawWorstWallClearanceMarker(params: {
   );
   const stroke = wallClearance.collided
     ? pal.envelopeErrorStroke
-    : pal.envelopeWarnStroke;
-  const fill = wallClearance.collided
-    ? pal.envelopeErrorFill
-    : pal.envelopeWarnFill;
+    : isClear
+      ? pal.rolloutTrack
+      : pal.envelopeWarnStroke;
 
   ctx.save();
   traceFieldPolygon(ctx, corners, proj);
-  ctx.fillStyle = fill;
-  ctx.fill();
+  if (!isClear) {
+    ctx.fillStyle = wallClearance.collided
+      ? pal.envelopeErrorFill
+      : pal.envelopeWarnFill;
+    ctx.fill();
+  }
   ctx.strokeStyle = stroke;
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
-
-  const cc = fieldToCanvas(pose.x_m, pose.y_m, proj);
-  ctx.beginPath();
-  ctx.moveTo(cc.x - 6, cc.y - 6);
-  ctx.lineTo(cc.x + 6, cc.y + 6);
-  ctx.moveTo(cc.x + 6, cc.y - 6);
-  ctx.lineTo(cc.x - 6, cc.y + 6);
+  ctx.lineWidth = isClear ? 1.5 : 2.5;
   ctx.stroke();
   ctx.restore();
 
-  const cm = (wallClearance.min_clearance_m * CM_PER_M).toFixed(1);
+  const cc = fieldToCanvas(pose.x_m, pose.y_m, proj);
+  const top = Math.min(
+    ...corners.map(c => fieldToCanvas(c.x_m, c.y_m, proj).y),
+  );
+  const cm = (Math.abs(wallClearance.min_clearance_m) * CM_PER_M).toFixed(1);
   const tag = wallClearance.collided
-    ? `COLLISION ${cm} cm (${wallClearance.structure_name})`
-    : `LOW CLR ${cm} cm (${wallClearance.structure_name})`;
-  drawLabel(ctx, pal, tag, cc.x, cc.y - 16, stroke, 'center', placedLabels);
+    ? `Hits by ${cm} cm`
+    : isClear
+      ? `Tightest ${cm} cm`
+      : `Only ${cm} cm`;
+  drawLabel(ctx, pal, tag, cc.x, top - 6, stroke, 'center', placedLabels);
 }
 
 // Draws field-anchored `SpatialGate` lanes: asymmetric left/right wall strokes,

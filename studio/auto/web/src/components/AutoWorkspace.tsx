@@ -338,6 +338,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       onDynamicsOverrideChange={onDynamicsOverrideChange}
       onFootprintOverrideChange={onFootprintOverrideChange}
       onRolloutSettingsChange={onRolloutSettingsChange}
+      onScrubToS={onScrubSChange}
       onInsertWaypointAfter={idx => {
         const {nextSpec, insertedIndex} = insertWaypointAfter(activeSpec, idx);
         pathCtrl.mutateActiveSpec(() => nextSpec);

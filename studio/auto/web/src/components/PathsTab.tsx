@@ -13,6 +13,7 @@ import type {
   SpatialZone,
 } from '../types';
 import {
+  IconChevronDown,
   IconCopy,
   IconDownload,
   IconEdit,
@@ -105,10 +106,6 @@ export const PathsTab: React.FC<PathsTabProps> = ({
       <section className="rail-section">
         <div className="section-head">
           <h2 className="section-title">Path files</h2>
-          <span className="item-meta">{paths.length}</span>
-        </div>
-
-        <div className="paths-crud-grid">
           <button
             type="button"
             className="btn btn-compact"
@@ -119,6 +116,38 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             <IconPlus size={13} />
             <span>New</span>
           </button>
+        </div>
+
+        <ul className="item-list" data-testid="path-list">
+          {paths.map((entry, idx) => {
+            const isDirty = dirtyPathIndices.has(idx);
+            const wpCount = entry.spec.waypoints.length;
+            return (
+              <li key={entry.file_path}>
+                <button
+                  type="button"
+                  className="item-btn"
+                  data-active={idx === activePathIndex}
+                  title={`${entry.file_path}${entry.sha256 ? ` · sha ${entry.sha256.slice(0, 12)}` : ''}`}
+                  onClick={() => onSelectPath(idx)}
+                >
+                  <span className="item-primary-name">{entry.spec.name}</span>
+                  <span className="item-meta-group">
+                    {isDirty && (
+                      <span className="status-tag item-dirty-pill" data-tone="warn">
+                        Unsaved
+                      </span>
+                    )}
+                    <span className="item-meta">
+                      {wpCount} {wpCount === 1 ? 'pt' : 'pts'}
+                    </span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        <div className="paths-crud-grid">
           <button
             type="button"
             className="btn btn-compact"
@@ -158,41 +187,49 @@ export const PathsTab: React.FC<PathsTabProps> = ({
           </button>
         </div>
 
-        <div className="paths-io-grid">
-          <button
-            type="button"
-            className="btn btn-compact"
-            onClick={() => pathFileRef.current?.click()}
-            aria-label="Import .path.json"
-            title="Import a .path.json spatial path file"
-            data-testid="import-json-button"
-          >
-            <IconUpload size={13} />
-            <span>Import JSON</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-compact"
-            onClick={() => choreoFileRef.current?.click()}
-            aria-label="Import Choreo .traj"
-            title="Convert a Choreo .traj file into an editable spatial .path.json"
-            data-testid="import-choreo-button"
-          >
-            <IconUpload size={13} />
-            <span>Import Choreo</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-compact paths-export-btn"
-            onClick={onExportActivePath}
-            aria-label="Export .path.json"
-            title="Export active path as .path.json"
-            data-testid="export-json-button"
-          >
-            <IconDownload size={13} />
-            <span>Export .path.json</span>
-          </button>
-        </div>
+        <details className="collapsible-box dyn-disclosure">
+          <summary className="collapsible-toggle">
+            <span className="section-title">Import / export</span>
+            <span className="dyn-chevron" aria-hidden="true">
+              <IconChevronDown size={15} />
+            </span>
+          </summary>
+          <div className="collapsible-body paths-io-grid">
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => pathFileRef.current?.click()}
+              aria-label="Import .path.json"
+              title="Import a .path.json spatial path file"
+              data-testid="import-json-button"
+            >
+              <IconUpload size={13} />
+              <span>Import JSON</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={() => choreoFileRef.current?.click()}
+              aria-label="Import Choreo .traj"
+              title="Convert a Choreo .traj file into an editable spatial .path.json"
+              data-testid="import-choreo-button"
+            >
+              <IconUpload size={13} />
+              <span>Import Choreo</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-compact paths-export-btn"
+              onClick={onExportActivePath}
+              aria-label="Export .path.json"
+              title="Export active path as .path.json"
+              data-testid="export-json-button"
+            >
+              <IconDownload size={13} />
+              <span>Export .path.json</span>
+            </button>
+          </div>
+        </details>
         <input
           ref={pathFileRef}
           type="file"
@@ -222,36 +259,6 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             {importError}
           </div>
         )}
-
-        <ul className="item-list" data-testid="path-list">
-          {paths.map((entry, idx) => {
-            const isDirty = dirtyPathIndices.has(idx);
-            const wpCount = entry.spec.waypoints.length;
-            return (
-              <li key={entry.file_path}>
-                <button
-                  type="button"
-                  className="item-btn"
-                  data-active={idx === activePathIndex}
-                  title={`${entry.file_path}${entry.sha256 ? ` · sha ${entry.sha256.slice(0, 12)}` : ''}`}
-                  onClick={() => onSelectPath(idx)}
-                >
-                  <span className="item-primary-name">{entry.spec.name}</span>
-                  <span className="item-meta-group">
-                    {isDirty && (
-                      <span className="status-tag item-dirty-pill" data-tone="warn">
-                        Unsaved
-                      </span>
-                    )}
-                    <span className="item-meta">
-                      {wpCount} {wpCount === 1 ? 'pt' : 'pts'}
-                    </span>
-                  </span>
-                </button>
-              </li>
-            );
-          })}
-        </ul>
       </section>
 
       <section className="rail-section">
@@ -264,7 +271,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
         </div>
         {zones.length === 0 ? (
           <p className="inspector-empty">
-            No speed zones on this path. Add one to slow down near scoring areas.
+            Slow the robot down along part of the path.
           </p>
         ) : (
           <ul className="item-list">
@@ -291,7 +298,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
 
       <section className="rail-section">
         <div className="section-head">
-          <h2 className="section-title">Spatial gates</h2>
+          <h2 className="section-title">Gates</h2>
           {onAddGate && (
             <button
               type="button"
@@ -306,8 +313,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
         </div>
         {gates.length === 0 ? (
           <p className="inspector-empty">
-            No spatial gates on this path. Add a gate or use the Gate toolbar
-            tool to pin asymmetric walls and allowed headings to a field passage.
+            Pin a safe lane, like a trench, to a spot on the field.
           </p>
         ) : (
           <ul className="item-list" data-testid="gate-list">

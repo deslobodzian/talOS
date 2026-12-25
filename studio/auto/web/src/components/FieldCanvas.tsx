@@ -828,14 +828,14 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             {evaluation && (
               <span className="field-legend-item">
                 <span className="legend-line legend-line-dashed" aria-hidden="true" />
-                <span>Ideal {evaluation.duration_s.toFixed(2)}s</span>
+                <span>Planned {evaluation.duration_s.toFixed(2)}s</span>
               </span>
             )}
             {rollout && showRollout && (
               <span className="field-legend-item">
                 <span className="legend-line legend-line-solid" aria-hidden="true" />
                 <span>
-                  MPCC {rollout.duration_s.toFixed(2)}s
+                  Predicted {rollout.duration_s.toFixed(2)}s
                   {!rollout.finished
                     ? ' · Incomplete'
                     : rollout.any_fallback
@@ -861,7 +861,8 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
                   data-testid="field-legend-clearance"
                 >
                   <span>
-                    Clr {(wc.min_clearance_m * CM_PER_M).toFixed(1)} cm
+                    {wc.collided ? 'Hits by' : 'Tightest'}{' '}
+                    {Math.abs(wc.min_clearance_m * CM_PER_M).toFixed(1)} cm
                   </span>
                 </span>
               );

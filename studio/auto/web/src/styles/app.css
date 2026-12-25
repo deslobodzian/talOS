@@ -728,7 +728,7 @@ button.warning-chip:hover {
 
 .paths-crud-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, auto);
   gap: 5px;
 }
 
@@ -1665,10 +1665,11 @@ button.warning-chip:hover {
 }
 
 .inspector-empty {
+  margin: 0;
   color: var(--text-muted);
   max-width: 60ch;
-  line-height: 1.5;
-  padding: var(--space-2) 0;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .offline-notice {
@@ -1756,21 +1757,48 @@ button.warning-chip:hover {
 }
 
 .rollout-clearance-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  justify-items: start;
+  gap: 4px var(--space-1);
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: var(--border-width) solid var(--border);
+}
+
+.rollout-clearance-row > :nth-child(even) {
+  justify-self: end;
+}
+
+.rollout-headline {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-1);
-  padding-top: 4px;
-  margin-top: 2px;
-  border-top: var(--border-width) solid var(--border);
-  font-size: 11.5px;
+  gap: var(--space-2);
 }
 
-.lag-assumption-badge {
-  white-space: normal;
-  line-height: 1.35;
-  font-size: 11px;
-  padding: 4px 8px;
+.rollout-time {
+  font-size: 22px;
+  line-height: 1.2;
+}
+
+.rollout-facts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px var(--space-2);
+  margin: 0;
+}
+
+.rollout-facts dt {
+  opacity: 0.88;
+}
+
+.rollout-facts dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .gate-inspector {
@@ -1801,14 +1829,14 @@ button.warning-chip:hover {
 /* Compact on-canvas rollout / centerline / clearance legend */
 .field-legend {
   position: absolute;
-  top: 8px;
-  left: 8px;
+  top: 3px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 4;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 10px;
-  padding: 4px 9px;
+  padding: 2px 9px;
   border: var(--border-width) solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface);
@@ -2162,10 +2190,29 @@ dialog.auto-dialog::backdrop {
   color: var(--text-muted);
 }
 
+/* Below this the seven labeled tools plus playback outgrow the stage column and
+   would run under the inspector, so drop the labels whose icons stand alone. */
+@media (min-width: 1181px) and (max-width: 1599px) {
+  .stage-toolbar .toolbar-play-label,
+  .stage-toolbar .toolbar-popover-label {
+    display: none;
+  }
+}
+
+@media (min-width: 1181px) and (max-width: 1319px) {
+  .stage-toolbar .toolbar-btn-label {
+    display: none;
+  }
+}
+
 /* Laptop desktop (1181px-1439px): calm rails + single-row labeled toolbar */
 @media (min-width: 1181px) and (max-width: 1439px) {
   .workspace {
     grid-template-columns: 256px minmax(0, 1fr) 256px;
+  }
+
+  .paths-crud-grid .btn svg {
+    display: none;
   }
 
   .stage-toolbar {

@@ -42,6 +42,7 @@ export interface PathSettingsInspectorProps {
   onDynamicsOverrideChange: (next: DynamicsOverride) => void;
   onFootprintOverrideChange?: (next: RobotFootprintOverride) => void;
   onRolloutSettingsChange?: (next: RolloutSettings) => void;
+  onScrubToS?: (sM: number) => void;
 }
 
 const SPEED_CAP_PRESETS = [
@@ -72,6 +73,7 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   onDynamicsOverrideChange,
   onFootprintOverrideChange,
   onRolloutSettingsChange,
+  onScrubToS,
 }) => {
   const hasOverride = Object.keys(dynamicsOverride).length > 0;
   const [dynOpen, setDynOpen] = useState(() => hasOverride);
@@ -177,6 +179,7 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
         rolloutError={rolloutError}
         rolloutSettings={rolloutSettings}
         onRolloutSettingsChange={onRolloutSettingsChange}
+        onScrubToS={onScrubToS}
       />
 
       {reqVsActual && (

@@ -79,6 +79,7 @@ test('PathSettingsInspector renders MPCC rollout summary, lag assumption badge, 
   });
 
   let latestSettings: RolloutSettings = {...DEFAULT_ROLLOUT_SETTINGS};
+  const scrubbed: number[] = [];
   const Harness: React.FC = () => {
     const [settings, setSettings] = React.useState<RolloutSettings>(
       DEFAULT_ROLLOUT_SETTINGS,
@@ -98,6 +99,7 @@ test('PathSettingsInspector renders MPCC rollout summary, lag assumption badge, 
         onMutateSpec={noop}
         onDynamicsOverrideChange={noop}
         onRolloutSettingsChange={setSettings}
+        onScrubToS={s => scrubbed.push(s)}
       />
     );
   };
@@ -119,6 +121,17 @@ test('PathSettingsInspector renders MPCC rollout summary, lag assumption badge, 
     assert.ok(
       container.querySelector('[data-testid="wall-clearance-readout"]'),
     );
+
+    const showButton = container.querySelector(
+      '[data-testid="show-tightest-button"]',
+    ) as ShimHTMLElement;
+    assert.ok(showButton);
+    act(() => {
+      showButton.click();
+    });
+    assert.deepEqual(scrubbed, [
+      rollout.samples[rollout.wall_clearance!.worst_sample_index].progress_s_m,
+    ]);
 
     const lagInput = container.querySelector(
       '[data-testid="rollout-plant-lag-input"]',

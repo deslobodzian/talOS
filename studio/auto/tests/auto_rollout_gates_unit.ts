@@ -20,6 +20,7 @@ import {drawFieldScene} from '../web/src/components/canvas_draw';
 import type {CanvasPalette} from '../web/src/components/canvas_field';
 import {
   computeCorridorRibbonPolygon,
+  computeEnvelopeOutline,
   computeGateLaneGeometry,
   computeSweptBumperEnvelope,
   keepoutToPolygonPoints,
@@ -631,11 +632,105 @@ test('drawFieldScene renders dashed ideal centerline, solid rollout, red bumper 
   assert.ok(rec.dashHistory.some(d => d.length === 0));
   // Architectural keep-out hatching clipped inside each keep-out polygon.
   assert.ok(rec.getClipCount() >= MOCK_FIELD_KEEPOUTS.length);
-  // Red collision outline + COLLISION callout + keep-out name + gate name rendered.
+  // Red collision outline + penetration callout + keep-out name + gate name rendered.
   assert.ok(rec.strokeStyles.includes(TEST_PALETTE.envelopeErrorStroke));
-  assert.ok(rec.texts.some(t => t.includes('COLLISION')));
-  assert.ok(rec.texts.some(t => t.includes('north_barrier')));
+  assert.ok(rec.texts.some(t => /^Hits by \d+\.\d cm$/.test(t)));
+  assert.ok(rec.texts.includes('North barrier'));
   assert.ok(rec.texts.some(t => t.includes('north_gate')));
+});
+
+// REQ-DEV-57
+test('drawFieldScene strokes the planned centerline in runs longer than its dash pattern', () => {
+  const project = createMockProject();
+  const spec = project.paths[0].spec;
+  const evaluation = createMockPathEvaluation(spec);
+  const rollout = createMockRollout({
+    spec,
+    alliance: 'blue',
+    flip: 'rotate',
+    clearance_margin_m: 0.05,
+    delay_s: 0,
+    velocity_lag_s: 0.03,
+  });
+  const rec = makeRecordingCanvasContext();
+  let dash: number[] = [];
+  let points = 0;
+  const dashedStrokePoints: number[] = [];
+  const ctx = new Proxy(rec.ctx, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        if (key === 'setLineDash') dash = args[0] as number[];
+        if (key === 'restore') dash = [];
+        if (key === 'beginPath') points = 0;
+        if (key === 'moveTo' || key === 'lineTo') points++;
+        if (key === 'stroke' && dash[0] === 7 && dash[1] === 5) {
+          dashedStrokePoints.push(points);
+        }
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+    set: (target, key, value) => Reflect.set(target, key, value),
+  });
+  const telemetryClient = new PitTelemetryClient();
+  drawFieldScene({
+    ctx,
+    width: 900,
+    height: 480,
+    proj: computeFieldProjection(900, 480, MOCK_FIELD),
+    pal: TEST_PALETTE,
+    field: MOCK_FIELD,
+    spec,
+    evaluation,
+    rollout,
+    routineEval: null,
+    robotFootprint: DEFAULT_ROBOT_FOOTPRINT,
+    apriltags: [],
+    showAprilTags: false,
+    gridSnapM: 0,
+    alliance: 'blue',
+    flip: 'rotate',
+    selection: null,
+    scrubS: 0,
+    showLiveTrail: false,
+    telemetry: OFFLINE_TELEMETRY,
+    trail: telemetryClient.trail,
+  });
+  telemetryClient.dispose();
+  // Runs share their joint sample; one stroke per sample pair would draw solid.
+  assert.ok(dashedStrokePoints.length > 0);
+  assert.ok(
+    dashedStrokePoints.length < evaluation.samples.length / 4,
+    `${dashedStrokePoints.length} strokes for ${evaluation.samples.length} samples`,
+  );
+  assert.equal(
+    dashedStrokePoints.reduce((n, p) => n + p - 1, 0),
+    evaluation.samples.length - 1,
+  );
+});
+
+// REQ-DEV-57
+test('computeEnvelopeOutline keeps only the outer boundary of the swept bumpers', () => {
+  const LENGTH_M = 0.8;
+  const WIDTH_M = 0.6;
+  const TRAVEL_M = 2;
+  const pose = (x_m: number, y_m = 0) => ({x_m, y_m, heading_rad: 0});
+  const perimeter = (track: ReturnType<typeof pose>[]) =>
+    computeEnvelopeOutline(
+      computeSweptBumperEnvelope(track, LENGTH_M, WIDTH_M).segments,
+    ).reduce((sum, {a, b}) => sum + Math.hypot(b.x_m - a.x_m, b.y_m - a.y_m), 0);
+
+  // A straight drive sweeps one rectangle, however many poses sample it.
+  const straight = Array.from({length: 21}, (_, i) => pose((TRAVEL_M * i) / 20));
+  const expected = 2 * (LENGTH_M + TRAVEL_M + WIDTH_M);
+  assert.ok(Math.abs(perimeter(straight) - expected) < 0.01, `${perimeter(straight)}`);
+
+  // Driving back over the same ground, or pausing, adds no outline.
+  const outAndBack = [...straight, ...straight.slice().reverse()];
+  assert.ok(Math.abs(perimeter(outAndBack) - expected) < 0.01, `${perimeter(outAndBack)}`);
+  const paused = [...straight, pose(TRAVEL_M), pose(TRAVEL_M)];
+  assert.ok(Math.abs(perimeter(paused) - expected) < 0.01, `${perimeter(paused)}`);
 });
 
 // REQ-DEV-51, REQ-DEV-57
@@ -715,7 +810,8 @@ test('SSR renders FieldCanvas rollout legend, Gate/Zone tools, GateInspector, an
   assert.ok(canvasHtml.includes('data-testid="add-gate-tool"'), canvasHtml);
   assert.ok(canvasHtml.includes('data-testid="add-zone-tool"'), canvasHtml);
   assert.ok(canvasHtml.includes('data-testid="field-rollout-legend"'), canvasHtml);
-  assert.ok(canvasHtml.includes('MPCC'), canvasHtml);
+  assert.match(canvasHtml, /Planned \d+\.\d\ds/);
+  assert.match(canvasHtml, /Predicted \d+\.\d\ds/);
 
   const gateInspectorHtml = renderToStaticMarkup(
     React.createElement(RightInspector, {

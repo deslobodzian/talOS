@@ -409,6 +409,107 @@ export function computeSweptBumperEnvelope(
   return {frames, segments};
 }
 
+// Hulls are grown/shrunk by this much when clipping one outline against
+// another, so edges shared by neighbours are drawn once, not zero or two times.
+const OUTLINE_CLIP_EPS_M = 1e-4;
+
+export interface EnvelopeOutlineEdge {
+  a: Point2D;
+  b: Point2D;
+  status: BumperClearanceStatus;
+}
+
+// Parameter interval of segment a->b inside a CCW convex polygon offset
+// outward by `growM` (negative shrinks it), or null when it misses.
+function segmentInsideConvexHull(
+  a: Point2D,
+  b: Point2D,
+  hull: readonly Point2D[],
+  growM: number,
+): [number, number] | null {
+  let t0 = 0;
+  let t1 = 1;
+  for (let i = 0; i < hull.length; i++) {
+    const p = hull[i];
+    const q = hull[(i + 1) % hull.length];
+    const ex = q.x_m - p.x_m;
+    const ey = q.y_m - p.y_m;
+    const len = Math.hypot(ex, ey);
+    if (len < MIN_TANGENT_NORM_M) continue;
+    // Signed distance to the edge line, positive on the inner (left) side.
+    const da =
+      (ex * (a.y_m - p.y_m) - ey * (a.x_m - p.x_m)) / len + growM;
+    const db =
+      (ex * (b.y_m - p.y_m) - ey * (b.x_m - p.x_m)) / len + growM;
+    if (da < 0 && db < 0) return null;
+    if (da < 0) t0 = Math.max(t0, da / (da - db));
+    else if (db < 0) t1 = Math.min(t1, da / (da - db));
+    if (t0 >= t1) return null;
+  }
+  return [t0, t1];
+}
+
+// Outer boundary of the union of swept hulls: every hull edge minus the parts
+// covered by other hulls. Drawing hull edges directly shows each intermediate
+// robot pose and buries the path under a grid.
+export function computeEnvelopeOutline(
+  segments: readonly SweptBumperSegment[],
+): EnvelopeOutlineEdge[] {
+  const boxes = segments.map(({hull}) => ({
+    minX: Math.min(...hull.map(p => p.x_m)),
+    maxX: Math.max(...hull.map(p => p.x_m)),
+    minY: Math.min(...hull.map(p => p.y_m)),
+    maxY: Math.max(...hull.map(p => p.y_m)),
+  }));
+  const edges: EnvelopeOutlineEdge[] = [];
+  segments.forEach(({hull, status}, i) => {
+    if (hull.length < 3) return;
+    const neighbours: number[] = [];
+    for (let j = 0; j < segments.length; j++) {
+      if (
+        j !== i &&
+        segments[j].hull.length >= 3 &&
+        boxes[j].minX <= boxes[i].maxX &&
+        boxes[j].maxX >= boxes[i].minX &&
+        boxes[j].minY <= boxes[i].maxY &&
+        boxes[j].maxY >= boxes[i].minY
+      ) {
+        neighbours.push(j);
+      }
+    }
+    for (let k = 0; k < hull.length; k++) {
+      const a = hull[k];
+      const b = hull[(k + 1) % hull.length];
+      let visible: [number, number][] = [[0, 1]];
+      for (const j of neighbours) {
+        const covered = segmentInsideConvexHull(
+          a,
+          b,
+          segments[j].hull,
+          j < i ? OUTLINE_CLIP_EPS_M : -OUTLINE_CLIP_EPS_M,
+        );
+        if (!covered) continue;
+        visible = visible.flatMap(([lo, hi]) => {
+          const parts: [number, number][] = [
+            [lo, Math.min(hi, covered[0])],
+            [Math.max(lo, covered[1]), hi],
+          ];
+          return parts.filter(([x, y]) => y > x);
+        });
+        if (visible.length === 0) break;
+      }
+      const lerp = (t: number): Point2D => ({
+        x_m: a.x_m + (b.x_m - a.x_m) * t,
+        y_m: a.y_m + (b.y_m - a.y_m) * t,
+      });
+      for (const [lo, hi] of visible) {
+        edges.push({a: lerp(lo), b: lerp(hi), status});
+      }
+    }
+  });
+  return edges;
+}
+
 export function computeGateLaneGeometry(
   gate: SpatialGate,
   alliance: Alliance,

@@ -202,21 +202,26 @@ function drawGripCenterline(
     ctx.setLineDash([7, 5]);
   }
   ctx.lineWidth = dashed ? 2.0 : 2.5;
-  for (let i = 1; i < samples.length; i++) {
-    const prev = samples[i - 1];
-    const cur = samples[i];
-    const p0 = fieldToCanvas(prev.x_m, prev.y_m, proj);
-    const p1 = fieldToCanvas(cur.x_m, cur.y_m, proj);
-    const peakGrip = Math.max(...cur.wheel_grip);
-    ctx.strokeStyle =
-      peakGrip > GRIP_OVER_THRESHOLD
-        ? pal.gripOver
-        : peakGrip >= GRIP_WARN_THRESHOLD
-          ? pal.gripWarn
-          : pal.path;
+  const gripColor = (s: EvaluatedSample) => {
+    const peakGrip = Math.max(...s.wheel_grip);
+    return peakGrip > GRIP_OVER_THRESHOLD
+      ? pal.gripOver
+      : peakGrip >= GRIP_WARN_THRESHOLD
+        ? pal.gripWarn
+        : pal.path;
+  };
+  // Stroke each same-colored run as one polyline: samples are closer together
+  // than a dash, and the pattern restarts on every stroke.
+  for (let i = 1; i < samples.length; ) {
+    const color = gripColor(samples[i]);
+    const p0 = fieldToCanvas(samples[i - 1].x_m, samples[i - 1].y_m, proj);
+    ctx.strokeStyle = color;
     ctx.beginPath();
     ctx.moveTo(p0.x, p0.y);
-    ctx.lineTo(p1.x, p1.y);
+    for (; i < samples.length && gripColor(samples[i]) === color; i++) {
+      const p = fieldToCanvas(samples[i].x_m, samples[i].y_m, proj);
+      ctx.lineTo(p.x, p.y);
+    }
     ctx.stroke();
   }
   ctx.restore();
