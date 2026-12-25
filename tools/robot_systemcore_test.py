@@ -610,6 +610,130 @@ class RobotSystemCoreTest(unittest.TestCase):
                         )
                     self.assertNotIn(secret_var, os.environ)
 
+    # REQ-OPS-56: Companion auto-discovery orders configured mDNS, 10.TE.AM.11,
+    # and default mDNS fallbacks across deploy and operational verbs.
+    def test_companion_auto_discovery_candidates_and_verbs(self):
+        from tools.robot_cli import discovery as robot_discovery
+
+        self.assertEqual(
+            robot_discovery.companion_discovery_candidates(5687, configured_address="auto"),
+            ["10.56.87.11", "vision-mini.local", "companion.local"],
+        )
+        self.assertEqual(
+            robot_discovery.companion_discovery_candidates(
+                5687, hostname="outliers", configured_address="auto"
+            ),
+            ["outliers.local", "10.56.87.11", "vision-mini.local", "companion.local"],
+        )
+        self.assertEqual(
+            robot_discovery.companion_discovery_candidates(
+                5687, hostname="vision-mini", configured_address="vision-mini.local"
+            ),
+            ["vision-mini.local", "10.56.87.11", "companion.local"],
+        )
+        self.assertEqual(
+            robot_discovery.companion_discovery_candidates(None, configured_address="auto"),
+            ["vision-mini.local", "companion.local"],
+        )
+
+        # Dry-run returns primary candidate and full auto-discover order without probing.
+        probed = []
+        addr_dr, note_dr = robot_discovery.resolve_companion_address(
+            "auto", None, 5687, dry_run=True,
+            probe_fn=lambda h, _t: probed.append(h) or False,
+        )
+        self.assertEqual(addr_dr, "10.56.87.11")
+        self.assertEqual(
+            note_dr,
+            "auto-discover order: 10.56.87.11, vision-mini.local, companion.local",
+        )
+        self.assertEqual(probed, [])
+
+        # Live resolution returns the first reachable candidate and preserves user@.
+        addr_ip, note_ip = robot_discovery.resolve_companion_address(
+            "robot@auto", None, 5687, dry_run=False,
+            probe_fn=lambda h, _t: h == "10.56.87.11",
+        )
+        self.assertEqual(addr_ip, "robot@10.56.87.11")
+        self.assertIn("discovered companion at 10.56.87.11", note_ip or "")
+
+        addr_fb, note_fb = robot_discovery.resolve_companion_address(
+            "vision-mini.local", None, 5687, dry_run=False,
+            probe_fn=lambda h, _t: h == "10.56.87.11",
+        )
+        self.assertEqual(addr_fb, "10.56.87.11")
+        self.assertIn("vision-mini.local unreachable; discovered companion at 10.56.87.11", note_fb or "")
+
+        # Explicit IPv4 or CLI host override skips probing completely.
+        addr_static, note_static = robot_discovery.resolve_companion_address(
+            "10.56.87.11", None, 5687, dry_run=False,
+            probe_fn=lambda h, _t: probed.append(h) or False,
+        )
+        self.assertEqual((addr_static, note_static), ("10.56.87.11", None))
+        addr_ovr, note_ovr = robot_discovery.resolve_companion_address(
+            "auto", "10.0.0.99", 5687, dry_run=False,
+            probe_fn=lambda h, _t: probed.append(h) or False,
+        )
+        self.assertEqual((addr_ovr, note_ovr), ("auto", None))
+        self.assertEqual(probed, [])
+
+        with self.assertRaisesRegex(RuntimeError, "could not auto-discover companion"):
+            robot_discovery.resolve_companion_address(
+                "auto", None, 5687, dry_run=False, probe_fn=lambda _h, _t: False
+            )
+
+        # CLI dry-run across deploy --all, deploy --companion, and operational verbs.
+        scratch = ScratchGitRepo({
+            "MODULE.bazel": 'module(name = "comp_auto_robot")\n',
+            "deploy.toml": (
+                "[robot]\nteam = 5687\n\n"
+                "[main_processor]\nplatform = \"systemcore\"\naddress = \"robot.local\"\n"
+                "ssh_user = \"systemcore\"\nstudio_port = 5804\n\n"
+                "[companion]\nplatform = \"macos\"\naddress = \"auto\"\n"
+                "prefix = \"/opt/talos\"\nstudio_port = 0\n"
+                "bundle = \"//main_processor:vision_bundle\"\n"
+                "no_studio = \"//main_processor:vision_bundle\"\n\n"
+                "[bundles]\ndefault = \"//main_processor:robot_bundle_studio\"\n"
+                "no_studio = \"//main_processor:robot_bundle\"\n"
+            ),
+        })
+        self.addCleanup(scratch.close)
+        repo = os.path.realpath(str(scratch.path))
+
+        dest = os.path.join(self.tmp, "comp_fetch")
+        for argv, needle in (
+            (["deploy", "--companion", "--dry-run"], "auto-discover order: 10.56.87.11, vision-mini.local, companion.local"),
+            (["deploy", "--all", "--dry-run", "--no-color"], "10.56.87.11"),
+            (["status", "--companion", "--dry-run"], "10.56.87.11"),
+            (["provision", "--companion", "--dry-run"], "10.56.87.11"),
+            (["rollback", "--companion", "--dry-run"], "10.56.87.11"),
+            (["logs", "--companion", "--dry-run"], "10.56.87.11"),
+            (["fetch", dest, "--companion", "--dry-run"], "10.56.87.11"),
+            (["diagnose", "--companion", "--dry-run"], "10.56.87.11"),
+        ):
+            with self.subTest(argv=argv):
+                out = io.StringIO()
+                err = io.StringIO()
+                with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+                    rc = robot_main.main(["--repo", repo, *argv])
+                self.assertEqual(rc, 0, f"{argv}: {out.getvalue()}\n{err.getvalue()}")
+                self.assertIn(needle, out.getvalue())
+
+        # Parallel probe honors priority order and bounds slow failures.
+        with mock.patch.object(
+            robot_discovery,
+            "_tcp_ssh_reachable_sync",
+            side_effect=lambda h, _t: h in ("10.56.87.11", "companion.local"),
+        ):
+            self.assertEqual(
+                robot_discovery._probe_candidates(
+                    ["vision-mini.local", "10.56.87.11", "companion.local"],
+                    robot_discovery._tcp_ssh_reachable,
+                    timeout_s=0.25,
+                ),
+                "10.56.87.11",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

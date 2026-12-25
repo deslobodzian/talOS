@@ -26,6 +26,14 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
     role = "companion" if getattr(args, "companion", False) else "main_processor"
     host_label = "Companion" if role == "companion" else "Main processor"
     cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
+    is_sc_cfg = systemcore.is_systemcore_config(cfg)
+    cfg["address"], disc_note = systemcore.resolve_host_address(
+        cfg, args.host, bool(args.dry_run)
+    )
+    if disc_note and not args.dry_run:
+        config.say(f"discover: {disc_note}")
+    if is_sc_cfg and not cfg["ssh_user"] and "@" not in cfg["address"]:
+        cfg["ssh_user"] = systemcore.SYSTEMCORE_DEFAULT_USER
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
             cfg, role, "address", f"{host_label} IP or SSH host",
@@ -48,8 +56,10 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
 
     plan = [
         f"Target {host_label.lower()}: {target} (prefix {cfg['prefix']})",
-        "Stage 0: constant-command preflight (OS, arch, SystemCore/macOS probes)",
     ]
+    if disc_note and args.dry_run:
+        plan.append(f"Discovery: {disc_note}")
+    plan.append("Stage 0: constant-command preflight (OS, arch, SystemCore/macOS probes)")
     if build_host:
         plan.append("Stage 1 [user TTY, streaming]: install build toolchain via tools/setup.sh --yes")
     plan.append(

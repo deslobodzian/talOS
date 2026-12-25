@@ -50,6 +50,11 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
     host_label = "Companion" if role == "companion" else "Main processor"
     bundle_sec = "companion" if role == "companion" else "bundles"
     bundle_key = "bundle" if role == "companion" else "default"
+    cfg["address"], disc_note = systemcore.resolve_host_address(
+        cfg, args.host, bool(args.dry_run)
+    )
+    if disc_note and not args.dry_run:
+        config.say(f"discover: {disc_note}")
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
             cfg, role, "address", f"{host_label} IP or SSH host",
@@ -93,6 +98,8 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
                 mode_desc = f"auto (push if remote matches {local_os}/{local_arch} or is SystemCore, else remote-build)"
             config.say(config._bold(f"Plan ({role}):"))
             config.say(f"  - Target: {target} (prefix {cfg['prefix']})")
+            if disc_note:
+                config.say(f"  - Discovery: {disc_note}")
             config.say(f"  - Mode: {mode_desc}, bundle: {cfg['bundle']}")
             config.say("  - Pre-flight enabled-robot safety gate (blocks build & symlink flip if enabled)")
             config.say("  - Build + remote tools/deploy.sh install (warm-up + graph check + atomic flip)")

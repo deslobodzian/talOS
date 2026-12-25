@@ -4,6 +4,8 @@ Modules (acyclic bottom-up dependency order):
 - config: terminal output helpers, fail-closed input validators, tool-file
   lookup, strict `deploy.toml` parsing/editing, safety-gate verdict handling,
   and local subnet reachability checks.
+- discovery: SystemCore and companion auto-discovery candidate ordering and
+  bounded-timeout SSH reachability probing.
 - transport: SSH ControlMaster session management, OpenSSH fixed-argv quoting,
   stdin-framed `python3 -I` remote-agent execution, and non-sudo interactive
   TTY execution.

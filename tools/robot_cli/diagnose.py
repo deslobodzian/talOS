@@ -535,6 +535,14 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
         return _print_triage_report(session_dir, repo_abs, siblings, tail_lines)
 
     cfg = config.resolve_config(repo_dir, host_override=host_override, role=role)
+    is_sc_cfg = systemcore.is_systemcore_config(cfg)
+    cfg["address"], disc_note = systemcore.resolve_host_address(
+        cfg, host_override, bool(args.dry_run)
+    )
+    if disc_note:
+        config.say(f"discover: {disc_note}")
+    if is_sc_cfg and not cfg["ssh_user"] and "@" not in cfg["address"]:
+        cfg["ssh_user"] = systemcore.SYSTEMCORE_DEFAULT_USER
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
             cfg, role, "address", f"{host_label} IP or SSH host",

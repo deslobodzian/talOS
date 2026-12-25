@@ -9,7 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import config, deploy_ui, systemcore, transport, workspace
 
@@ -45,26 +45,38 @@ def _selected_roles(args: argparse.Namespace, repo_dir: str) -> List[str]:
     return ["companion" if use_companion else "main_processor"]
 
 
-def _status_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
-    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
-    host_label = "Companion" if role == "companion" else "Main processor"
+def _resolve_target(
+    cfg: Dict[str, Any],
+    host_override: Optional[str],
+    role: str,
+    host_label: str,
+    *,
+    dry_run: bool = False,
+) -> Tuple[str, bool]:
     is_sc_cfg = systemcore.is_systemcore_config(cfg)
     if is_sc_cfg and "studio_port" not in cfg["raw"].get(role, {}):
         cfg["studio_port"] = systemcore.SYSTEMCORE_DEFAULT_STUDIO_PORT
-    if is_sc_cfg:
-        cfg["address"], disc_note = systemcore.resolve_systemcore_address(
-            cfg["address"], args.host, cfg.get("team"), bool(args.dry_run)
-        )
-        if disc_note:
-            config.say(f"discover: {disc_note}")
-        if not cfg["ssh_user"] and "@" not in cfg["address"]:
-            cfg["ssh_user"] = systemcore.SYSTEMCORE_DEFAULT_USER
+    cfg["address"], disc_note = systemcore.resolve_host_address(
+        cfg, host_override, dry_run
+    )
+    if disc_note:
+        config.say(f"discover: {disc_note}")
+    if is_sc_cfg and not cfg["ssh_user"] and "@" not in cfg["address"]:
+        cfg["ssh_user"] = systemcore.SYSTEMCORE_DEFAULT_USER
     if not cfg["address"]:
         cfg["address"] = config.require_fact(
             cfg, role, "address", f"{host_label} IP or SSH host",
             "<host>", config.validate_host,
         )
-    target = config._ssh_target(cfg)
+    return config._ssh_target(cfg), is_sc_cfg
+
+
+def _status_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
+    cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
+    host_label = "Companion" if role == "companion" else "Main processor"
+    target, is_sc_cfg = _resolve_target(
+        cfg, args.host, role, host_label, dry_run=bool(args.dry_run)
+    )
     if args.dry_run:
         config.say(
             f"[dry-run] would read {host_label.lower()} service, live manifest, "
@@ -147,12 +159,7 @@ def cmd_status(args: argparse.Namespace, repo_dir: str) -> int:
 def _check_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
     cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
     host_label = "Companion" if role == "companion" else "Main processor"
-    if not cfg["address"]:
-        cfg["address"] = config.require_fact(
-            cfg, role, "address", f"{host_label} IP or SSH host",
-            "<host>", config.validate_host,
-        )
-    target = config._ssh_target(cfg)
+    target, _ = _resolve_target(cfg, args.host, role, host_label, dry_run=False)
     with systemcore.open_host_ssh(cfg, target) as ssh:
         s0 = ssh.stage0_probe()
         sc_tag = " [SystemCore]" if s0.get("systemcore") else ""
@@ -223,12 +230,9 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
     role = _host_role(args)
     host_label = "Companion" if role == "companion" else "Main processor"
     cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
-    if not cfg["address"]:
-        cfg["address"] = config.require_fact(
-            cfg, role, "address", f"{host_label} IP or SSH host",
-            "<host>", config.validate_host,
-        )
-    target = config._ssh_target(cfg)
+    target, _ = _resolve_target(
+        cfg, args.host, role, host_label, dry_run=bool(args.dry_run)
+    )
     config.say(config._bold("Plan (rollback):"))
     config.say(f"  - Target: {target} (prefix {cfg['prefix']})")
     config.say("  - Pre-flight enabled-robot safety gate BEFORE swapping current/previous")
@@ -318,12 +322,9 @@ def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
     role = _host_role(args)
     host_label = "Companion" if role == "companion" else "Main processor"
     cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
-    if not cfg["address"]:
-        cfg["address"] = config.require_fact(
-            cfg, role, "address", f"{host_label} IP or SSH host",
-            "<host>", config.validate_host,
-        )
-    target = config._ssh_target(cfg)
+    target, _ = _resolve_target(
+        cfg, args.host, role, host_label, dry_run=bool(args.dry_run)
+    )
     if args.dry_run:
         parts: List[str] = []
         if session is not None:
@@ -369,12 +370,9 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
     role = _host_role(args)
     host_label = "Companion" if role == "companion" else "Main processor"
     cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
-    if not cfg["address"]:
-        cfg["address"] = config.require_fact(
-            cfg, role, "address", f"{host_label} IP or SSH host",
-            "<host>", config.validate_host,
-        )
-    target = config._ssh_target(cfg)
+    target, _ = _resolve_target(
+        cfg, args.host, role, host_label, dry_run=bool(args.dry_run)
+    )
     # Resolve relative paths against BUILD_WORKING_DIRECTORY under `bazel run`.
     base_cwd = os.environ.get("BUILD_WORKING_DIRECTORY") or os.getcwd()
     dest = args.dest if os.path.isabs(args.dest) else os.path.normpath(os.path.join(base_cwd, args.dest))
@@ -421,12 +419,7 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
         return systemcore.cleanup_systemcore(args, repo_dir, role=role)
     host_label = "Companion" if role == "companion" else "Main processor"
     cfg = config.resolve_config(repo_dir, host_override=args.host, role=role)
-    if not cfg["address"]:
-        cfg["address"] = config.require_fact(
-            cfg, role, "address", f"{host_label} IP or SSH host",
-            "<host>", config.validate_host,
-        )
-    target = config._ssh_target(cfg)
+    target, _ = _resolve_target(cfg, args.host, role, host_label, dry_run=False)
     with systemcore.open_host_ssh(cfg, target) as ssh:
         preview = ssh.call_agent("clean", {
             "prefix": cfg["prefix"],

@@ -1479,6 +1479,7 @@ py_library(
         "robot_cli/deploy.py",
         "robot_cli/deploy_ui.py",
         "robot_cli/diagnose.py",
+        "robot_cli/discovery.py",
         "robot_cli/ops.py",
         "robot_cli/provision.py",
         "robot_cli/systemcore.py",

@@ -25,7 +25,6 @@ import getpass
 import os
 import secrets
 import shutil
-import socket
 import stat
 import struct
 import subprocess
@@ -34,7 +33,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import config, deploy_ui, transport, workspace
+from . import config, deploy_ui, discovery, transport, workspace
 
 TARGET_OS = "Linux"
 TARGET_ARCH = "aarch64"
@@ -43,11 +42,11 @@ SYSTEMCORE_DEFAULT_USER = "systemcore"
 SYSTEMCORE_DEFAULT_PASSWORD = "systemcore"
 # 5804 avoids SystemCore's built-in limelight_visionserver on TCP 5800.
 SYSTEMCORE_DEFAULT_STUDIO_PORT = 5804
-SYSTEMCORE_MDNS_HOST = "robot.local"
-SYSTEMCORE_USB_MAC_IP = "172.27.0.1"
-SYSTEMCORE_USB_WIN_IP = "172.26.0.1"
-SYSTEMCORE_SSH_PORT = 22
-DISCOVERY_PROBE_TIMEOUT_S = 0.75
+SYSTEMCORE_MDNS_HOST = discovery.SYSTEMCORE_MDNS_HOST
+SYSTEMCORE_USB_MAC_IP = discovery.SYSTEMCORE_USB_MAC_IP
+SYSTEMCORE_USB_WIN_IP = discovery.SYSTEMCORE_USB_WIN_IP
+SYSTEMCORE_SSH_PORT = discovery.SSH_PORT
+DISCOVERY_PROBE_TIMEOUT_S = discovery.DISCOVERY_PROBE_TIMEOUT_S
 PASSWORD_ENV_VAR = "TALOS_SYSTEMCORE_PASSWORD"
 ASKPASS_SECRET_ENV_VAR = "_TALOS_SSH_ASKPASS_SECRET"
 SYSTEMCORE_BAZEL_FLAGS: Tuple[str, ...] = ("--config=release", "--config=systemcore")
@@ -556,21 +555,11 @@ def _verify_studio_http(
 
 def systemcore_discovery_candidates(team: Optional[int]) -> List[str]:
     """Ordered WPILib SystemCore auto-discovery targets (mDNS, 10.TE.AM.2, USB-C)."""
-    cands = [SYSTEMCORE_MDNS_HOST]
-    if isinstance(team, int) and not isinstance(team, bool) and 1 <= team <= config.MAX_TEAM_NUMBER:
-        cands.append(f"10.{team // 100}.{team % 100}.2")
-    for ip in (SYSTEMCORE_USB_MAC_IP, SYSTEMCORE_USB_WIN_IP):
-        if ip not in cands:
-            cands.append(ip)
-    return cands
+    return discovery.systemcore_discovery_candidates(team)
 
 
 def _tcp_ssh_reachable(host: str, timeout_s: float = DISCOVERY_PROBE_TIMEOUT_S) -> bool:
-    try:
-        with socket.create_connection((host, SYSTEMCORE_SSH_PORT), timeout=timeout_s):
-            return True
-    except OSError:
-        return False
+    return discovery._tcp_ssh_reachable(host, timeout_s)
 
 
 def resolve_systemcore_address(
@@ -578,27 +567,33 @@ def resolve_systemcore_address(
     host_override: Optional[str],
     team: Optional[int],
     dry_run: bool,
-    probe_fn: Callable[[str, float], bool] = _tcp_ssh_reachable,
+    probe_fn: Callable[[str, float], bool] = discovery._tcp_ssh_reachable,
 ) -> Tuple[str, Optional[str]]:
     """Resolve `robot.local` / unset address via mDNS with 10.TE.AM.2 and USB-C fallback."""
-    addr = (configured_address or "").strip()
-    if host_override or (addr and addr.lower() != SYSTEMCORE_MDNS_HOST):
-        return addr, None
-    cands = systemcore_discovery_candidates(team)
-    if dry_run:
-        return SYSTEMCORE_MDNS_HOST, f"auto-discover order: {', '.join(cands)}"
-    for cand in cands:
-        if probe_fn(cand, DISCOVERY_PROBE_TIMEOUT_S):
-            note = (
-                None
-                if cand == SYSTEMCORE_MDNS_HOST
-                else f"{SYSTEMCORE_MDNS_HOST} unreachable; discovered SystemCore at {cand}"
-            )
-            return cand, note
-    raise RuntimeError(
-        f"could not auto-discover SystemCore over SSH (tried {', '.join(cands)}); "
-        "pass an explicit host or check network/USB-C connection"
+    return discovery.resolve_systemcore_address(
+        configured_address, host_override, team, dry_run, probe_fn=probe_fn
     )
+
+
+def resolve_host_address(
+    cfg: Dict[str, Any],
+    host_override: Optional[str],
+    dry_run: bool,
+) -> Tuple[str, Optional[str]]:
+    """Resolve auto-discoverable addresses for SystemCore or companion hosts."""
+    if is_systemcore_config(cfg):
+        return resolve_systemcore_address(
+            cfg["address"], host_override, cfg.get("team"), dry_run
+        )
+    if cfg.get("role") == "companion":
+        return discovery.resolve_companion_address(
+            cfg["address"],
+            host_override,
+            cfg.get("team"),
+            hostname=cfg.get("hostname", ""),
+            dry_run=dry_run,
+        )
+    return cfg["address"], None
 
 
 def _build_and_verify_bundle(
