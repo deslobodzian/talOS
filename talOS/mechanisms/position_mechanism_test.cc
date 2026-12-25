@@ -1003,7 +1003,7 @@ struct UnitGoalNode {
 };
 
 // Goals and readings with units match the plain mechanism rotations, a
-// distance through travel_per_rot_m. REQ-DEV-58
+// distance through travel_per_rot_m. REQ-DEV-61
 TEST(PositionMechanism, TakesGoalsWithUnits) {
   const auto toml = [](std::string_view params) {
     return MechRobotToml(AbsoluteMechSub(

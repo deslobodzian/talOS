@@ -13,7 +13,7 @@ using namespace talos::units::literals;
 static_assert(sizeof(units::turn_t) == sizeof(double));
 static_assert(std::is_trivially_copyable_v<units::turn_t>);
 
-// The mistakes units exist to stop. REQ-DEV-58
+// The mistakes units exist to stop. REQ-DEV-61
 static_assert(std::is_convertible_v<units::degree_t, units::turn_t>);
 static_assert(!std::is_convertible_v<double, units::turn_t>);
 static_assert(!std::is_convertible_v<units::volt_t, units::turn_t>);

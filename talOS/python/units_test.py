@@ -1,4 +1,4 @@
-"""talos.units: conversions, and refusing to mix kinds. REQ-DEV-58"""
+"""talos.units: conversions, and refusing to mix kinds. REQ-DEV-61"""
 
 import math
 import unittest

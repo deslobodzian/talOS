@@ -128,7 +128,7 @@ class MechanismsTest(unittest.TestCase):
             self.sim.publish_target(msg, subsystem, "teleop", **fields)
             self.sim.step(0.005)
 
-    # REQ-DEV-58: units reach the motor converted, and the wrong kind never does.
+    # REQ-DEV-61: units reach the motor converted, and the wrong kind never does.
     def test_position_goal_with_units(self):
         arm = self.arm.arm
         for goal, rot in ((90 * deg, 0.25), (0.05 * meter, 0.5),
