@@ -77,9 +77,13 @@ py_test(
     },
     legacy_create_init = False,
     main = "auto_builder_mujoco_e2e_test.py",
+    # Under TSan the physics runs slower than real time and the gateway drops
+    # over half its steps, so a match ends before the drive it checks does.
+    # :sim_test runs these nodes and this gateway under TSan.
     tags = [
         "cpu:4",
         "e2e",
+        "no_tsan",
     ],
     deps = ["@rules_python//python/runfiles"],
 )
