@@ -4,9 +4,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
-#include <cstring>
+#include <cstdint>
 #include <limits>
 #include <numbers>
 #include <stdexcept>
@@ -26,6 +27,29 @@ namespace {
 using talos::testing::ThrowsContaining;
 
 constexpr double kHalfPi = 0.5 * std::numbers::pi;
+
+bool SameBits(double a, double b) {
+  return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b);
+}
+
+// Every member, and not the padding between them, whose value is unspecified.
+void ExpectBitIdentical(const MpccOutput& a, const MpccOutput& b) {
+  const auto& [vx, vy, omega, progress, contour, lag, heading, finished,
+               fallback, iterations, primal, dual, cap_hit] = a;
+  EXPECT_TRUE(SameBits(vx, b.vx_mps));
+  EXPECT_TRUE(SameBits(vy, b.vy_mps));
+  EXPECT_TRUE(SameBits(omega, b.omega_radps));
+  EXPECT_TRUE(SameBits(progress, b.progress_s_m));
+  EXPECT_TRUE(SameBits(contour, b.contour_error_m));
+  EXPECT_TRUE(SameBits(lag, b.lag_error_m));
+  EXPECT_TRUE(SameBits(heading, b.heading_error_rad));
+  EXPECT_EQ(finished, b.finished);
+  EXPECT_EQ(fallback, b.used_fallback);
+  EXPECT_EQ(iterations, b.iterations);
+  EXPECT_TRUE(SameBits(primal, b.primal_residual));
+  EXPECT_TRUE(SameBits(dual, b.dual_residual));
+  EXPECT_EQ(cap_hit, b.iteration_cap_hit);
+}
 
 // Realistic high-speed curved path threading two narrow corridor passages
 // (year-agnostic synthetic geometry) with tight 0.16 m corridors inside both
@@ -181,8 +205,8 @@ TEST(MpccLagCompensationTest, BitIdenticalWhenDisabled) {
             a.step(path, pose, vx, vy, omega, 0.02, frame, SpeedsFrame::kField);
         const MpccOutput ob =
             b.step(path, pose, vx, vy, omega, 0.02, frame, SpeedsFrame::kField);
-        ASSERT_EQ(std::memcmp(&oa, &ob, sizeof(MpccOutput)), 0)
-            << "tick=" << tick << " use_dyn=" << use_dyn;
+        ExpectBitIdentical(oa, ob);
+        ASSERT_FALSE(HasFailure()) << "tick=" << tick << " use_dyn=" << use_dyn;
         if (oa.finished) break;
         double cmd_vx = oa.vx_mps;
         double cmd_vy = oa.vy_mps;

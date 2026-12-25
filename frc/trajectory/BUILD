@@ -217,7 +217,8 @@ cc_test(
 
 cc_test(
     name = "mpcc_lag_compensation_test",
-    size = "small",
+    # Under ASan on a CI machine its closed-loop runs outlast small's 60 s.
+    size = "medium",
     srcs = ["mpcc_lag_compensation_test.cc"],
     deps = [
         ":mpcc_test_support",
