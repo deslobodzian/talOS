@@ -1,8 +1,12 @@
 """Hermetic unit tests for pretty deploy terminal UI and SystemCore health formatting (REQ-OPS-56)."""
 
+import ast
+import http.client
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -206,6 +210,367 @@ class DeployUITest(unittest.TestCase):
         self.assertEqual(ui_mod.format_source_summary("", "", 0), ("nogit", "dim"))
         with mock.patch("socket.gethostbyname", side_effect=AssertionError("must not resolve IP literal")):
             self.assertEqual(ui_mod.resolve_display_ip("10.12.34.2"), "")
+
+    @staticmethod
+    def _run_probe_script(
+        prefix: str, ip_stdout: str, session_id: str = ""
+    ) -> dict:
+        """Execute SYSTEMCORE_HEALTH_PROBE_SCRIPT hermetically with stubbed ip + HTTP."""
+        out = io.StringIO()
+
+        def fake_subproc_run(argv, **_kw):
+            if argv[:2] == ["ip", "-s"]:
+                return subprocess.CompletedProcess(argv, 0, ip_stdout, "")
+            raise AssertionError(f"unexpected subprocess.run: {argv}")
+
+        class _NoPhoenixConn:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def request(self, *_a, **_kw):
+                raise ConnectionRefusedError("stubbed")
+
+        with mock.patch.object(subprocess, "run", side_effect=fake_subproc_run), \
+             mock.patch.object(http.client, "HTTPConnection", _NoPhoenixConn), \
+             mock.patch.object(sys, "argv", ["probe", prefix, session_id]), \
+             mock.patch.object(sys, "stdout", out):
+            exec(compile(ui_mod.SYSTEMCORE_HEALTH_PROBE_SCRIPT, "<probe>", "exec"), {})
+        parsed = ui_mod.parse_systemcore_health(out.getvalue())
+        assert parsed is not None
+        return parsed
+
+    @staticmethod
+    def _sample_systemcore_ip_output() -> str:
+        def _idle_block(idx: int, name: str) -> str:
+            return (
+                f"{idx}: {name}: <NOARP,UP,LOWER_UP,ECHO> mtu 16 qdisc pfifo_fast state UP mode DEFAULT qlen 10\n"
+                "    link/can  promiscuity 0 minmtu 0 maxmtu 0\n"
+                "    can state ERROR-PASSIVE (berr-counter tx 0 rx 0) restart-ms 100\n"
+                "      bitrate 1000000 sample-point 0.750\n"
+                "      re-started bus-errors arbit-lost error-warn error-pass bus-off\n"
+                "      0          0          0          0          0          0\n"
+                "    RX:  bytes packets errors dropped  missed   mcast\n"
+                "             0       0      0       0       0       0\n"
+                "    TX:  bytes packets errors dropped carrier collsns\n"
+                "             0       0      0       0       0       0\n"
+            )
+
+        can_s2_block = (
+            "5: can_s2: <NOARP,UP,LOWER_UP,ECHO> mtu 72 qdisc pfifo_fast state UP mode DEFAULT qlen 10\n"
+            "    link/can  promiscuity 0 minmtu 0 maxmtu 0\n"
+            "    can <FD,TDC-AUTO> state ERROR-ACTIVE (berr-counter tx 0 rx 0) restart-ms 100\n"
+            "      bitrate 1000000 sample-point 0.750\n"
+            "      dbitrate 10000000 dsample-point 0.750\n"
+            "      re-started bus-errors arbit-lost error-warn error-pass bus-off\n"
+            "      0          1          0          0          0          0\n"
+            "    RX:  bytes packets errors dropped  missed   mcast\n"
+            "        320000    5000      0       0       0       0\n"
+            "    TX:  bytes packets errors dropped carrier collsns\n"
+            "         64000    1000      0       0       0       0\n"
+        )
+        return (
+            _idle_block(3, "can_s4")
+            + _idle_block(4, "can_s3")
+            + can_s2_block
+            + _idle_block(6, "can_s1")
+            + _idle_block(7, "can_s0")
+        )
+
+    # REQ-OPS-56
+    def test_systemcore_health_probe_script_parses_ip_counters_and_deployed_config(self) -> None:
+        ast.parse(
+            ui_mod.SYSTEMCORE_HEALTH_PROBE_SCRIPT,
+            filename="<systemcore_health_probe>",
+            feature_version=(3, 9),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "bundles", "b1")
+            os.makedirs(os.path.join(bundle, "config", "subsystems"))
+            with open(os.path.join(bundle, "bundle_manifest.toml"), "w", encoding="utf-8") as fh:
+                fh.write('config_path = "config/robot_field.toml"\n')
+            with open(os.path.join(bundle, "config", "robot_field.toml"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    "[robot]\n"
+                    "# bus = \"can_s0\" (commented out)\n"
+                    "systemcore_can_s2_fd = true  # 10M CTRE CAN FD\n"
+                )
+            with open(
+                os.path.join(bundle, "config", "subsystems", "drivetrain.toml"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write(
+                    "[motors.fl]\n"
+                    'bus = "can_s2"\n'
+                    '# bus = "can_s1"\n'
+                )
+            os.symlink(bundle, os.path.join(tmp, "current"))
+
+            parsed = self._run_probe_script(tmp, self._sample_systemcore_ip_output())
+            self.assertEqual(parsed["configured_buses"], ["can_s2"])
+            self.assertTrue(parsed["can_s2_fd_expected"])
+            by_name = {entry["name"]: entry for entry in parsed["can"]}
+            self.assertEqual(set(by_name), {"can_s0", "can_s1", "can_s2", "can_s3", "can_s4"})
+            self.assertEqual(by_name["can_s2"]["rx_packets"], 5000)
+            self.assertEqual(by_name["can_s2"]["tx_packets"], 1000)
+            self.assertEqual(by_name["can_s2"]["tx_err"], 0)
+            self.assertEqual(by_name["can_s2"]["rx_err"], 0)
+            self.assertEqual(by_name["can_s2"]["errors"], 1)
+            self.assertEqual(by_name["can_s0"]["rx_packets"], 0)
+            self.assertEqual(by_name["can_s0"]["tx_err"], 0)
+            self.assertEqual(by_name["can_s0"]["rx_err"], 0)
+
+            rows, notices = ui_mod.format_health_rows(parsed)
+            self.assertEqual(notices, [])
+            self.assertEqual(
+                rows,
+                [("CAN bus", "can_s2 (CAN FD 1M/10M, ERROR-ACTIVE, 1 err); +4 idle ports", "ok")],
+            )
+
+            # Commented-out systemcore_can_s2_fd must not set can_s2_fd_expected,
+            # and bus = "rio" maps to SystemCore's default can_s2.
+            with open(os.path.join(bundle, "config", "robot_field.toml"), "w", encoding="utf-8") as fh:
+                fh.write("# systemcore_can_s2_fd = true in another config\n[robot]\n")
+            with open(
+                os.path.join(bundle, "config", "subsystems", "drivetrain.toml"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write('[motors.fl]\nbus = "rio"\n')
+            parsed_no_fd = self._run_probe_script(tmp, self._sample_systemcore_ip_output())
+            self.assertEqual(parsed_no_fd["configured_buses"], ["can_s2"])
+            self.assertFalse(parsed_no_fd["can_s2_fd_expected"])
+
+        # Unreadable/missing prefix/current fails open to empty configured_buses,
+        # and absent berr-counter yields None tx_err/rx_err.
+        no_berr_ip = (
+            "5: can_s2: <NOARP,UP,LOWER_UP,ECHO> mtu 72 state UP\n"
+            "    can <FD> state ERROR-ACTIVE restart-ms 100\n"
+            "      bitrate 1000000\n"
+            "      dbitrate 10000000\n"
+            "    RX: bytes packets errors dropped overrun mcast\n"
+            "        1280 20 0 0 0 0\n"
+            "    TX: bytes packets errors dropped carrier collsns\n"
+            "         640 10 0 0 0 0\n"
+            "6: can_s0: <NOARP,UP,LOWER_UP,ECHO> mtu 16 state UP\n"
+            "    can state ERROR-WARNING (berr-counter tx 12 rx 3) restart-ms 100\n"
+            "      bitrate 1000000\n"
+            "    RX: bytes packets errors dropped overrun mcast\n"
+            "        640 10 1 0 0 0\n"
+            "    TX: bytes packets errors dropped carrier collsns\n"
+            "        320 5 0 0 0 0\n"
+        )
+        parsed_missing = self._run_probe_script("/nonexistent/talos/prefix", no_berr_ip)
+        self.assertEqual(parsed_missing["configured_buses"], [])
+        self.assertFalse(parsed_missing["can_s2_fd_expected"])
+        self.assertIsNone(parsed_missing["can"][0]["tx_err"])
+        self.assertIsNone(parsed_missing["can"][0]["rx_err"])
+        self.assertEqual(parsed_missing["can"][0]["rx_packets"], 20)
+        self.assertEqual(parsed_missing["can"][0]["tx_packets"], 10)
+        self.assertEqual(parsed_missing["can"][1]["tx_err"], 12)
+        self.assertEqual(parsed_missing["can"][1]["rx_err"], 3)
+
+        # Flat prefix/current/*.toml and inline tables are also discovered.
+        with tempfile.TemporaryDirectory() as flat_tmp:
+            cur = os.path.join(flat_tmp, "current")
+            os.makedirs(cur)
+            with open(os.path.join(cur, "robot.toml"), "w", encoding="utf-8") as fh:
+                fh.write('fl = { can_id = 1, bus = "can_s0" }\n')
+            parsed_flat = self._run_probe_script(flat_tmp, no_berr_ip)
+            self.assertEqual(parsed_flat["configured_buses"], ["can_s0"])
+            self.assertFalse(parsed_flat["can_s2_fd_expected"])
+
+    # REQ-OPS-56
+    def test_format_health_rows_systemcore_snapshot_and_fault_grading(self) -> None:
+        def _idle(name: str) -> dict:
+            return {
+                "name": name,
+                "fd": False,
+                "state": "ERROR-PASSIVE",
+                "bitrate": 1_000_000,
+                "dbitrate": 0,
+                "errors": 0,
+                "rx_packets": 0,
+                "tx_packets": 0,
+                "tx_err": 0,
+                "rx_err": 0,
+            }
+
+        def _can_s2(**overrides) -> dict:
+            base = {
+                "name": "can_s2",
+                "fd": True,
+                "state": "ERROR-ACTIVE",
+                "bitrate": 1_000_000,
+                "dbitrate": 10_000_000,
+                "errors": 1,
+                "rx_packets": 5000,
+                "tx_packets": 1000,
+                "tx_err": 0,
+                "rx_err": 0,
+            }
+            base.update(overrides)
+            return base
+
+        # Exact SystemCore 5-port snapshot with 1 boot-switch transient err on can_s2 -> ok.
+        snap = {
+            "can": [_idle("can_s4"), _idle("can_s3"), _can_s2(), _idle("can_s1"), _idle("can_s0")],
+            "configured_buses": ["can_s2"],
+            "can_s2_fd_expected": True,
+        }
+        rows, notices = ui_mod.format_health_rows(snap)
+        self.assertEqual(notices, [])
+        self.assertEqual(
+            rows,
+            [("CAN bus", "can_s2 (CAN FD 1M/10M, ERROR-ACTIVE, 1 err); +4 idle ports", "ok")],
+        )
+
+        # Same snapshot when configured_buses is absent/empty still ignores idle unplugged ports.
+        rows_unconf, _ = ui_mod.format_health_rows({"can": snap["can"]})
+        self.assertEqual(
+            rows_unconf,
+            [("CAN bus", "can_s2 (CAN FD 1M/10M, ERROR-ACTIVE, 1 err); +4 idle ports", "ok")],
+        )
+
+        # CAN 2.0 on can_s2 is ok when FD is not expected and errors == 0.
+        rows_can20_ok, _ = ui_mod.format_health_rows({
+            "can": [_can_s2(fd=False, dbitrate=0, errors=0), _idle("can_s0")],
+            "configured_buses": ["can_s2"],
+            "can_s2_fd_expected": False,
+        })
+        self.assertEqual(
+            rows_can20_ok,
+            [("CAN bus", "can_s2 (CAN 2.0 1M, ERROR-ACTIVE, 0 err); +1 idle port", "ok")],
+        )
+
+        # Transient error bound: errors == CAN_FD_SWITCH_TRANSIENT_ERR_MAX is ok, +1 warns.
+        rows_at_max, _ = ui_mod.format_health_rows({
+            "can": [_can_s2(errors=ui_mod.CAN_FD_SWITCH_TRANSIENT_ERR_MAX)],
+            "configured_buses": ["can_s2"],
+            "can_s2_fd_expected": True,
+        })
+        self.assertEqual(rows_at_max[0][2], "ok")
+
+        # Unconfigured bus actively receiving traffic is still displayed and graded.
+        active_s0 = _idle("can_s0")
+        active_s0.update({"state": "ERROR-ACTIVE", "rx_packets": 250})
+        rows_extra_active, _ = ui_mod.format_health_rows({
+            "can": [_can_s2(), active_s0, _idle("can_s1")],
+            "configured_buses": ["can_s2"],
+            "can_s2_fd_expected": True,
+        })
+        self.assertEqual(rows_extra_active[0][2], "ok")
+        self.assertIn("can_s0 (CAN 2.0 1M, ERROR-ACTIVE, 0 err)", rows_extra_active[0][1])
+        self.assertIn("+1 idle port", rows_extra_active[0][1])
+
+        # Real failure cases MUST still warn.
+        fault_cases = [
+            (
+                "can_s2 cumulative errors just above transient bound",
+                {
+                    "can": [_can_s2(errors=ui_mod.CAN_FD_SWITCH_TRANSIENT_ERR_MAX + 1)],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "can_s2 ERROR-PASSIVE",
+                {
+                    "can": [_idle("can_s4"), _can_s2(state="ERROR-PASSIVE", errors=0), _idle("can_s0")],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "can_s2 BUS-OFF",
+                {
+                    "can": [_can_s2(state="BUS-OFF", errors=0)],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "can_s2 live tx_err > 0",
+                {
+                    "can": [_can_s2(tx_err=8, rx_err=0, errors=1), _idle("can_s0")],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "can_s2 live rx_err > 0",
+                {
+                    "can": [_can_s2(tx_err=0, rx_err=3, errors=0)],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "can_s2 cumulative errors exceed transient bound",
+                {
+                    "can": [_can_s2(errors=10), _idle("can_s0")],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "can_s2 stuck on CAN 2.0 when FD expected",
+                {
+                    "can": [_can_s2(fd=False, dbitrate=0, errors=0), _idle("can_s0")],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "configured native port missing/down",
+                {
+                    "can": [_idle("can_s0"), _idle("can_s1")],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": True,
+                },
+            ),
+            (
+                "CAN 2.0 bus with 1 err does not get FD switch tolerance",
+                {
+                    "can": [_can_s2(fd=False, dbitrate=0, errors=1)],
+                    "configured_buses": ["can_s2"],
+                    "can_s2_fd_expected": False,
+                },
+            ),
+            (
+                "all ports passive with no configured_buses",
+                {
+                    "can": [_idle("can_s0"), _idle("can_s2")],
+                },
+            ),
+            (
+                "legacy entry with errors=1 and no live berr/rx fields",
+                {
+                    "can": [{
+                        "name": "can_s2",
+                        "fd": True,
+                        "state": "ERROR-ACTIVE",
+                        "bitrate": 1_000_000,
+                        "dbitrate": 10_000_000,
+                        "errors": 1,
+                    }],
+                },
+            ),
+        ]
+        for label, payload in fault_cases:
+            with self.subTest(case=label):
+                bad_rows, _ = ui_mod.format_health_rows(payload)
+                self.assertEqual(len(bad_rows), 1)
+                self.assertEqual(bad_rows[0][0], "CAN bus")
+                self.assertEqual(bad_rows[0][2], "warn", bad_rows)
+
+        # Live berr-counter > 0 surfaces in the row text for pit triage.
+        berr_rows, _ = ui_mod.format_health_rows({
+            "can": [_can_s2(tx_err=8, rx_err=2, errors=1)],
+            "configured_buses": ["can_s2"],
+            "can_s2_fd_expected": True,
+        })
+        self.assertIn("berr 8/2", berr_rows[0][1])
 
 
 if __name__ == "__main__":

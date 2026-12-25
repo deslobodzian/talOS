@@ -450,6 +450,166 @@ class RobotSystemCoreTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not a Linux ELF"):
             robot_systemcore.verify_systemcore_bundle(bad_bundle)
 
+    # REQ-OPS-56: SystemCore status and deploy summary focus on configured can_s2 without false warnings on idle ports.
+    def test_systemcore_status_and_deploy_can_health_summary(self):
+        repo = self._make_dual_host_repo(main_platform="systemcore", with_companion=False)
+
+        def _idle_port(name):
+            return {
+                "name": name,
+                "fd": False,
+                "state": "ERROR-PASSIVE",
+                "bitrate": 1_000_000,
+                "dbitrate": 0,
+                "errors": 0,
+                "rx_packets": 0,
+                "tx_packets": 0,
+                "tx_err": 0,
+                "rx_err": 0,
+            }
+
+        healthy_snapshot = {
+            "can": [
+                _idle_port("can_s4"),
+                _idle_port("can_s3"),
+                {
+                    "name": "can_s2",
+                    "fd": True,
+                    "state": "ERROR-ACTIVE",
+                    "bitrate": 1_000_000,
+                    "dbitrate": 10_000_000,
+                    "errors": 1,
+                    "rx_packets": 5000,
+                    "tx_packets": 1000,
+                    "tx_err": 0,
+                    "rx_err": 0,
+                },
+                _idle_port("can_s1"),
+                _idle_port("can_s0"),
+            ],
+            "configured_buses": ["can_s2"],
+            "can_s2_fd_expected": True,
+            "phoenix": {"total": 13, "pro": 13, "fd": 13, "unlicensed": []},
+            "hardware_log": {"error_count": 0, "samples": []},
+        }
+
+        class _StatusSsh:
+            def __init__(self, target, **_kw):
+                self.target = target
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return None
+
+            def stage0_probe(self):
+                return {
+                    "os": "Linux",
+                    "arch": "aarch64",
+                    "home": "/home/systemcore",
+                    "ssh_connection": "",
+                    "clt_ok": True,
+                    "filevault": "",
+                    "systemcore": True,
+                }
+
+            def call_agent(self, verb, _req, **_kw):
+                self.assertEqual(verb, "probe")
+                return {
+                    "ok": True,
+                    "runtime": {
+                        "service": {"current": "b1", "state": "active", "pid": 42},
+                        "bundle_manifest": {"config_sha256": "a" * 64, "git_revision": "abcdef123456"},
+                        "live_manifest": {"session_id": "s1", "config_sha256": "a" * 64},
+                        "telemetry": {"enabled": False, "age_ms": 10, "protocol_version_id": 1},
+                    },
+                    "boot_check": {"ok": True},
+                }
+
+        status_ssh = _StatusSsh("systemcore@10.12.34.2")
+        status_ssh.assertEqual = self.assertEqual
+        out = io.StringIO()
+        with mock.patch.object(robot_ops.systemcore, "open_systemcore_ssh", return_value=status_ssh), \
+             mock.patch.object(robot_ops.deploy_ui, "probe_systemcore_health", return_value=healthy_snapshot), \
+             mock.patch.object(sys, "stdout", out):
+            rc = robot_main.main(["--repo", repo, "status"])
+        self.assertEqual(rc, 0, out.getvalue())
+        rendered_status = out.getvalue()
+        self.assertIn("can_s2 (CAN FD 1M/10M, ERROR-ACTIVE, 1 err); +4 idle ports", rendered_status)
+        self.assertNotIn("can_s0", rendered_status)
+        self.assertNotIn("can_s4", rendered_status)
+
+        # Deploy summary grades the same 5-port snapshot as "ok" (not "warn").
+        rows, notices = robot_systemcore.deploy_ui.build_deploy_summary(
+            bare_host="10.12.34.2",
+            studio_url="http://10.12.34.2:5804/",
+            studio_enabled=True,
+            studio_verified=True,
+            vres={
+                "bundle": "b1",
+                "session_id": "s1",
+                "git_revision": "abcdef123456",
+                "config_sha256": "a" * 64,
+            },
+            rev_len=12,
+            sha_len=16,
+            health=healthy_snapshot,
+        )
+        self.assertEqual(notices, [])
+        row_map = {k: (v, t) for k, v, t in rows}
+        self.assertEqual(
+            row_map["CAN bus"],
+            ("can_s2 (CAN FD 1M/10M, ERROR-ACTIVE, 1 err); +4 idle ports", "ok"),
+        )
+
+    # REQ-OPS-56: a reflashed SystemCore never needs `ssh-keygen -R`, while
+    # the companion keeps OpenSSH host-key checks and gets no password.
+    def test_every_remote_verb_opens_systemcore_like_deploy(self):
+        repo = self._make_dual_host_repo()
+        dest = os.path.join(self.tmp, "fetched")
+        verbs = {
+            "provision": ["provision"],
+            "status": ["status"],
+            "check": ["check"],
+            "rollback": ["rollback"],
+            "logs": ["logs"],
+            "fetch": ["fetch", dest],
+            "fetch --latest": ["fetch", dest, "--latest"],
+            "diagnose": ["diagnose", "--remote"],
+            "clean": ["clean"],
+        }
+        secret_var = robot_systemcore.ASKPASS_SECRET_ENV_VAR
+        for name, argv in verbs.items():
+            for companion in (False, True):
+                with self.subTest(verb=name, companion=companion):
+                    calls = []
+
+                    def refuse(cmd, *_args, _calls=calls, **_kwargs):
+                        if cmd[0] in ("ssh", "rsync") and "-O" not in cmd:
+                            _calls.append((" ".join(cmd), os.environ.get(secret_var)))
+                            raise RuntimeError("refused")
+                        return subprocess.CompletedProcess(cmd, 255, b"", b"refused")
+
+                    extra = ["--companion"] if companion else []
+                    with mock.patch.object(robot_transport.subprocess, "run", side_effect=refuse), \
+                         mock.patch.object(robot_systemcore, "resolve_systemcore_address",
+                                           side_effect=lambda addr, *_a, **_kw: (addr, "")), \
+                         mock.patch.dict(os.environ), \
+                         mock.patch.object(sys, "stdout", io.StringIO()), \
+                         mock.patch.object(sys, "stderr", io.StringIO()):
+                        os.environ.pop(robot_systemcore.PASSWORD_ENV_VAR, None)
+                        rc = robot_main.main(["--repo", repo, *argv, *extra])
+                    self.assertNotEqual(rc, 0)
+                    self.assertTrue(calls)
+                    for command, secret in calls:
+                        for opt in ("StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null"):
+                            self.assertEqual(opt in command, not companion, command)
+                        self.assertEqual(
+                            secret, None if companion else robot_systemcore.SYSTEMCORE_DEFAULT_PASSWORD
+                        )
+                    self.assertNotIn(secret_var, os.environ)
+
 
 if __name__ == "__main__":
     unittest.main()

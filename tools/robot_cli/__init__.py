@@ -13,7 +13,8 @@ Modules (acyclic bottom-up dependency order):
 - provision: `provision` verb (Stage 0 CLT preflight, build-host setup,
   hardening apply, offline `--nofetch` proof, transactional static Ethernet).
 - deploy: `deploy` verb (SystemCore cross-compile push + companion push/remote-build).
-- deploy_ui: pretty terminal UI cards, spinners, timers, and SystemCore health formatting.
+- deploy_ui: pretty terminal UI cards, spinners, and timers.
+- systemcore_health: read-only SystemCore CAN bus, Phoenix Pro, and hardware log health probe & grading.
 - systemcore: WPILib SystemCore auto-discovery, ELF check, handover, deploy, and cleanup.
 - ops: `status`, `check`, `rollback`, `logs`, `fetch`, `clean`, `sim`, and
   `review` verbs.

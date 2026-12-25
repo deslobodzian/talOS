@@ -7,9 +7,7 @@ TTY, when `NO_COLOR` is set, when `TERM=dumb`, or when `--no-color` is passed.
 
 from contextlib import contextmanager
 import ipaddress
-import json
 import os
-import re
 import socket
 import subprocess
 import sys
@@ -17,22 +15,32 @@ import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TextIO, Tuple
 
+from .systemcore_health import (
+    CAN_FD_SWITCH_TRANSIENT_ERR_MAX,
+    HEALTH_LOG_TAIL_BYTES,
+    HEALTH_PROBE_TIMEOUT_S,
+    HEALTH_SAMPLE_ERRORS_MAX,
+    HEALTH_UNLICENSED_PREVIEW_MAX,
+    HZ_PER_KHZ,
+    HZ_PER_MHZ,
+    SYSTEMCORE_FD_CAN_BUS,
+    SYSTEMCORE_HEALTH_PROBE_SCRIPT,
+    format_bitrate,
+    format_health_rows,
+    parse_systemcore_health,
+    probe_systemcore_health,
+)
+
 RULE_WIDTH_CHARS = 62
 MIN_KEY_COL_WIDTH = 11
 SPINNER_INTERVAL_S = 0.1
 SPINNER_JOIN_TIMEOUT_S = 0.5
 GIT_TIMEOUT_S = 3.0
 GIT_SHORT_REV_LEN = 12
-HEALTH_PROBE_TIMEOUT_S = 4.0
-HEALTH_LOG_TAIL_BYTES = 65536
-HEALTH_SAMPLE_ERRORS_MAX = 2
-HEALTH_UNLICENSED_PREVIEW_MAX = 4
 BYTES_PER_KIB = 1024.0
 BYTES_PER_MIB = 1024.0 * 1024.0
 BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0
 SECONDS_PER_MINUTE = 60.0
-HZ_PER_MHZ = 1_000_000.0
-HZ_PER_KHZ = 1_000.0
 MIN_RATE_ELAPSED_S = 0.05
 
 _SPINNER_FRAMES_UTF8: Tuple[str, ...] = (
@@ -40,86 +48,6 @@ _SPINNER_FRAMES_UTF8: Tuple[str, ...] = (
     "\u2834", "\u2826", "\u2827", "\u2807", "\u280f",
 )
 _SPINNER_FRAMES_ASCII: Tuple[str, ...] = ("|", "/", "-", "\\")
-
-# Single-shot, read-only SystemCore health collector run over SSH after deploy
-# or during `./robot status`. Uses `http.client` (no proxies, avoids colliding
-# with urllib test matchers) and fails open per section so an absent diagnostic
-# service never aborts deploy.
-SYSTEMCORE_HEALTH_PROBE_SCRIPT = (
-    "import http.client, json, os, re, subprocess, sys\n"
-    "prefix = sys.argv[1] if len(sys.argv) > 1 else '/opt/talos'\n"
-    "session_id = sys.argv[2] if len(sys.argv) > 2 else ''\n"
-    "out = {'can': [], 'phoenix': None, 'hardware_log': None}\n"
-    "try:\n"
-    "    p = subprocess.run(['ip', '-s', '-details', 'link', 'show', 'type', 'can'],\n"
-    "                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1.5)\n"
-    "    if p.returncode == 0 and p.stdout:\n"
-    "        blocks = re.split(r'(?=^\\d+:\\s+)', p.stdout, flags=re.M)\n"
-    "        for blk in blocks:\n"
-    "            m_if = re.match(r'^\\d+:\\s+([^:@]+):\\s+<([^>]*)>.*\\bstate\\s+(\\S+)', blk)\n"
-    "            if not m_if:\n"
-    "                continue\n"
-    "            iface, flags, oper = m_if.group(1).strip(), m_if.group(2), m_if.group(3)\n"
-    "            if 'UP' not in flags.split(',') and oper != 'UP':\n"
-    "                continue\n"
-    "            m_st = re.search(r'\\bcan\\s+(?:<([^>]*)>\\s+)?state\\s+(\\S+)', blk)\n"
-    "            can_flags = (m_st.group(1) or '') if m_st else ''\n"
-    "            can_state = m_st.group(2) if m_st else oper\n"
-    "            m_br = re.search(r'\\bbitrate\\s+(\\d+)', blk)\n"
-    "            m_dbr = re.search(r'\\bdbitrate\\s+(\\d+)', blk)\n"
-    "            errs = 0\n"
-    "            m_rx = re.search(r'RX:\\s+bytes\\s+packets\\s+errors\\s+dropped[^\\n]*\\n\\s*\\d+\\s+\\d+\\s+(\\d+)\\s+(\\d+)', blk)\n"
-    "            if m_rx:\n"
-    "                errs += int(m_rx.group(1)) + int(m_rx.group(2))\n"
-    "            m_tx = re.search(r'TX:\\s+bytes\\s+packets\\s+errors\\s+dropped[^\\n]*\\n\\s*\\d+\\s+\\d+\\s+(\\d+)\\s+(\\d+)', blk)\n"
-    "            if m_tx:\n"
-    "                errs += int(m_tx.group(1)) + int(m_tx.group(2))\n"
-    "            m_be = re.search(r're-started\\s+bus-errors[^\\n]*\\n\\s*\\d+\\s+(\\d+)', blk)\n"
-    "            if m_be:\n"
-    "                errs += int(m_be.group(1))\n"
-    "            out['can'].append({\n"
-    "                'name': iface,\n"
-    "                'fd': 'FD' in can_flags.split(','),\n"
-    "                'state': can_state,\n"
-    "                'bitrate': int(m_br.group(1)) if m_br else 0,\n"
-    "                'dbitrate': int(m_dbr.group(1)) if m_dbr else 0,\n"
-    "                'errors': errs,\n"
-    "            })\n"
-    "except Exception:\n"
-    "    pass\n"
-    "try:\n"
-    "    conn = http.client.HTTPConnection('127.0.0.1', 1250, timeout=1.5)\n"
-    "    conn.request('GET', '/?action=getdevices')\n"
-    "    resp = conn.getresponse()\n"
-    "    body = resp.read()\n"
-    "    conn.close()\n"
-    "    if resp.status == 200:\n"
-    "        devs = json.loads(body.decode('utf-8', 'replace')).get('DeviceArray') or []\n"
-    "        pro = sum(1 for d in devs if d.get('IsPROLicensed'))\n"
-    "        fd = sum(1 for d in devs if d.get('IsCANFD'))\n"
-    "        unlic = [\n"
-    "            str(d.get('Name') or f\"{d.get('Model', 'dev')}#{d.get('ID', '?')}\")\n"
-    "            for d in devs if not d.get('IsPROLicensed')\n"
-    "        ]\n"
-    "        out['phoenix'] = {'total': len(devs), 'pro': pro, 'fd': fd, 'unlicensed': unlic}\n"
-    "except Exception:\n"
-    "    pass\n"
-    "if session_id:\n"
-    "    log_path = os.path.join(prefix, 'logs', session_id, 'hardware_node.log')\n"
-    "    if os.path.isfile(log_path):\n"
-    "        try:\n"
-    "            with open(log_path, 'rb') as fh:\n"
-    "                fh.seek(0, os.SEEK_END)\n"
-    "                size = fh.tell()\n"
-    "                fh.seek(max(0, size - 65536))\n"
-    "                text = fh.read().decode('utf-8', 'replace')\n"
-    "            err_re = re.compile(r'\\b(error|failed|unlicensed|UsingProFeatureOnUnlicensedDevice|fatal)\\b', re.I)\n"
-    "            errs = [ln.strip() for ln in text.splitlines() if ln.strip() and err_re.search(ln)]\n"
-    "            out['hardware_log'] = {'error_count': len(errs), 'samples': errs[:2]}\n"
-    "        except Exception:\n"
-    "            pass\n"
-    "sys.stdout.write(json.dumps(out, separators=(',', ':')) + '\\n')\n"
-)
 
 
 def _stream_is_utf8(stream: TextIO) -> bool:
@@ -163,19 +91,6 @@ def format_rate(num_bytes: int, elapsed_s: float) -> str:
     if num_bytes <= 0 or elapsed_s < MIN_RATE_ELAPSED_S:
         return ""
     return f"{format_bytes(int(num_bytes / elapsed_s))}/s"
-
-
-def format_bitrate(bps: int) -> str:
-    """Format CAN bitrates concisely (`1M`, `10M`, `500k`)."""
-    if bps <= 0:
-        return "?"
-    if bps >= HZ_PER_MHZ:
-        val = bps / HZ_PER_MHZ
-        return f"{int(val)}M" if val.is_integer() else f"{val:.1f}M"
-    if bps >= HZ_PER_KHZ:
-        val = bps / HZ_PER_KHZ
-        return f"{int(val)}k" if val.is_integer() else f"{val:.1f}k"
-    return f"{bps}"
 
 
 def compute_dir_size_bytes(path: str) -> int:
@@ -252,82 +167,6 @@ def resolve_display_ip(host: str) -> str:
         return ip if ip and ip != bare else ""
     except OSError:
         return ""
-
-
-def parse_systemcore_health(raw_stdout: str) -> Optional[Dict[str, Any]]:
-    """Parse JSON emitted by `SYSTEMCORE_HEALTH_PROBE_SCRIPT`; None on empty/invalid data."""
-    text = (raw_stdout or "").strip()
-    if not text:
-        return None
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def format_health_rows(health: Optional[Dict[str, Any]]) -> Tuple[List[Tuple[str, str, str]], List[str]]:
-    """Convert parsed SystemCore health snapshot into `(summary_rows, warning_notices)`."""
-    rows: List[Tuple[str, str, str]] = []
-    notices: List[str] = []
-    if not isinstance(health, dict):
-        return rows, notices
-
-    can_list = health.get("can")
-    if isinstance(can_list, list) and can_list:
-        parts: List[str] = []
-        all_healthy = True
-        for entry in can_list:
-            if not isinstance(entry, dict):
-                continue
-            name = str(entry.get("name") or "can")
-            is_fd = bool(entry.get("fd"))
-            state = str(entry.get("state") or "UNKNOWN")
-            br = int(entry.get("bitrate") or 0)
-            dbr = int(entry.get("dbitrate") or 0)
-            errs = int(entry.get("errors") or 0)
-            speed = (
-                f"CAN FD {format_bitrate(br)}/{format_bitrate(dbr)}"
-                if is_fd and dbr > 0
-                else (f"CAN 2.0 {format_bitrate(br)}" if br > 0 else "CAN")
-            )
-            parts.append(f"{name} ({speed}, {state}, {errs} err)")
-            if state != "ERROR-ACTIVE" or errs > 0 or not is_fd:
-                all_healthy = False
-        if parts:
-            rows.append(("CAN bus", "; ".join(parts), "ok" if all_healthy else "warn"))
-
-    phoenix = health.get("phoenix")
-    if isinstance(phoenix, dict) and int(phoenix.get("total") or 0) > 0:
-        total = int(phoenix["total"])
-        pro = int(phoenix.get("pro") or 0)
-        fd = int(phoenix.get("fd") or 0)
-        unlic = [str(u) for u in (phoenix.get("unlicensed") or []) if u]
-        ok = (pro == total and fd == total)
-        val = f"{pro}/{total} Pro licensed, {fd}/{total} CAN FD"
-        rows.append(("Phoenix", val, "ok" if ok else "warn"))
-        if unlic:
-            preview = ", ".join(unlic[:HEALTH_UNLICENSED_PREVIEW_MAX])
-            extra = (
-                f" (+{len(unlic) - HEALTH_UNLICENSED_PREVIEW_MAX} more)"
-                if len(unlic) > HEALTH_UNLICENSED_PREVIEW_MAX
-                else ""
-            )
-            notices.append(f"Unlicensed Phoenix device(s): {preview}{extra}")
-
-    hw_log = health.get("hardware_log")
-    if isinstance(hw_log, dict) and "error_count" in hw_log:
-        err_count = int(hw_log.get("error_count") or 0)
-        samples = [str(s) for s in (hw_log.get("samples") or []) if s]
-        if err_count == 0:
-            rows.append(("Hardware", "0 errors in hardware_node.log", "ok"))
-        else:
-            noun = "error" if err_count == 1 else "errors"
-            rows.append(("Hardware", f"{err_count} {noun} in hardware_node.log", "warn"))
-            for sample in samples[:HEALTH_SAMPLE_ERRORS_MAX]:
-                notices.append(f"hardware_node.log: {sample}")
-
-    return rows, notices
 
 
 class _LiveSpinner:
@@ -640,21 +479,6 @@ def team_subtitle(cfg: Dict[str, Any]) -> str:
     """Return banner subtitle (`Team 1234` or `WPILib SystemCore`)."""
     team = cfg.get("team")
     return f"Team {team}" if team else "WPILib SystemCore"
-
-
-def probe_systemcore_health(ssh: Any, prefix: str, session_id: str) -> Optional[Dict[str, Any]]:
-    """Best-effort read-only snapshot of CAN bus, Phoenix licensing, and hardware_node.log."""
-    try:
-        res = ssh.run_const(
-            ["python3", "-I", "-c", SYSTEMCORE_HEALTH_PROBE_SCRIPT, prefix, session_id],
-            timeout=HEALTH_PROBE_TIMEOUT_S,
-        )
-    except (OSError, RuntimeError, subprocess.TimeoutExpired):
-        return None
-    if res.returncode != 0:
-        return None
-    raw = (res.stdout or b"").decode("utf-8", "replace")
-    return parse_systemcore_health(raw)
 
 
 def _format_discovery_note(disc_note: str, arrow: str = "->") -> str:

@@ -71,18 +71,7 @@ def _status_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
             f"protocol version, and boot-check on {target}"
         )
         return 0
-    eff_user, _ = config._split_user_host(target, cfg["ssh_user"])
-    ssh_password = (
-        systemcore.resolve_ssh_password(eff_user)
-        if is_sc_cfg
-        else None
-    )
-    ssh_ctx = (
-        systemcore.open_systemcore_ssh(target)
-        if is_sc_cfg
-        else transport.SshSession(target)
-    )
-    with systemcore.ssh_askpass_env(ssh_password), ssh_ctx as ssh:
+    with systemcore.open_host_ssh(cfg, target) as ssh:
         s0 = ssh.stage0_probe()
         sc_live = is_sc_cfg or bool(s0.get("systemcore"))
         sc_tag = " [SystemCore]" if sc_live else ""
@@ -164,7 +153,7 @@ def _check_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)
-    with transport.SshSession(target) as ssh:
+    with systemcore.open_host_ssh(cfg, target) as ssh:
         s0 = ssh.stage0_probe()
         sc_tag = " [SystemCore]" if s0.get("systemcore") else ""
         config.say(f"auditing {target} ({s0['os']} {s0['arch']}{sc_tag}, read-only)")
@@ -251,7 +240,7 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
         config.say("dry-run complete: no changes made")
         return 0
 
-    with transport.SshSession(target) as ssh:
+    with systemcore.open_host_ssh(cfg, target) as ssh:
         pre_res = ssh.call_agent("gate-and-restart", {
             "prefix": cfg["prefix"],
             "studio_port": cfg["studio_port"],
@@ -353,7 +342,7 @@ def cmd_logs(args: argparse.Namespace, repo_dir: str) -> int:
         req["node"] = node
     if tail is not None:
         req["tail"] = tail
-    with transport.SshSession(target) as ssh:
+    with systemcore.open_host_ssh(cfg, target) as ssh:
         s0 = ssh.stage0_probe()
         if s0["os"] == "Darwin" and not s0["clt_ok"]:
             config.fail("Command Line Tools missing on target; run `./robot provision` first")
@@ -392,7 +381,7 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
     if count is None:
         if not args.dry_run:
             os.makedirs(dest, exist_ok=True)
-        with transport.SshSession(target, dry_run=args.dry_run) as ssh:
+        with systemcore.open_host_ssh(cfg, target, dry_run=args.dry_run) as ssh:
             config.say(f"fetching sessions from {target}:{cfg['prefix']}/logs/ -> {dest}")
             ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/", dest + "/"])
         return 0
@@ -403,7 +392,7 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
         return 0
 
     os.makedirs(dest, exist_ok=True)
-    with transport.SshSession(target, dry_run=False) as ssh:
+    with systemcore.open_host_ssh(cfg, target, dry_run=False) as ssh:
         s0 = ssh.stage0_probe()
         if s0["os"] == "Darwin" and not s0["clt_ok"]:
             config.fail("Command Line Tools missing on target; run `./robot provision` first")
@@ -438,7 +427,7 @@ def cmd_clean(args: argparse.Namespace, repo_dir: str) -> int:
             "<host>", config.validate_host,
         )
     target = config._ssh_target(cfg)
-    with transport.SshSession(target) as ssh:
+    with systemcore.open_host_ssh(cfg, target) as ssh:
         preview = ssh.call_agent("clean", {
             "prefix": cfg["prefix"],
             "keep": args.keep,

@@ -420,7 +420,8 @@ struct Telemetry::Impl {
     topic.is_driver_station = true;
 
     const std::vector<Channel> channels = DriverStationChannels();
-    for (std::size_t i = 0; i < channels.size(); ++i) {
+    for (std::size_t i = 0; i < channels.size() && i < topic.ds_channels.size();
+         ++i) {
       topic.ds_channels[i] = AddChannel(channels[i].name, channels[i].kind,
                                         channels[i].unit, channels[i].labels);
     }
@@ -690,9 +691,10 @@ void Telemetry::update() {
 
     if (topic.is_driver_station) {
       std::array<std::uint64_t, kDriverStationChannelCount> values{};
-      if (ReadDriverStation(message, values)) {
+      std::array<std::uint8_t, kDriverStationChannelCount> present{};
+      if (ReadDriverStation(message, values, &present)) {
         for (std::size_t i = 0; i < values.size(); ++i) {
-          s.SetRaw(topic.ds_channels[i], values[i]);
+          if (present[i] != 0) s.SetRaw(topic.ds_channels[i], values[i]);
         }
       }
     } else {

@@ -593,8 +593,11 @@ for parent, dirs, files in os.walk(root, onerror=lambda e: sys.exit(str(e))):
   # StartLimitIntervalSec=0: systemd's default start limit (5 starts in 10 s,
   # manual restarts included) would leave the unit failed and end
   # Restart=always. LimitRTPRIO/LimitMEMLOCK let the unprivileged service
-  # take the realtime scheduling nodes request: SCHED_FIFO up to the bridge's
-  # priority 49, and mlockall (REQ-RT-01, talOS/memory/residency.h).
+  # take the realtime scheduling nodes request: talOS nodes run at SCHED_FIFO
+  # 49/45/40 (talOS/process/process.h), WPILib 2027 SystemCore HAL's
+  # SocketCanState thread requests HAL_SetCurrentThreadPriority(50)
+  # (SCHED_RR 50), and nodes call mlockall (REQ-RT-01,
+  # talOS/memory/residency.h).
   # KillMode=mixed: `systemctl stop` sends SIGTERM to the launcher alone,
   # which stops its members itself (SIGINT, then SIGKILL after 2 s); systemd
   # SIGKILLs whatever remains once the launcher exits or TimeoutStopSec
@@ -617,7 +620,7 @@ TimeoutStopSec=90
 WatchdogSec=3
 Restart=always
 RestartSec=2
-LimitRTPRIO=49
+LimitRTPRIO=50
 LimitMEMLOCK=infinity
 
 [Install]
@@ -725,7 +728,7 @@ $stderr_log $user:$group 644 4 1024 * NB"
 # does: <prefix>/current/run.sh with TALOS_LOG_DIR=<prefix>/logs and every
 # argument after `run` (all of them after `--`) passed on, so `--remote
 # <address>` reaches the launcher. On Linux it first takes the boot unit's
-# LimitRTPRIO=49 and LimitMEMLOCK=infinity with `ulimit` (soft and hard, as
+# LimitRTPRIO=50 and LimitMEMLOCK=infinity with `ulimit` (soft and hard, as
 # systemd sets them), which needs no privilege when the caller's hard limits
 # already allow them (via /etc/security/limits.d/talos.conf); otherwise
 # it starts nothing. macOS's realtime policy needs no limit. It then execs
@@ -780,8 +783,8 @@ cmd_run() {
   if [ "$darwin" = "0" ]; then
     # Through `run`, a function, so the builtin sets this shell's limits
     # and --dry-run prints exactly these commands.
-    if ! { run ulimit -r 49 && run ulimit -l unlimited; } 2>/dev/null; then
-      die "the realtime limits the boot service has need a one-time grant: your hard rtprio is $(ulimit -H -r) (need 49) and hard memlock $(ulimit -H -l) KiB (need unlimited); add /etc/security/limits.d/talos.conf (rtprio 49, memlock unlimited) for $(id -un) and log in again, or for this terminal only: sudo prlimit --pid $PPID --rtprio=49:49 --memlock=unlimited:unlimited"
+    if ! { run ulimit -r 50 && run ulimit -l unlimited; } 2>/dev/null; then
+      die "the realtime limits the boot service has need a one-time grant: your hard rtprio is $(ulimit -H -r) (need 50) and hard memlock $(ulimit -H -l) KiB (need unlimited); add /etc/security/limits.d/talos.conf (rtprio 50, memlock unlimited) for $(id -un) and log in again, or for this terminal only: sudo prlimit --pid $PPID --rtprio=50:50 --memlock=unlimited:unlimited"
     fi
   fi
   local where="$root"

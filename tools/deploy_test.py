@@ -368,6 +368,36 @@ esac
                     "chown root:root /etc/systemd/system/talos.service", log
                 )
 
+    # REQ-OPS-54, REQ-RT-01: Linux talos.service sets LimitRTPRIO=50 (covering
+    # talOS SCHED_FIFO 49/45/40 plus WPILib 2027 SystemCore HAL SocketCanState
+    # SCHED_RR 50) and LimitMEMLOCK=infinity.
+    def test_linux_enable_boot_sets_rtprio_50_and_memlock_infinity(self):
+        prefix = os.path.join(self.tmp, "rtprio_prefix")
+        bundle = os.path.join(prefix, "bundles", "b1")
+        make_stub_bundle(bundle)
+        os.symlink(bundle, os.path.join(prefix, "current"))
+
+        env, fake_root, _ = self._make_enable_boot_env("Linux")
+        dry = self.run_deploy(
+            "enable-boot", "--dry-run", "--prefix", prefix, "--user", "robot",
+            env=env,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn("LimitRTPRIO=50\n", dry.stdout)
+        self.assertIn("LimitMEMLOCK=infinity\n", dry.stdout)
+
+        proc = self.run_deploy(
+            "enable-boot", "--prefix", prefix, "--user", "robot", env=env
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        unit_path = os.path.join(
+            fake_root, "etc", "systemd", "system", "talos.service"
+        )
+        with open(unit_path, encoding="utf-8") as f:
+            unit_text = f.read()
+        self.assertIn("LimitRTPRIO=50\n", unit_text)
+        self.assertIn("LimitMEMLOCK=infinity\n", unit_text)
+
     # macOS enable-boot polls launchctl print after bootout until
     # the LaunchDaemon finishes unloading before calling bootstrap.
     def test_macos_enable_boot_waits_for_bootout_before_bootstrap(self):

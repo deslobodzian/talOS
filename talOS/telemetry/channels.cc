@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
-#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -406,24 +404,6 @@ Channel Unread(std::string name, ChannelKind kind, std::string unit = "",
   return channel;
 }
 
-std::uint16_t ReadU16Le(std::span<const std::uint8_t> bytes,
-                        std::size_t offset) noexcept {
-  constexpr unsigned kByteBits = 8;
-  return static_cast<std::uint16_t>(
-      static_cast<std::uint16_t>(bytes[offset]) |
-      (static_cast<std::uint16_t>(bytes[offset + 1]) << kByteBits));
-}
-
-std::uint32_t ReadU32Le(std::span<const std::uint8_t> bytes,
-                        std::size_t offset) noexcept {
-  constexpr unsigned kByteBits = 8;
-  std::uint32_t value = 0;
-  for (std::size_t i = 0; i < sizeof(std::uint32_t); ++i) {
-    value |= static_cast<std::uint32_t>(bytes[offset + i]) << (i * kByteBits);
-  }
-  return value;
-}
-
 }  // namespace
 
 AlertLevel AlertLevelOf(std::string_view field) {
@@ -575,29 +555,49 @@ std::vector<Channel> EnvelopeChannels(std::string_view topic,
 
 std::vector<Channel> DriverStationChannels() {
   constexpr auto kBool = Talos::Telemetry::ChannelKind_Bool;
+  constexpr auto kDouble = Talos::Telemetry::ChannelKind_Double;
+  constexpr auto kInt = Talos::Telemetry::ChannelKind_Int;
   constexpr auto kUInt = Talos::Telemetry::ChannelKind_UInt;
   const std::string prefix = "hw/state/driver_station/";
-  return {
-      Unread(prefix + "connected", kBool),
-      Unread(prefix + "enabled", kBool),
-      Unread(prefix + "autonomous", kBool),
-      Unread(prefix + "teleop", kBool),
-      Unread(prefix + "test", kBool),
-      Unread(prefix + "estop", kBool),
-      Unread(prefix + "fms_attached", kBool),
-      Unread(prefix + "alliance", kUInt, "", {"unknown", "red", "blue"}),
-      Unread(prefix + "match_time_s", Talos::Telemetry::ChannelKind_Double,
-             "s"),
-      Unread(prefix + "match_number", kUInt),
+  std::vector<Channel> channels;
+  channels.reserve(kDriverStationChannelCount);
+  channels.push_back(Unread(prefix + "connected", kBool));
+  channels.push_back(Unread(prefix + "enabled", kBool));
+  channels.push_back(Unread(prefix + "autonomous", kBool));
+  channels.push_back(Unread(prefix + "teleop", kBool));
+  channels.push_back(Unread(prefix + "test", kBool));
+  channels.push_back(Unread(prefix + "estop", kBool));
+  channels.push_back(Unread(prefix + "fms_attached", kBool));
+  channels.push_back(
+      Unread(prefix + "alliance", kUInt, "", {"unknown", "red", "blue"}));
+  channels.push_back(Unread(prefix + "match_time_s", kDouble, "s"));
+  channels.push_back(Unread(prefix + "match_number", kUInt));
+  channels.push_back(
       Unread(prefix + "match_type", kUInt, "",
-             {"none", "practice", "qualification", "elimination"}),
-      Unread(prefix + "station", kUInt),
-  };
+             {"none", "practice", "qualification", "elimination"}));
+  channels.push_back(Unread(prefix + "station", kUInt));
+
+  for (std::size_t port = 0; port < driver_station::kMaxJoysticks; ++port) {
+    const std::string stick_prefix =
+        prefix + "joysticks/" + std::to_string(port) + "/";
+    channels.push_back(Unread(stick_prefix + "connected", kBool));
+    channels.push_back(Unread(stick_prefix + "buttons", kUInt));
+    for (std::size_t axis = 0; axis < driver_station::kMaxAxes; ++axis) {
+      channels.push_back(
+          Unread(stick_prefix + "axes/" + std::to_string(axis), kDouble));
+    }
+    for (std::size_t pov = 0; pov < driver_station::kMaxPovs; ++pov) {
+      channels.push_back(
+          Unread(stick_prefix + "povs/" + std::to_string(pov), kInt));
+    }
+  }
+  return channels;
 }
 
 bool ReadDriverStation(
     std::span<const std::byte> packet,
-    std::array<std::uint64_t, kDriverStationChannelCount>& raw) {
+    std::array<std::uint64_t, kDriverStationChannelCount>& raw,
+    std::array<std::uint8_t, kDriverStationChannelCount>* present) {
   // hardware::Packet's bytes(), read without assuming `packet` is aligned.
   constexpr std::size_t kData = offsetof(hardware::Packet, data);
   if (packet.size() < kData) return false;
@@ -606,77 +606,75 @@ bool ReadDriverStation(
   if (size > sizeof(hardware::Packet::data) || packet.size() - kData < size) {
     return false;
   }
-  // DriverStation wire layout (talOS/driver_station/driver_station.cc):
-  //   [0..23]  sample_time_us (u64), mode_since_us (u64), boot_id (u64)
-  //   [24..27] fms.flags (u32 LE)
-  //   [28]     fms.alliance (u8)
-  //   [29]     fms.station (u8)
-  //   [30]     fms.match_type (u8)
-  //   [31..32] fms.match_number (u16 LE)
-  //   [33]     fms.replay_number (u8)
-  //   [34..37] fms.match_time_s (f32 LE, finite)
-  //   [38..]   game_specific_message, event_name, 6 joysticks (skipped).
-  constexpr std::size_t kHeaderTimestampsBytes = 3 * sizeof(std::uint64_t);
-  constexpr std::size_t kFlagsOffsetBytes = kHeaderTimestampsBytes;
-  constexpr std::size_t kAllianceOffsetBytes =
-      kFlagsOffsetBytes + sizeof(std::uint32_t);
-  constexpr std::size_t kStationOffsetBytes = kAllianceOffsetBytes + 1;
-  constexpr std::size_t kMatchTypeOffsetBytes = kStationOffsetBytes + 1;
-  constexpr std::size_t kMatchNumberOffsetBytes = kMatchTypeOffsetBytes + 1;
-  constexpr std::size_t kReplayNumberOffsetBytes =
-      kMatchNumberOffsetBytes + sizeof(std::uint16_t);
-  constexpr std::size_t kMatchTimeOffsetBytes = kReplayNumberOffsetBytes + 1;
-  constexpr std::size_t kFmsStringsOffsetBytes =
-      kMatchTimeOffsetBytes + sizeof(float);
-  static_assert(kFmsStringsOffsetBytes + 2 == driver_station::kFixedEncodedSize,
-                "DriverStation FMS header offsets drifted from wire layout");
-  constexpr std::size_t kMinEncodedBytes =
-      driver_station::kFixedEncodedSize + driver_station::kMaxJoysticks;
-  if (size < kMinEncodedBytes || size > driver_station::kMaxEncodedSize) {
-    return false;
-  }
   const std::span<const std::uint8_t> bytes{
       reinterpret_cast<const std::uint8_t*>(packet.data() + kData), size};
-  const float match_time_s =
-      std::bit_cast<float>(ReadU32Le(bytes, kMatchTimeOffsetBytes));
-  if (!std::isfinite(match_time_s)) return false;
+  driver_station::DriverStationData ds{};
+  if (!driver_station::Decode(bytes, ds)) return false;
 
-  // Validate the two FMS string length prefixes and ensure at least one byte
-  // per joystick remains without decoding any of the 6 joysticks.
-  std::size_t pos = kFmsStringsOffsetBytes;
-  const std::uint8_t game_msg_len = bytes[pos++];
-  if (game_msg_len >= driver_station::kMaxGameMessageLength ||
-      game_msg_len > size - pos) {
-    return false;
-  }
-  pos += game_msg_len;
-  if (pos >= size) return false;
-  const std::uint8_t event_name_len = bytes[pos++];
-  if (event_name_len >= driver_station::kMaxEventNameLength ||
-      event_name_len > size - pos) {
-    return false;
-  }
-  pos += event_name_len;
-  if (size - pos < driver_station::kMaxJoysticks) return false;
+  raw.fill(0);
+  if (present != nullptr) present->fill(0);
 
-  const std::uint32_t flags = ReadU32Le(bytes, kFlagsOffsetBytes);
+  const auto set = [&](std::size_t index, std::uint64_t value) {
+    raw[index] = value;
+    if (present != nullptr) (*present)[index] = 1;
+  };
+  const std::uint32_t flags = ds.fms.flags;
   const auto flag = [flags](std::uint32_t bit) -> std::uint64_t {
     return (flags & bit) != 0 ? 1 : 0;
   };
-  raw = {
-      flag(driver_station::kDsAttached),
-      flag(driver_station::kEnabled),
-      flag(driver_station::kAutonomous),
-      flag(driver_station::kTeleop),
-      flag(driver_station::kTest),
-      flag(driver_station::kEStop),
-      flag(driver_station::kFmsAttached),
-      bytes[kAllianceOffsetBytes],
-      RawFromDouble(match_time_s),
-      ReadU16Le(bytes, kMatchNumberOffsetBytes),
-      bytes[kMatchTypeOffsetBytes],
-      bytes[kStationOffsetBytes],
-  };
+
+  constexpr std::size_t kConnectedIdx = 0;
+  constexpr std::size_t kEnabledIdx = 1;
+  constexpr std::size_t kAutonomousIdx = 2;
+  constexpr std::size_t kTeleopIdx = 3;
+  constexpr std::size_t kTestIdx = 4;
+  constexpr std::size_t kEstopIdx = 5;
+  constexpr std::size_t kFmsAttachedIdx = 6;
+  constexpr std::size_t kAllianceIdx = 7;
+  constexpr std::size_t kMatchTimeIdx = 8;
+  constexpr std::size_t kMatchNumberIdx = 9;
+  constexpr std::size_t kMatchTypeIdx = 10;
+  constexpr std::size_t kStationIdx = 11;
+  static_assert(kStationIdx + 1 == kDriverStationFmsChannelCount,
+                "FMS channel index table drifted from "
+                "kDriverStationFmsChannelCount");
+
+  set(kConnectedIdx, flag(driver_station::kDsAttached));
+  set(kEnabledIdx, flag(driver_station::kEnabled));
+  set(kAutonomousIdx, flag(driver_station::kAutonomous));
+  set(kTeleopIdx, flag(driver_station::kTeleop));
+  set(kTestIdx, flag(driver_station::kTest));
+  set(kEstopIdx, flag(driver_station::kEStop));
+  set(kFmsAttachedIdx, flag(driver_station::kFmsAttached));
+  set(kAllianceIdx, static_cast<std::uint8_t>(ds.fms.alliance));
+  set(kMatchTimeIdx, RawFromDouble(static_cast<double>(ds.fms.match_time_s)));
+  set(kMatchNumberIdx, ds.fms.match_number);
+  set(kMatchTypeIdx, static_cast<std::uint8_t>(ds.fms.match_type));
+  set(kStationIdx, ds.fms.station);
+
+  for (std::size_t port = 0; port < driver_station::kMaxJoysticks; ++port) {
+    const driver_station::JoystickData& stick = ds.joysticks[port];
+    const std::size_t base = kDriverStationFmsChannelCount +
+                             port * kDriverStationJoystickChannelCount;
+    set(base + kDriverStationJoystickConnectedOffset, stick.connected ? 1 : 0);
+    if (!stick.connected) continue;
+    set(base + kDriverStationJoystickButtonsOffset, stick.buttons);
+    const std::size_t axis_count =
+        std::min<std::size_t>(stick.axis_count, driver_station::kMaxAxes);
+    for (std::size_t axis = 0; axis < axis_count; ++axis) {
+      set(base + kDriverStationJoystickAxesOffset + axis,
+          RawFromDouble(static_cast<double>(stick.axes[axis])));
+    }
+    const std::size_t pov_count =
+        std::min<std::size_t>(stick.pov_count, driver_station::kMaxPovs);
+    for (std::size_t pov = 0; pov < pov_count; ++pov) {
+      // Sign-extend int16_t POV degrees (-1 when released, 0..315 pressed) into
+      // two's-complement int64_t for ChannelKind_Int.
+      set(base + kDriverStationJoystickPovsOffset + pov,
+          static_cast<std::uint64_t>(
+              static_cast<std::int64_t>(stick.povs[pov])));
+    }
+  }
   return true;
 }
 

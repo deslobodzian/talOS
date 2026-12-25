@@ -339,6 +339,19 @@ TEST(TelemetryTest, DriverStationDecoding) {
   EXPECT_EQ(dict.at("hw/state/driver_station/match_type")->labels,
             (std::vector<std::string>{"none", "practice", "qualification",
                                       "elimination"}));
+  ASSERT_TRUE(dict.contains("hw/state/driver_station/joysticks/0/connected"));
+  EXPECT_EQ(dict.at("hw/state/driver_station/joysticks/0/connected")->kind,
+            Talos::Telemetry::ChannelKind_Bool);
+  ASSERT_TRUE(dict.contains("hw/state/driver_station/joysticks/0/buttons"));
+  EXPECT_EQ(dict.at("hw/state/driver_station/joysticks/0/buttons")->kind,
+            Talos::Telemetry::ChannelKind_UInt);
+  ASSERT_TRUE(dict.contains("hw/state/driver_station/joysticks/0/axes/0"));
+  EXPECT_EQ(dict.at("hw/state/driver_station/joysticks/0/axes/0")->kind,
+            Talos::Telemetry::ChannelKind_Double);
+  ASSERT_TRUE(dict.contains("hw/state/driver_station/joysticks/0/povs/0"));
+  EXPECT_EQ(dict.at("hw/state/driver_station/joysticks/0/povs/0")->kind,
+            Talos::Telemetry::ChannelKind_Int);
+  ASSERT_TRUE(dict.contains("hw/state/driver_station/joysticks/5/povs/3"));
 
   driver_station::DriverStationData ds_data{};
   ds_data.fms.flags = driver_station::kDsAttached | driver_station::kEnabled |
@@ -348,6 +361,22 @@ TEST(TelemetryTest, DriverStationDecoding) {
   ds_data.fms.station = 3;
   ds_data.fms.match_type = driver_station::MatchType::kQualification;
   ds_data.fms.match_number = 412;
+  ds_data.joysticks[0].connected = true;
+  ds_data.joysticks[0].axis_count = 6;
+  ds_data.joysticks[0].button_count = 10;
+  ds_data.joysticks[0].pov_count = 1;
+  ds_data.joysticks[0].buttons = 0x05u;
+  ds_data.joysticks[0].axes[0] = -0.5f;
+  ds_data.joysticks[0].axes[1] = 0.875f;
+  ds_data.joysticks[0].axes[5] = 1.0f;
+  ds_data.joysticks[0].povs[0] = -1;
+  ds_data.joysticks[2].connected = true;
+  ds_data.joysticks[2].axis_count = 2;
+  ds_data.joysticks[2].button_count = 4;
+  ds_data.joysticks[2].pov_count = 1;
+  ds_data.joysticks[2].buttons = 0x10u;
+  ds_data.joysticks[2].axes[0] = 0.25f;
+  ds_data.joysticks[2].povs[0] = 270;
 
   hardware::Packet packet{};
   packet.size =
@@ -369,6 +398,54 @@ TEST(TelemetryTest, DriverStationDecoding) {
   EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/station"), 3.0);
   EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/match_type"), 2.0);
   EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/match_number"), 412.0);
+
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/0/connected"),
+                   1.0);
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/0/buttons"),
+                   5.0);
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/0/axes/0"),
+                   -0.5);
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/0/axes/1"),
+                   0.875);
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/0/axes/5"),
+                   1.0);
+  EXPECT_FALSE(channels.contains("hw/state/driver_station/joysticks/0/axes/6"));
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/0/povs/0"),
+                   -1.0);
+  EXPECT_FALSE(channels.contains("hw/state/driver_station/joysticks/0/povs/1"));
+
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/1/connected"),
+                   0.0);
+  EXPECT_FALSE(
+      channels.contains("hw/state/driver_station/joysticks/1/buttons"));
+  EXPECT_FALSE(channels.contains("hw/state/driver_station/joysticks/1/axes/0"));
+
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/2/connected"),
+                   1.0);
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/2/buttons"),
+                   16.0);
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/2/axes/0"),
+                   0.25);
+  EXPECT_DOUBLE_EQ(channels.at("hw/state/driver_station/joysticks/2/povs/0"),
+                   270.0);
+
+  // Disconnecting joystick 0 clears its connected flag and drops its axes.
+  ds_data.joysticks[0] = {};
+  packet.size =
+      static_cast<uint32_t>(driver_station::Encode(ds_data, packet.data));
+  hw.ds_.send(packet);
+  sim.step(20ms);
+  const auto disconnected_frame = LatestFrame(sim, "/talos/telemetry");
+  ASSERT_NE(disconnected_frame, nullptr);
+  const auto disconnected_channels =
+      DecodeChannels(telemetry, disconnected_frame);
+  EXPECT_DOUBLE_EQ(
+      disconnected_channels.at("hw/state/driver_station/joysticks/0/connected"),
+      0.0);
+  EXPECT_FALSE(disconnected_channels.contains(
+      "hw/state/driver_station/joysticks/0/axes/0"));
+  EXPECT_FALSE(disconnected_channels.contains(
+      "hw/state/driver_station/joysticks/0/buttons"));
 }
 
 TEST(TelemetryTest, EnumLabelsExtraction) {
@@ -946,6 +1023,13 @@ class LiveSources {
     data.fms.flags = driver_station::kDsAttached | driver_station::kEnabled |
                      driver_station::kTeleop;
     data.fms.match_time_s = static_cast<float>(tick);
+    data.joysticks[0].connected = true;
+    data.joysticks[0].axis_count = 6;
+    data.joysticks[0].button_count = 10;
+    data.joysticks[0].pov_count = 1;
+    data.joysticks[0].buttons = static_cast<std::uint32_t>(node_.tick());
+    data.joysticks[0].axes[0] = odd ? 0.5f : -0.5f;
+    data.joysticks[0].povs[0] = odd ? std::int16_t{90} : std::int16_t{-1};
     hardware::Packet packet{};
     packet.size =
         static_cast<std::uint32_t>(driver_station::Encode(data, packet.data));

@@ -1482,6 +1482,7 @@ py_library(
         "robot_cli/ops.py",
         "robot_cli/provision.py",
         "robot_cli/systemcore.py",
+        "robot_cli/systemcore_health.py",
         "robot_cli/transport.py",
         "robot_cli/workspace.py",
     ],
