@@ -3,7 +3,7 @@ can_id = 1
 
 [subsystems.test.sensors.pigeon2]
 type = "Pigeon2"
-bus = "rio"
+bus = "can_s2"
 can_id = 3
 inverted = true
 offset_rot = -0.125

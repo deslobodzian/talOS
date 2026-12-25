@@ -216,7 +216,7 @@ TEST(Endpoint, FailedConfigurationAcknowledgementBoundsReason) {
   rig.backend.configure_ok = false;
   rig.backend.config_error = ConfigError{
       .device_name = "front_left_drive",
-      .bus = "rio",
+      .bus = "can_s2",
       .can_id = 3,
       .operation = "apply_talonfx_config",
       .vendor_status = -1,

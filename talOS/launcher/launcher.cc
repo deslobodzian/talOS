@@ -587,7 +587,8 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
   for (auto& finding : LintTelemetryConfig(robot_config, described)) {
     diagnostics.push_back(std::move(finding));
   }
-  for (auto& finding : naming::CheckHardwareConfig(robot_config.hardware)) {
+  for (auto& finding : naming::CheckHardwareConfig(
+           robot_config.hardware, robot_config.systemcore_can_s2_fd)) {
     diagnostics.push_back(std::move(finding));
   }
   if (effective_local_address.empty() && !options_.simulation &&

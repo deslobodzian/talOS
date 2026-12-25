@@ -193,8 +193,9 @@ TEST(ConfigValidate, MxpPwmChannelsShareTheirDioPin) {
 // Phoenix opens the bus "*" as any CANivore, so beside a CANivore's own
 // name it may be the same bus spelled twice: a duplicate CAN id across the
 // two would pass, and its load and health would split over two /hw/status
-// slots. Config load refuses "*" beside any other bus but "rio", naming
-// both spellings and a device on each; "*" alone, or beside "rio", loads.
+// slots. Config load refuses "*" beside another CANivore, naming
+// both spellings and a device on each; "*" alone, or beside a SystemCore
+// port, loads.
 // REQ-CONTRACT-17
 TEST(ConfigValidate, WildcardCanBusBesideANamedOneIsRefused) {
   const auto on_buses = [](std::initializer_list<std::string_view> buses) {
@@ -211,13 +212,13 @@ TEST(ConfigValidate, WildcardCanBusBesideANamedOneIsRefused) {
     }
     return c;
   };
-  for (const auto& config :
-       {on_buses({"*"}), on_buses({"*", "rio"}), on_buses({"rio", "*", "*"})}) {
+  for (const auto& config : {on_buses({"*"}), on_buses({"*", "can_s2"}),
+                             on_buses({"can_s2", "*", "*"})}) {
     EXPECT_TRUE(IsValid(config));
     EXPECT_NO_THROW(Validate(config));
   }
-  for (const auto& config :
-       {on_buses({"*", "rio", "Shooter"}), on_buses({"Shooter", "rio", "*"})}) {
+  for (const auto& config : {on_buses({"*", "can_s2", "Shooter"}),
+                             on_buses({"Shooter", "can_s2", "*"})}) {
     EXPECT_FALSE(IsValid(config));
     try {
       Validate(config);
@@ -245,7 +246,7 @@ TEST(ConfigValidate, RemoteCancoderCannotBeSharedByIndependentMotors) {
     s.name = "arm_cc";
     s.kind = SensorKind::kCANcoder;
     s.can_id = 10;
-    s.bus = "rio";
+    s.bus = "can_s2";
     return s;
   };
   const auto make_motor = [](uint16_t id, std::string_view name, int can_id,
@@ -254,7 +255,7 @@ TEST(ConfigValidate, RemoteCancoderCannotBeSharedByIndependentMotors) {
     m.id = id;
     m.name = name;
     m.can_id = can_id;
-    m.bus = "rio";
+    m.bus = "can_s2";
     m.master_id = master_id;
     if (sensor_id != 0) {
       m.feedback = Feedback::kRemoteCANcoder;
@@ -520,6 +521,60 @@ TEST(ConfigValidate, CanIdsAreNamespacedPerDeviceTypeOnABus) {
   enc_collision.sensors.push_back(enc2);
   EXPECT_FALSE(IsValid(enc_collision));
   EXPECT_THROW(Validate(enc_collision), std::invalid_argument);
+}
+
+// Two devices of one kind on one ID are refused naming both, the ID and the
+// bus, and a RoboRIO-era bus name is refused naming its replacement.
+// REQ-CONTRACT-17
+TEST(ConfigValidate, CanConflictsNameBothDevicesAndTheBus) {
+  const auto motor = [](uint16_t id, std::string_view name, int can_id,
+                        std::string_view bus) {
+    MotorConfig m;
+    m.id = id;
+    m.name = name;
+    m.can_id = can_id;
+    m.bus = bus;
+    return m;
+  };
+  const auto expect_refused =
+      [](const Config& config, std::initializer_list<std::string_view> named) {
+        EXPECT_FALSE(IsValid(config));
+        try {
+          Validate(config);
+          ADD_FAILURE() << "validated";
+        } catch (const std::invalid_argument& error) {
+          const std::string what = error.what();
+          for (const std::string_view part : named) {
+            EXPECT_NE(what.find(part), std::string::npos)
+                << part << ": " << what;
+          }
+        }
+      };
+  Config same;
+  same.motors.push_back(motor(1, "elevator", 9, "can_s2"));
+  same.motors.push_back(motor(2, "intake", 9, "can_s2"));
+  expect_refused(
+      same, {"motor 'intake'", "motor 'elevator'", "can_id = 9", "\"can_s2\""});
+  // A motor that names no bus is on can_s2, so it collides there too.
+  Config defaulted;
+  defaulted.motors.push_back(motor(1, "elevator", 9, "can_s2"));
+  MotorConfig unnamed_bus;
+  unnamed_bus.id = 2;
+  unnamed_bus.name = "intake";
+  unnamed_bus.can_id = 9;
+  defaulted.motors.push_back(unnamed_bus);
+  expect_refused(defaulted, {"motor 'intake'", "motor 'elevator'"});
+
+  Config other_bus;
+  other_bus.motors.push_back(motor(1, "elevator", 9, "can_s2"));
+  other_bus.motors.push_back(motor(2, "intake", 9, "can_s1"));
+  EXPECT_TRUE(IsValid(other_bus));
+
+  for (const std::string_view old_name : {"rio", "RIO"}) {
+    Config removed;
+    removed.motors.push_back(motor(1, "elevator", 9, old_name));
+    expect_refused(removed, {"motor 'elevator'", old_name, "\"can_s2\""});
+  }
 }
 
 }  // namespace

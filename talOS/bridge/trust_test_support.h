@@ -34,7 +34,7 @@ period_us = 5000
 
 [subsystems.drivetrain.motors.drive]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.intake]
@@ -42,7 +42,7 @@ period_us = 5000
 
 [subsystems.intake.motors.roller]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 
 [subsystems.intake.digital_outputs.beacon]

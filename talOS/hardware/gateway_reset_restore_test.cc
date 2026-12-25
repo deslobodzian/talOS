@@ -70,7 +70,7 @@ TEST(SimBackend, NeutralTurnsOffEveryOutputOnDisableTimeoutAndFailure) {
     Config config;
     config.commissioned = true;
     config.command_timeout_us = 100000;
-    config.motors.push_back({1, "motor1", 1, "rio"});
+    config.motors.push_back({1, "motor1", 1, "can_s2"});
     config.digital_outputs.push_back({4, "solenoid", 1});
     config.pwm_outputs.push_back({7, "servo", 0});
     return config;
@@ -487,7 +487,7 @@ Config MotorBesideAPigeonConfig() {
   motor.name = "roller";
   motor.can_id = 1;
   config.motors = {motor};
-  config.sensors = {{11, "imu", SensorKind::kPigeon2, 30, "rio"}};
+  config.sensors = {{11, "imu", SensorKind::kPigeon2, 30, "can_s2"}};
   config.digital_outputs = {{21, "solenoid", 1}};
   config.pwm_outputs = {{31, "servo", 0}};
   return config;

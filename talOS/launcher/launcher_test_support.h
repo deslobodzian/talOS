@@ -33,7 +33,7 @@ period_us = 5000
 
 [subsystems.alpha.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.beta]
@@ -42,7 +42,7 @@ period_us = 10000
 
 [subsystems.beta.motors.m2]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 )";
 

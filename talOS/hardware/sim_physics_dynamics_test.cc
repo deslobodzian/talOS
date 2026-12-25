@@ -235,7 +235,7 @@ TEST(SimWorld, SecondGeometryControlsLinearAndYawMotionAndSurvivesReconfigure) {
     config.motors.push_back(steer);
     specs.push_back({drive.name.str(), steer.name.str(), xs[i], ys[i]});
   }
-  config.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "rio"});
+  config.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "can_s2"});
 
   PhysicsSimBackend backend{{.wheel_radius_m = kWheelRadius}};
   backend.SetSwerveModules(specs);
@@ -317,7 +317,8 @@ TEST(SimWorld,
     for (std::size_t i = 0; i < names.size(); ++i) {
       const auto enc_id = static_cast<uint16_t>(10 + i);
       SensorConfig enc{enc_id, std::string(names[i]) + "_enc",
-                       SensorKind::kCANcoder, static_cast<int>(10 + i), "rio"};
+                       SensorKind::kCANcoder, static_cast<int>(10 + i),
+                       "can_s2"};
       enc.inverted = true;
       enc.offset_rot = 0.25;
       config.sensors.push_back(enc);
@@ -341,7 +342,7 @@ TEST(SimWorld,
       config.motors.push_back(drive);
       config.motors.push_back(steer);
     }
-    config.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "rio"});
+    config.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "can_s2"});
 
     PhysicsSimBackend backend;
     ASSERT_TRUE(backend.Configure(config));
@@ -714,7 +715,7 @@ TEST(SimMechanismOde, SmallInertiaRemainsNumericallyStable) {
 
 // REQ-DEV-10: Two master motors sharing the same CAN id on different buses
 // bind MechanismSpec by unique motor name, so attaching a spec to "flywheel"
-// on "rio" drives "flywheel" with the rigid-body ODE while "fl_drive" on
+// on "can_s2" drives "flywheel" with the rigid-body ODE while "fl_drive" on
 // "canivore" keeps the legacy first-order lag (and survives Configure()).
 TEST(SimMechanismOde, SharedCanIdAcrossBusesBindsByMotorName) {
   constexpr double kGear = 2.0;
@@ -754,7 +755,7 @@ TEST(SimMechanismOde, SharedCanIdAcrossBusesBindsByMotorName) {
   cfg.commissioned = true;
   cfg.command_timeout_us = 100000;
   cfg.motors.push_back(make_motor(1, "fl_drive", "canivore"));
-  cfg.motors.push_back(make_motor(2, "flywheel", "rio"));
+  cfg.motors.push_back(make_motor(2, "flywheel", "can_s2"));
 
   PhysicsRig rig;
   rig.backend.SetMechanisms({{.motor = "flywheel",

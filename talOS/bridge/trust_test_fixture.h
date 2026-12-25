@@ -169,11 +169,11 @@ inline std::string TwoOwnerToml(std::string_view name, uint32_t drive_period_us,
          "[subsystems.drivetrain]\nperiod_us = " +
          std::to_string(drive_period_us) +
          "\n\n[subsystems.drivetrain.motors.drive]\n"
-         "type = \"TalonFX\"\nbus = \"rio\"\ncan_id = 1\n\n"
+         "type = \"TalonFX\"\nbus = \"can_s2\"\ncan_id = 1\n\n"
          "[subsystems.intake]\nperiod_us = " +
          std::to_string(intake_period_us) +
          "\n\n[subsystems.intake.motors.roller]\n"
-         "type = \"TalonFX\"\nbus = \"rio\"\ncan_id = 2\n";
+         "type = \"TalonFX\"\nbus = \"can_s2\"\ncan_id = 2\n";
 }
 
 class HardwareNodeTrustTest : public ::testing::Test {

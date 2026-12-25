@@ -112,7 +112,7 @@ test('alliance is read through its enum labels; out of range is null', () => {
   assert.equal(alliance(5), null);
 });
 
-// REQ-OPS-20: /hw/status lists one slot per configured CAN bus, "rio" first;
+// REQ-OPS-20: /hw/status lists one slot per configured CAN bus, "can_s2" first;
 // a bus reads as a percentage only while its last read is current, so a
 // failed or stale one (whose figure is its last good read's) never passes
 // for an idle bus.
@@ -127,7 +127,7 @@ test('CAN buses read their utilization only while their last read is current', (
     [B + '3/read_state']: 1, [B + '3/utilization_frac']: 0.5
   }), noSystem);
   const buses = status.power.canBuses;
-  assert.deepEqual(buses.map(b => b.label), ['rio', 'CAN bus 1', 'CAN bus 2']);
+  assert.deepEqual(buses.map(b => b.label), ['can_s2', 'CAN bus 1', 'CAN bus 2']);
   assert.deepEqual(buses.map(b => b.state), ['ok', 'failed', 'stale']);
   assert.deepEqual(buses.map(canBusReading), ['4%', 'failed', 'stale']);
   assert.deepEqual(buses.map(canBusUnread), [false, true, true]);
@@ -136,7 +136,7 @@ test('CAN buses read their utilization only while their last read is current', (
 
 // REQ-OPS-23: when the declared graph carries the configuration's CAN bus slot
 // names (hardware::CanBuses), robotStatus labels each slot by its bus name and
-// falls back to "rio" / "CAN bus N" for any slot not named.
+// falls back to "can_s2" / "CAN bus N" for any slot not named.
 test('CAN buses use declared slot names when present and fall back when absent', () => {
   const B = 'hw/status/can_buses/';
   const snapshot = snap({
@@ -146,10 +146,10 @@ test('CAN buses use declared slot names when present and fall back when absent',
   });
   const named = robotStatus(snapshot, {
     ...noSystem,
-    declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'Shooter']}
+    declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'Shooter']}
   });
-  assert.deepEqual(named.power.canBuses.map(b => b.label), ['rio', 'Shooter']);
+  assert.deepEqual(named.power.canBuses.map(b => b.label), ['can_s2', 'Shooter']);
 
   const fallback = robotStatus(snapshot, noSystem);
-  assert.deepEqual(fallback.power.canBuses.map(b => b.label), ['rio', 'CAN bus 1']);
+  assert.deepEqual(fallback.power.canBuses.map(b => b.label), ['can_s2', 'CAN bus 1']);
 });

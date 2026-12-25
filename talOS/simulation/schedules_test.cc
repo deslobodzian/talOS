@@ -173,7 +173,7 @@ TEST(Schedules, DeviceResetRestartsARotorFrameAndKeepsTheMotion) {
   talos::hardware::Config config;
   config.commissioned = true;
   talos::hardware::MotorConfig arm{.id = 1, .name = "arm", .can_id = 1};
-  arm.bus = "rio";
+  arm.bus = "can_s2";
   arm.brake = false;
   talos::hardware::MotorConfig wrist = arm;
   wrist.id = 2;
@@ -183,7 +183,7 @@ TEST(Schedules, DeviceResetRestartsARotorFrameAndKeepsTheMotion) {
   wrist.feedback_sensor_id = 3;
   config.motors = {arm, wrist};
   config.sensors.push_back(
-      {.id = 3, .name = "wrist_encoder", .can_id = 3, .bus = "rio"});
+      {.id = 3, .name = "wrist_encoder", .can_id = 3, .bus = "can_s2"});
   talos::hardware::sim::PhysicsSimBackend backend;
   talos::hardware::Gateway gateway(config, backend, 1);
   uint64_t now_us = 5000;

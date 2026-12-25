@@ -151,7 +151,7 @@ struct CanBusStatus {
 //   EAGAIN/EWOULDBLOCK.
 //
 // can_buses holds one slot per CAN bus the configuration names, slot 0 the
-// RoboRIO's own bus ("rio"), then the others in byte order
+// SystemCore's default bus ("can_s2"), then the others in byte order
 // (hardware::CanBuses; hardware_node prints the slot table on stderr), and
 // can_bus_count of them are in use. Each State carries one bus's slot in
 // turn, so the bridge keeps the last report of each, only from States of

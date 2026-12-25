@@ -130,7 +130,7 @@ SYSTEMCORE_HEALTH_PROBE_SCRIPT = (
     "                        continue\n"
     "                    for m_bus in bus_re.finditer(code):\n"
     "                        b = (m_bus.group(1) if m_bus.group(1) is not None else m_bus.group(2)).strip()\n"
-    "                        if b in ('', 'rio'):\n"
+    "                        if not b:\n"
     "                            b = 'can_s2'\n"
     "                        buses.add(b)\n"
     "                    if fd_re.search(code):\n"

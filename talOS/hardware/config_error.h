@@ -12,7 +12,7 @@ namespace talos::hardware {
 
 struct ConfigError {
   std::string device_name;  // Config name, e.g. "front_left_drive".
-  std::string bus;          // CAN bus, e.g. "rio".
+  std::string bus;          // CAN bus, e.g. "can_s2".
   int can_id{-1};           // CAN address, or -1 when not a CAN device.
   std::string operation;    // What was attempted, e.g. "apply_talonfx_config".
   int vendor_status{0};  // Raw vendor status value (0 often means OK/unknown).

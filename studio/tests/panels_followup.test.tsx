@@ -297,7 +297,7 @@ test('followup: System exercises live graph, stale graph, version mismatch, and 
       {name: 'shooter', target: '//main_processor/shooter:node', sources: []}
     ],
     diagnostics: [],
-    can_buses: ['rio']
+    can_buses: ['can_s2']
   };
 
   // Stale graph: shows GraphFreshnessNotice and ?/<N> nodes live · STALE.

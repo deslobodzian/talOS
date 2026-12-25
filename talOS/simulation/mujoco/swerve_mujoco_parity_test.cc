@@ -167,7 +167,7 @@ Config MakeSwerveRobotConfig(double drive_stator_limit_a,
     drive.id = static_cast<uint16_t>(2 * i + 1);
     drive.name = std::string(kModuleNames[i]) + "_drive";
     drive.can_id = static_cast<int>(2 * i + 1);
-    drive.bus = "rio";
+    drive.bus = "can_s2";
     drive.motor_type.value = MotorType::kKrakenX60;
     drive.foc = foc;
     drive.sensor_to_mechanism_ratio = kDriveGear;
@@ -181,7 +181,7 @@ Config MakeSwerveRobotConfig(double drive_stator_limit_a,
     steer.id = static_cast<uint16_t>(2 * i + 2);
     steer.name = std::string(kModuleNames[i]) + "_steer";
     steer.can_id = static_cast<int>(2 * i + 2);
-    steer.bus = "rio";
+    steer.bus = "can_s2";
     steer.motor_type.value = MotorType::kKrakenX60;
     steer.foc = foc;
     steer.sensor_to_mechanism_ratio = kSteerGear;
@@ -202,7 +202,7 @@ Config MakeSwerveRobotConfig(double drive_stator_limit_a,
     mech.id = static_cast<uint16_t>(2 * kModuleCount + i + 1);
     mech.name = kIdleMechanismNames[i];
     mech.can_id = static_cast<int>(mech.id);
-    mech.bus = "rio";
+    mech.bus = "can_s2";
     mech.motor_type.value = MotorType::kKrakenX60;
     mech.foc = foc;
     mech.sensor_to_mechanism_ratio = kMechanismGear;
@@ -213,7 +213,7 @@ Config MakeSwerveRobotConfig(double drive_stator_limit_a,
     cfg.motors.push_back(mech);
   }
   cfg.sensors.push_back(
-      {kImuId, "imu", SensorKind::kPigeon2, kImuCanId, "rio"});
+      {kImuId, "imu", SensorKind::kPigeon2, kImuCanId, "can_s2"});
   return cfg;
 }
 

@@ -150,7 +150,7 @@ void CheckConfigRoundTrip(std::span<const uint8_t> input) {
     Config c{};
     c.period_us = 12345;
     c.commissioned = true;
-    c.motors.push_back({1, "sentinel", 1, "rio"});
+    c.motors.push_back({1, "sentinel", 1, "can_s2"});
     return c;
   }();
   Config config = kSentinel;
@@ -182,7 +182,7 @@ void CheckPersistedConfigRoundTrip(std::span<const uint8_t> input) {
     Config c{};
     c.period_us = 12345;
     c.commissioned = true;
-    c.motors.push_back({1, "sentinel", 1, "rio"});
+    c.motors.push_back({1, "sentinel", 1, "can_s2"});
     return c;
   }();
   Config config = kSentinel;
@@ -232,10 +232,10 @@ void CheckConfigChunkHeaderRoundTrip(std::span<const uint8_t> input) {
 
 Config MakePopulatedConfig() {
   Config config;
-  config.motors.push_back({1, "drive", 1, "rio"});
+  config.motors.push_back({1, "drive", 1, "can_s2"});
   config.motors.back().foc = true;
   config.motors.back().max_torque_current_a = 20.0;
-  config.sensors.push_back({2, "encoder", SensorKind::kCANcoder, 2, "rio"});
+  config.sensors.push_back({2, "encoder", SensorKind::kCANcoder, 2, "can_s2"});
   config.digital_inputs.push_back({3, "limit", 0});
   config.digital_outputs.push_back({4, "solenoid", 1});
   config.analog_inputs.push_back({5, "pressure", 0});

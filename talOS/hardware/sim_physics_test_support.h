@@ -38,14 +38,14 @@ inline MotorConfig TestMotor(uint16_t id, const char* name, int can_id) {
   m.id = id;
   m.name = name;
   m.can_id = can_id;
-  m.bus = "rio";
+  m.bus = "can_s2";
   return m;  // Zero gains: honesty checks rely on the missing-gain default.
 }
 
 inline SensorConfig CancoderSensor(uint16_t id, const std::string& name,
                                    int can_id, bool inverted = false,
                                    double offset_rot = 0.0,
-                                   const char* bus = "rio") {
+                                   const char* bus = "can_s2") {
   SensorConfig s{id, name, SensorKind::kCANcoder, can_id, bus};
   s.inverted = inverted;
   s.offset_rot = offset_rot;
@@ -55,7 +55,7 @@ inline SensorConfig CancoderSensor(uint16_t id, const std::string& name,
 inline SensorConfig PigeonSensor(uint16_t id, const std::string& name,
                                  int can_id, bool inverted = false,
                                  double offset_rot = 0.0,
-                                 const char* bus = "rio") {
+                                 const char* bus = "can_s2") {
   SensorConfig s{id, name, SensorKind::kPigeon2, can_id, bus};
   s.inverted = inverted;
   s.offset_rot = offset_rot;

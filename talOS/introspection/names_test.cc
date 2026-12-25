@@ -397,7 +397,7 @@ TEST(HardwareConfig, EachCanBusIsWarnedAboveSeventyPercentOnItsOwnLoad) {
       {"20 motors, 4 CANcoders and a Pigeon 2 on one CANivore",
        {{"canivore", 20, 4, 1}},
        {"canivore"}},
-      {"10 motors on the RoboRIO's bus", {{"rio", 10, 0, 0}}, {"rio"}},
+      {"10 motors on the RoboRIO's bus", {{"can_s2", 10, 0, 0}}, {"can_s2"}},
       {"12 motors on each of two CANivores",
        {{"left", 12, 0, 0}, {"right", 12, 0, 0}},
        {}},
@@ -426,10 +426,10 @@ TEST(HardwareConfig, EachCanBusIsWarnedAboveSeventyPercentOnItsOwnLoad) {
   const auto loads = EstimateCanBusLoads(bench);
   ASSERT_EQ(loads.size(), 1u);
   EXPECT_NEAR(loads[0].estimate_frac, 0.202, 1e-9);
-  // Ten motors on "rio": 2 x 10 x 0.041 + 0.05, named with its counts.
+  // Ten motors on "can_s2": 2 x 10 x 0.041 + 0.05, named with its counts.
   hardware::Config rio;
   rio.status_hz = 200;
-  AddDevices(rio, "rio", 10, 0, 0);
+  AddDevices(rio, "can_s2", 10, 0, 0);
   const auto diagnostics = CheckHardwareConfig(rio);
   ASSERT_EQ(diagnostics.size(), 1u);
   EXPECT_NE(diagnostics[0].message.find("0.87"), std::string::npos)
@@ -438,7 +438,7 @@ TEST(HardwareConfig, EachCanBusIsWarnedAboveSeventyPercentOnItsOwnLoad) {
       << diagnostics[0].message;
 
   // Halving status_hz scales per-device load linearly: the same ten motors on
-  // "rio" at 100 Hz drop from 0.87 (warning) to 0.46 (clean).
+  // "can_s2" at 100 Hz drop from 0.87 (warning) to 0.46 (clean).
   rio.status_hz = 100;
   const auto rio_100_loads = EstimateCanBusLoads(rio);
   ASSERT_EQ(rio_100_loads.size(), 1u);

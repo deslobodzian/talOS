@@ -64,7 +64,7 @@ Config OneMotor(double gear, bool inverted) {
   m.id = 1;
   m.name = "m";
   m.can_id = 1;
-  m.bus = "rio";
+  m.bus = "can_s2";
   m.sensor_to_mechanism_ratio = gear;
   m.inverted = inverted;
   // Out of the way unless a case sets them: only the winding law differs.

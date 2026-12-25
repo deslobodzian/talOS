@@ -21,7 +21,7 @@ autonomous = ["superstructure"]
 
 [motors.roller]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 inverted = false
 brake = true

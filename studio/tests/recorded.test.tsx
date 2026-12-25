@@ -853,7 +853,7 @@ test('Hardware, Subsystems, Pose3d, Vision and Frames render recorded sessions h
   });
 
   const recDeclared = {
-    version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'RecordedCanivore']
+    version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'RecordedCanivore']
   };
   const rec = new RecordedSource(SERVER, 's1', channels, BOUNDS, server.fetchFn,
                                  fakeClock().clock, EMPTY_TIMELINE, recDeclared,
@@ -867,7 +867,7 @@ test('Hardware, Subsystems, Pose3d, Vision and Frames render recorded sessions h
     system: {
       graph: parseSystemGraph(demoSystemGraph(50n)),
       stale: false,
-      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'StaleLiveBus']}
+      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'StaleLiveBus']}
     }
   });
   studio.openRecorded(rec);
@@ -960,7 +960,7 @@ test('StatusStrip and RobotPanel ignore live system state during recorded playba
   });
 
   const recDeclared = {
-    version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'RecBus']
+    version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'RecBus']
   };
   const rec = new RecordedSource(
       SERVER, 's1', channels, BOUNDS, server.fetchFn, fakeClock().clock,
@@ -978,7 +978,7 @@ test('StatusStrip and RobotPanel ignore live system state during recorded playba
     system: {
       graph: liveGraph,
       stale: false,
-      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'LiveBus']}
+      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'LiveBus']}
     }
   });
   studio.openRecorded(rec);

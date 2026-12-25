@@ -154,6 +154,6 @@ test('timeline.json and declared.json decode to the fixture session', () => {
 
   const declared = parseDeclaredGraph(golden('declared.json').toString('utf8'));
   assert.deepEqual(declared.nodes.map(n => n.name), ['observer', 'shooter']);
-  assert.deepEqual(declared.can_buses, ['rio']);
+  assert.deepEqual(declared.can_buses, ['can_s2']);
   assert.deepEqual(declared.diagnostics, []);
 });

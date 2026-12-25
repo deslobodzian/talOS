@@ -94,7 +94,7 @@ max_steer_radps = 24.0
 
 [motors.front_left_drive]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 supply_limit_a = 45.0
 stator_limit_a = 80.0
@@ -104,31 +104,31 @@ sensor_to_mechanism_ratio = 6.75
 
 constexpr std::string_view kSwerveMotors = R"([motors.front_left_steer]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 [motors.front_right_drive]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 3
 [motors.front_right_steer]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 4
 [motors.rear_left_drive]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 5
 [motors.rear_left_steer]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 6
 [motors.rear_right_drive]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 7
 [motors.rear_right_steer]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 8
 )";
 

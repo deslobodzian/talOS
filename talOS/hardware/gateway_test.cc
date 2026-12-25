@@ -43,9 +43,9 @@ Config BusConfig(const std::vector<std::string>& buses) {
   return c;
 }
 
-// /hw/status's slot i is the same bus on the RoboRIO and the bridge: "rio"
+// /hw/status's slot i is the same bus on the RoboRIO and the bridge: "can_s2"
 // first whether or not a device names it, then every other bus once, in byte
-// order. More than three besides "rio" do not fit and are refused, naming
+// order. More than three besides "can_s2" do not fit and are refused, naming
 // each bus.
 // REQ-OPS-20
 TEST(Config, CanBusesListRioThenTheOthersInByteOrderAndRefuseAFifth) {
@@ -55,8 +55,8 @@ TEST(Config, CanBusesListRioThenTheOthersInByteOrderAndRefuseAFifth) {
         list.names.begin(),
         list.names.begin() + static_cast<std::ptrdiff_t>(list.count)};
   };
-  EXPECT_EQ(names(Config{}), std::vector<std::string>{"rio"});
-  auto c = BusConfig({"b", "rio", "C", "b"});
+  EXPECT_EQ(names(Config{}), std::vector<std::string>{"can_s2"});
+  auto c = BusConfig({"b", "can_s2", "C", "b"});
   SensorConfig sensor;
   sensor.id = 99;
   sensor.name = "encoder";
@@ -64,7 +64,7 @@ TEST(Config, CanBusesListRioThenTheOthersInByteOrderAndRefuseAFifth) {
   sensor.bus = "a";
   c.sensors.push_back(sensor);
   EXPECT_NO_THROW(Validate(c));
-  EXPECT_EQ(names(c), (std::vector<std::string>{"rio", "C", "a", "b"}));
+  EXPECT_EQ(names(c), (std::vector<std::string>{"can_s2", "C", "a", "b"}));
 
   c.motors[1].bus = "Shooter";
   EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
@@ -75,10 +75,10 @@ TEST(Config, CanBusesListRioThenTheOthersInByteOrderAndRefuseAFifth) {
 // "Shooter" and "shooter" may be one CANivore to Phoenix: two status slots
 // and two load estimates for it would split its load. Config load refuses
 // two names that differ only by case, naming both and a device on each;
-// "rio" counts as named even when no device names it.
+// "can_s2" counts as named even when no device names it.
 // REQ-OPS-20
 TEST(Config, RefusesCanBusNamesThatDifferOnlyByCase) {
-  auto c = BusConfig({"Shooter", "rio", "shooter"});
+  auto c = BusConfig({"Shooter", "can_s2", "shooter"});
   EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
       [&] { Validate(c); }, {"Shooter", "shooter", "motor1", "motor3"}));
   c = BusConfig({"RIO"});
@@ -91,7 +91,7 @@ TEST(Config, RefusesCanBusNamesThatDifferOnlyByCase) {
 // reads no bus leaves it kNone rather than an idle bus's zeros.
 // REQ-OPS-20
 TEST(Gateway, ReportsEachCanBusInTurn) {
-  const Config config = BusConfig({"Shooter", "rio", "Arm"});
+  const Config config = BusConfig({"Shooter", "can_s2", "Arm"});
   SimBackend simulated;
   FakeBackend unread;
   const std::pair<Backend*, CanBusReadState> cases[] = {
@@ -156,9 +156,9 @@ TEST(Gateway, AnAsynchronousConfigureReportsItsOwnCanBuses) {
     for (const int index : indices) EXPECT_LT(index, expected);
     if (expected > 1) EXPECT_NE(indices[0], indices[1]) << "no rotation";
   };
-  configure(BusConfig({"rio", "Shooter"}), 2);
-  configure(BusConfig({"rio"}), 1);
-  configure(Config{}, 1);  // "rio" has a slot even with no device
+  configure(BusConfig({"can_s2", "Shooter"}), 2);
+  configure(BusConfig({"can_s2"}), 1);
+  configure(Config{}, 1);  // "can_s2" has a slot even with no device
 }
 
 // Consumers tell consecutive States from a gap by sequence + 1, so every

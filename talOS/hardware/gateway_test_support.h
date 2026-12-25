@@ -27,7 +27,7 @@ struct ModuleConfig {
   double x_m, y_m;
   double wheel_radius_m;
   int drive_can_id, steer_can_id, encoder_can_id;
-  const char* bus{"rio"};
+  const char* bus{"can_s2"};
   double encoder_offset_rot{0};
   bool drive_inverted{false}, steer_inverted{false}, encoder_inverted{false};
 };
@@ -80,7 +80,8 @@ inline Config SwerveConfig(bool simulation = false) {
     steer.slots[0].p = 0;
     c.motors.push_back(steer);
   }
-  c.sensors.push_back({7, "drivetrain_imu", SensorKind::kPigeon2, 30, "rio"});
+  c.sensors.push_back(
+      {7, "drivetrain_imu", SensorKind::kPigeon2, 30, "can_s2"});
   std::sort(c.sensors.begin(), c.sensors.end(),
             [](const auto& a, const auto& b) { return a.name < b.name; });
   std::sort(c.motors.begin(), c.motors.end(),

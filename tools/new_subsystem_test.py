@@ -1115,7 +1115,7 @@ class NewSubsystemTest(unittest.TestCase):
                 robot_header='[robot]\nname = "bot"\nperiod_us = 5000\ncommand_timeout_us = 100000\n',
                 subsystems=(("drivetrain",
                              '[subsystem]\nname = "drivetrain"\n\n[motors.drive]\n'
-                             'type = "TalonFX"\nbus = "rio"\ncan_id = 1\n'),),
+                             'type = "TalonFX"\nbus = "can_s2"\ncan_id = 1\n'),),
             ))
             writes, can_id = new_subsystem.plan(root, "bot", "localizer", "py", kind="estimator")
             self.assertIsNone(can_id)
@@ -1130,7 +1130,7 @@ class NewSubsystemTest(unittest.TestCase):
         talos_robot = _bot_files(
             subsystems=(("drivetrain",
                          '[subsystem]\nname = "drivetrain"\n\n[motors.drive]\n'
-                         'type = "TalonFX"\nbus = "rio"\ncan_id = 1\n'),))
+                         'type = "TalonFX"\nbus = "can_s2"\ncan_id = 1\n'),))
         robot_repository = {
             "MODULE.bazel": 'module(name = "robot")\n',
             "BUILD.bazel": 'exports_files(glob(["subsystems/*.toml"]))\n',

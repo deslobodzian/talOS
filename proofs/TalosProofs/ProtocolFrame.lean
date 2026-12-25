@@ -2,7 +2,7 @@
 Formal wire-codec specification and proofs for `talOS/protocol/frame.{h,cc}`.
 
 Requirement traceability:
-- `REQ-OPS-51`: Hardware protocol version (`kProtocolVersion = 15`) enforcement;
+- `REQ-OPS-51`: Hardware protocol version (`kProtocolVersion = 16`) enforcement;
   frames carrying any other version are rejected fail-closed with the received
   version reported.
 - `REQ-SAFE-07`: Fail-closed wire boundary so malformed, truncated, oversized,
@@ -25,7 +25,7 @@ def kMaxPayloadSize : Nat := 1432
 def kMaxFrameSize : Nat := kFrameHeaderSize + kMaxPayloadSize
 
 /-- Current wire protocol version (`talOS/protocol/types.h: kProtocolVersion`). -/
-def kProtocolVersion : UInt16 := 15
+def kProtocolVersion : UInt16 := 16
 
 /-- Little-endian `"TALOSRIO"` magic word (`talOS/protocol/types.h: kFrameMagic`). -/
 def kFrameMagic : UInt64 := 0x4F4952534F4C4154

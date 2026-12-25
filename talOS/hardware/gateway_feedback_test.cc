@@ -453,7 +453,8 @@ TEST(Gateway, EverySampleMaskedIsTotalLoss) {
     first.can_id = 1;
     first.max_velocity_rps = 20;
     if (remote) {
-      config.sensors.push_back({2, "angle", SensorKind::kCANcoder, 2, "rio"});
+      config.sensors.push_back(
+          {2, "angle", SensorKind::kCANcoder, 2, "can_s2"});
       first.feedback = Feedback::kRemoteCANcoder;
       first.feedback_sensor_id = 2;
       config.motors.push_back(first);
@@ -585,7 +586,7 @@ TEST(Gateway, InvalidFollowerFeedbackNeutralizesOnlyFollowerUntilPostRecovery) {
     follower.master_id = master.id;
     if (fault == Fault::kAgedRemoteCANcoder) {
       config.sensors.push_back(
-          {3, "follower_enc", SensorKind::kCANcoder, 3, "rio"});
+          {3, "follower_enc", SensorKind::kCANcoder, 3, "can_s2"});
       follower.feedback = Feedback::kRemoteCANcoder;
       follower.feedback_sensor_id = 3;
     }
@@ -664,7 +665,7 @@ TEST(Gateway,
   Config config;
   config.commissioned = true;
   config.sensors.push_back(
-      {10, "master_enc", SensorKind::kCANcoder, 10, "rio"});
+      {10, "master_enc", SensorKind::kCANcoder, 10, "can_s2"});
   MotorConfig master = MakeMotor(1, "master", 1);
   master.feedback = Feedback::kRemoteCANcoder;
   master.feedback_sensor_id = 10;
@@ -738,8 +739,9 @@ TEST(Gateway, BackendReadOmittingRemoteCANcoderNeutralizesMotor) {
 
   Config config;
   config.commissioned = true;
-  config.sensors.push_back({10, "steer_enc", SensorKind::kCANcoder, 10, "rio"});
-  config.sensors.push_back({11, "imu", SensorKind::kPigeon2, 11, "rio"});
+  config.sensors.push_back(
+      {10, "steer_enc", SensorKind::kCANcoder, 10, "can_s2"});
+  config.sensors.push_back({11, "imu", SensorKind::kPigeon2, 11, "can_s2"});
   MotorConfig steer = MakeMotor(1, "steer", 1);
   steer.feedback = Feedback::kRemoteCANcoder;
   steer.feedback_sensor_id = 10;

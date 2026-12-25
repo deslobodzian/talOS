@@ -220,7 +220,7 @@ test('the alerts card lists active alerts by level and the latch with counts', (
 });
 
 // REQ-OPS-23: the Power card labels each CAN bus by its declared bus name when
-// present, and falls back to "CAN rio" / "CAN bus N" when declared is absent.
+// present, and falls back to "CAN can_s2" / "CAN bus N" when declared is absent.
 test('the power card labels CAN buses from the declared graph and falls back when absent', () => {
   const B = 'hw/status/can_buses/';
   const frame = {
@@ -237,10 +237,10 @@ test('the power card labels CAN buses from the declared graph and falls back whe
     frames: [frame],
     playback: {mode: 'PAUSED', cursor_ns: '1000000000'},
     system: {
-      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'Shooter']}
+      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'Shooter']}
     }
   })).replace(/<[^>]*>/g, '|');
-  assert.match(named, /CAN rio\|+10%/);
+  assert.match(named, /CAN can_s2\|+10%/);
   assert.match(named, /CAN Shooter\|+35%/);
   assert.doesNotMatch(named, /CAN bus 1/);
 
@@ -248,7 +248,7 @@ test('the power card labels CAN buses from the declared graph and falls back whe
     frames: [frame],
     playback: {mode: 'PAUSED', cursor_ns: '1000000000'}
   })).replace(/<[^>]*>/g, '|');
-  assert.match(fallback, /CAN rio\|+10%/);
+  assert.match(fallback, /CAN can_s2\|+10%/);
   assert.match(fallback, /CAN bus 1\|+35%/);
 
   // A configured bus literally starting with "CAN " keeps its "CAN " card
@@ -257,7 +257,7 @@ test('the power card labels CAN buses from the declared graph and falls back whe
     frames: [frame],
     playback: {mode: 'PAUSED', cursor_ns: '1000000000'},
     system: {
-      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'CAN x']}
+      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'CAN x']}
     }
   })).replace(/<[^>]*>/g, '|');
   assert.match(canPrefixed, /CAN CAN x\|+35%/);

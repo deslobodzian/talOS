@@ -562,7 +562,7 @@ SystemCoreNode::SystemCoreNode(config::RobotConfig robot_config,
     m.id = kProbeMotorLogicalId;
     m.name = "probe_motor";
     m.bus = s.options.probe_motor->can_bus.empty()
-                ? "rio"
+                ? "can_s2"
                 : s.options.probe_motor->can_bus;
     m.can_id = s.options.probe_motor->can_id;
     probe_cfg.motors.push_back(m);

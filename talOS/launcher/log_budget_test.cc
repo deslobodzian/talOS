@@ -214,7 +214,7 @@ device = "m1"
 
 [subsystems.budget_fast.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 )";
 

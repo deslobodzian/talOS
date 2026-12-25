@@ -948,13 +948,13 @@ damping = 0.25
 max_speed_mps = 2.0
 [subsystems.arm.motors.shoulder]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 max_voltage = 12.0
 slot0 = { p = 0.1, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 [subsystems.arm.sensors.encoder]
 type = "CANcoder"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 [subsystems.arm.digital_inputs.limit]
 dio = 1
@@ -969,7 +969,7 @@ kp_per_rad = 2.0
 max_speed_mps = 1.5
 [subsystems.wrist.motors.wrist]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 3
 max_voltage = 12.0
 slot0 = { p = 0.2, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }

@@ -267,7 +267,7 @@ TEST(LauncherBundleTest, LauncherRunsFromBundleDirectoryWithDescribeOnly) {
             "[subsystems.alpha]\nnode = \"//bundle/alpha:node\"\n"
             "period_us = 5000\n"
             "[subsystems.alpha.motors.m1]\ntype = \"TalonFX\"\n"
-            "bus = \"rio\"\ncan_id = 1\n");
+            "bus = \"can_s2\"\ncan_id = 1\n");
   std::filesystem::create_directories(dir.file("bin"));
   WriteStub(
       dir, "bin/alpha",

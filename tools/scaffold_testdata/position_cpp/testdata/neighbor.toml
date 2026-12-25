@@ -4,5 +4,5 @@ period_us = 20000
 
 [motors.wheel]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2

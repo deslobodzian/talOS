@@ -325,7 +325,7 @@ class Session {
                            // A config needs a device; alpha owns a motor.
                            << "[subsystems.alpha.motors.m1]\n"
                            << "type = \"TalonFX\"\n"
-                           << "bus = \"rio\"\n"
+                           << "bus = \"can_s2\"\n"
                            << "can_id = 1\n\n"
                            << "[subsystems.beta]\n"
                            << "node = \"" << stubs["beta"] << "\"\n"
@@ -660,7 +660,7 @@ TEST(LauncherDeathTest, SpawnedChildCarriesSigkillParentDeathSignal) {
                              << "period_us = 5000\n\n"
                              << "[subsystems.alpha.motors.m1]\n"
                              << "type = \"TalonFX\"\n"
-                             << "bus = \"rio\"\n"
+                             << "bus = \"can_s2\"\n"
                              << "can_id = 1\n";
 
   std::vector<std::string> args{

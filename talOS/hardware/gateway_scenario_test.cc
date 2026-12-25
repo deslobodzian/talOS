@@ -34,7 +34,7 @@ Config RollerConfig() {
   m.id = kMotorId;
   m.name = "roller";
   m.can_id = 5;
-  m.bus = "rio";
+  m.bus = "can_s2";
   c.motors.push_back(m);
   m.id = kOtherMotorId;
   m.name = "feeder";

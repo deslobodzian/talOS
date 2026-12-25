@@ -939,7 +939,7 @@ std::string ElevatorConfig(const std::string& key, const std::string& value) {
   return toml + R"(
 [subsystems.elevator.motors.lift]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 position_frame = "rezero"
 
@@ -1174,7 +1174,7 @@ std::string IntakeConfig(const std::string& key, const std::string& value) {
   return toml + R"(
 [subsystems.intake.motors.roller]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.intake.digital_inputs.beam_break]

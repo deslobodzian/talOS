@@ -3,7 +3,7 @@
   "session_id": "1",
   "config_path": "studio/tests/faults/robot.toml",
   "config_sha256": "",
-  "can_buses": ["rio", "Shooter"],
+  "can_buses": ["can_s2", "Shooter"],
   "nodes": [
     {
       "name": "hardware_node",

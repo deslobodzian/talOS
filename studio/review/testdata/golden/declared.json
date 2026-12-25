@@ -1,7 +1,7 @@
 {
   "describe_version": 1,
   "session_id": "24149",
-  "can_buses": ["rio"],
+  "can_buses": ["can_s2"],
   "nodes": [
     {
       "name": "observer",

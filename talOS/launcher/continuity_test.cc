@@ -143,7 +143,7 @@ node = "//talOS/launcher:continuity_sink"
 
 [subsystems.continuity_sink.motors.m2]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 )";
 

@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "can_bus_name.h"
 #include "fixed_containers.h"
 
 namespace talos::hardware {
@@ -112,7 +113,7 @@ struct MotorConfig {
   uint16_t id{};  // Logical ID, independent of CAN address and array index.
   ConfigString name;
   int can_id{};
-  ConfigString bus{"rio"};
+  ConfigString bus{kDefaultCanBus};
   bool inverted{false};
   bool brake{true};
   double supply_limit_a{40};
@@ -156,7 +157,7 @@ struct SensorConfig {
   ConfigString name;
   SensorKind kind{SensorKind::kCANcoder};
   int can_id{};
-  ConfigString bus{"rio"};
+  ConfigString bus{kDefaultCanBus};
   bool inverted{false};
   // CANcoder magnet offset, or Pigeon2 mount yaw added before inversion.
   double offset_rot{0};  // rotations, [-0.5, 0.5)
@@ -252,7 +253,7 @@ struct LedConfig {
   uint16_t id{};
   ConfigString name;
   int can_id{};
-  ConfigString bus{"rio"};
+  ConfigString bus{kDefaultCanBus};
   LedStripType strip_type{LedStripType::kGrb};
   double brightness{1.0};  // [0.0, 1.0]
   uint16_t led_count{0};   // external strip LEDs beyond the 8 onboard LEDs
@@ -322,7 +323,7 @@ struct Config {
 
 // Throws before any device is opened. Unknown references and duplicate names,
 // logical IDs, or CAN addresses on a bus are rejected, and so is a config
-// naming more than kMaxCanBuses - 1 CAN buses besides "rio" or two that
+// naming more than kMaxCanBuses - 1 CAN buses besides "can_s2" or two that
 // differ only by case (CanBuses), a channel outside the RoboRIO's range or a
 // RoboRIO pin claimed twice (an MXP PWM channel claims MxpPwmSharedDio's
 // pin), naming both devices and the pin. Allocates nothing on a valid config.
@@ -362,7 +363,7 @@ CeilingCheckResult CheckCeilings(const Config& config);
 
 // The CAN buses whose health State carries (HealthSample::can_bus) and
 // /hw/status reports, one slot each.
-// Slot 0 is "rio" always; then each other distinct bus a motor or sensor
+// Slot 0 is "can_s2" always; then each other distinct bus a motor or sensor
 // names, in byte order. config_id covers bus names, so slot i is the same
 // bus on both ends; changing this order needs a protocol bump.
 inline constexpr std::size_t kMaxCanBuses = 4;
@@ -370,10 +371,11 @@ struct CanBusList {
   std::array<std::string_view, kMaxCanBuses> names{};
   std::size_t count{};
 };
-// The names view `config`'s own strings ("rio" excepted), so they live as
+// The names view `config`'s own strings ("can_s2" excepted), so they live as
 // long as `config` does not change. Throws std::invalid_argument naming the
-// buses when there are more than kMaxCanBuses - 1 besides "rio", or two names
-// (with "rio") that differ only by ASCII case, naming a device on each.
+// buses when there are more than kMaxCanBuses - 1 besides "can_s2", or two
+// names (with "can_s2") that differ only by ASCII case, naming a device on
+// each.
 CanBusList CanBuses(const Config& config);
 
 // Request merge retention (merge.h): max(2 * period_us, command_timeout_us /

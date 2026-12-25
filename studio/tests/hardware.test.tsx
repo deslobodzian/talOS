@@ -197,7 +197,7 @@ function canBusSeries(slots: Array<{state: number[]; frac: number[]}>) {
 test('the CAN utilization chart draws only the buses in use', () => {
   const series = canBusSeries([{state: [1, 1, 1], frac: [0.1, 0.2, 0.3]}]);
   const lines = canBusLines(1, series);
-  assert.deepEqual(lines.map(l => l.name), ['rio']);
+  assert.deepEqual(lines.map(l => l.name), ['can_s2']);
   assert.deepEqual(Array.from(lines[0].values), [0.1, 0.2, 0.3]);
   // No configuration reported yet: no bus, and no line.
   assert.deepEqual(canBusLines(0, series), []);
@@ -258,7 +258,7 @@ test('the hardware panel omits counters the bridge never declared', () => {
 });
 
 // REQ-OPS-20: a CAN bus whose read failed shows its state where an idle bus
-// would show 0%, and each bus has its own row, slot 0 named "rio".
+// would show 0%, and each bus has its own row, slot 0 named "can_s2".
 test('the hardware panel shows a failed CAN bus as failed, not as 0%', () => {
   const B = 'hw/status/can_buses/';
   const studio = createStaticStudio({
@@ -280,7 +280,7 @@ test('the hardware panel shows a failed CAN bus as failed, not as 0%', () => {
         <hardwarePanel.component config={hardwarePanel.defaultConfig}
                                  setConfig={() => {}} instanceId="test"/>
       </StudioProvider>);
-  assert.ok(html.includes('>rio<'), html);
+  assert.ok(html.includes('>can_s2<'), html);
   assert.ok(html.includes('CAN bus 1'));
   assert.ok(html.includes('25%'));
   assert.ok(html.includes('can-unread">failed<'), 'the failed bus is not marked');
@@ -296,11 +296,11 @@ test('the hardware panel and chart label CAN buses from the declared graph', () 
     {state: [1, 1, 1], frac: [0.4, 0.5, 0.6]}
   ]);
   assert.deepEqual(
-      canBusLines(2, series, ['rio', 'Shooter']).map(l => l.name),
-      ['rio', 'Shooter']);
+      canBusLines(2, series, ['can_s2', 'Shooter']).map(l => l.name),
+      ['can_s2', 'Shooter']);
   assert.deepEqual(
       canBusLines(2, series).map(l => l.name),
-      ['rio', 'CAN bus 1']);
+      ['can_s2', 'CAN bus 1']);
 
   const B = 'hw/status/can_buses/';
   const studio = createStaticStudio({
@@ -316,7 +316,7 @@ test('the hardware panel and chart label CAN buses from the declared graph', () 
     }],
     playback: {mode: 'PAUSED', cursor_ns: '1000000000'},
     system: {
-      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['rio', 'Shooter']}
+      declared: {version: 1, nodes: [], diagnostics: [], can_buses: ['can_s2', 'Shooter']}
     }
   });
   const html = renderToStaticMarkup(
@@ -324,7 +324,7 @@ test('the hardware panel and chart label CAN buses from the declared graph', () 
         <hardwarePanel.component config={hardwarePanel.defaultConfig}
                                  setConfig={() => {}} instanceId="test"/>
       </StudioProvider>);
-  assert.ok(html.includes('>rio<'), html);
+  assert.ok(html.includes('>can_s2<'), html);
   assert.ok(html.includes('>Shooter<'), html);
   assert.ok(!html.includes('CAN bus 1'), html);
 });

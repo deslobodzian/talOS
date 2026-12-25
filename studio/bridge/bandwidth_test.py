@@ -240,7 +240,7 @@ def probe(binaries, clients, seconds=None, stalled=False, excess=False):
         config.write_text("[studio]\nmax_clients = 4\n"
                           "# Placeholder CAN id; this probe never opens hardware.\n"
                           "[subsystems.alpha.motors.m1]\n"
-                          "type = \"TalonFX\"\nbus = \"rio\"\ncan_id = 1\n")
+                          "type = \"TalonFX\"\nbus = \"can_s2\"\ncan_id = 1\n")
         try:
             mock = subprocess.Popen([str(binaries / "studio_mock"), topic, "64"],
                                     stdout=subprocess.PIPE, text=True)

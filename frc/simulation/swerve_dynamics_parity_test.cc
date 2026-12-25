@@ -67,7 +67,7 @@ Config MakeParityHardwareConfig() {
     drive.id = static_cast<uint16_t>(2 * i + 1);
     drive.name = std::string(names[i]) + "_drive";
     drive.can_id = static_cast<int>(2 * i + 1);
-    drive.bus = "rio";
+    drive.bus = "can_s2";
     drive.motor_type.value = MotorType::kKrakenX60;
     drive.sensor_to_mechanism_ratio = kGearRatio;
     drive.stator_limit_a = kStatorLimitA;
@@ -79,7 +79,7 @@ Config MakeParityHardwareConfig() {
     steer.id = static_cast<uint16_t>(2 * i + 2);
     steer.name = std::string(names[i]) + "_steer";
     steer.can_id = static_cast<int>(2 * i + 2);
-    steer.bus = "rio";
+    steer.bus = "can_s2";
     steer.motor_type.value = MotorType::kKrakenX60;
     steer.continuous_wrap = true;
     steer.slots[0].p = 20.0;
@@ -91,7 +91,7 @@ Config MakeParityHardwareConfig() {
     cfg.motors.push_back(drive);
     cfg.motors.push_back(steer);
   }
-  cfg.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "rio"});
+  cfg.sensors.push_back({20, "imu", SensorKind::kPigeon2, 30, "can_s2"});
   return cfg;
 }
 

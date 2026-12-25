@@ -77,7 +77,7 @@ MotorConfig Motor(uint16_t id, const char* name, int can_id) {
   m.id = id;
   m.name = name;
   m.can_id = can_id;
-  m.bus = "rio";
+  m.bus = "can_s2";
   return m;
 }
 
@@ -99,8 +99,8 @@ Config MakeConfig(const Row& row, bool with_follower) {
   master.inverted = row.master_inverted;
   if (row.feedback == Case::kShared || row.feedback == Case::kOwn) {
     c.sensors.push_back({kMasterEncoderId, "master_encoder",
-                         SensorKind::kCANcoder, 20, "rio", row.master_inverted,
-                         kMasterEncoderOffset});
+                         SensorKind::kCANcoder, 20, "can_s2",
+                         row.master_inverted, kMasterEncoderOffset});
     master.feedback = Feedback::kRemoteCANcoder;
     master.feedback_sensor_id = kMasterEncoderId;
     follower.feedback = Feedback::kRemoteCANcoder;
@@ -109,7 +109,7 @@ Config MakeConfig(const Row& row, bool with_follower) {
   if (row.feedback == Case::kOwn || row.feedback == Case::kOwnRotorMaster) {
     follower.feedback = Feedback::kRemoteCANcoder;
     c.sensors.push_back({kFollowerEncoderId, "follower_encoder",
-                         SensorKind::kCANcoder, 21, "rio", row.own_inverted,
+                         SensorKind::kCANcoder, 21, "can_s2", row.own_inverted,
                          kFollowerEncoderOffset});
     follower.feedback_sensor_id = kFollowerEncoderId;
   }

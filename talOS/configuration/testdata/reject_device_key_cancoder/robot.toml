@@ -3,7 +3,7 @@ can_id = 1
 
 [subsystems.test.sensors.cancoder]
 type = "CANcoder"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 inverted = true
 offset_rot = 0.25

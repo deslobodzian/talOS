@@ -229,7 +229,7 @@ TEST(SimFollowers, IdealMirrorsPositionVelocityAndNeutralInEitherOrder) {
 // REQ-DEV-05
 TEST(SimBackend, CancoderReadsItsAbsolutePositionWrapped) {
   auto cfg = SingleMotorConfig();
-  cfg.sensors.push_back({2, "angle", SensorKind::kCANcoder, 2, "rio"});
+  cfg.sensors.push_back({2, "angle", SensorKind::kCANcoder, 2, "can_s2"});
   cfg.motors[0].feedback = Feedback::kRemoteCANcoder;
   cfg.motors[0].feedback_sensor_id = 2;
   SimBackend backend;
@@ -256,7 +256,7 @@ TEST(SimBackend, CancoderReadsItsAbsolutePositionWrapped) {
 template <typename Sim>
 void CheckRestoringChainReadsInvalid() {
   auto cfg = SingleMotorConfig();
-  cfg.sensors.push_back({10, "angle", SensorKind::kCANcoder, 10, "rio"});
+  cfg.sensors.push_back({10, "angle", SensorKind::kCANcoder, 10, "can_s2"});
   cfg.motors[0].feedback = Feedback::kRemoteCANcoder;
   cfg.motors[0].feedback_sensor_id = 10;
   cfg.motors.push_back(TestMotor(2, "follower", 2));
@@ -316,7 +316,7 @@ void CheckPowerHealth() {
   Sim backend;
   Gateway gateway{SingleMotorConfig(), backend, 1};
   gateway.Tick(1000, false);
-  // One bus, "rio", simulated: its slot in every State.
+  // One bus, "can_s2", simulated: its slot in every State.
   const CanBusSample simulated{.read_state = CanBusReadState::kSimulated};
   EXPECT_EQ(gateway.snapshot().health,
             (HealthSample{true, kSimRestingSupplyV, false, 1, 0, simulated}));
@@ -492,7 +492,7 @@ TEST(SimFollowers, FollowerTakesItsMasterDirectionNotItsOwnInverted) {
     c.motors[0].inverted = master_inverted;
     c.motors[0].stator_limit_a = c.motors[0].supply_limit_a = 0.0;
     c.sensors.push_back(
-        {10, "master_encoder", SensorKind::kCANcoder, 20, "rio"});
+        {10, "master_encoder", SensorKind::kCANcoder, 20, "can_s2"});
     c.motors[0].feedback = Feedback::kRemoteCANcoder;
     c.motors[0].feedback_sensor_id = 10;
     return c;

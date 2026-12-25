@@ -69,7 +69,7 @@ export type DeclaredDiagnostic = {
 export type DeclaredGraph = {
   version: number; nodes: DeclaredNode[]; diagnostics: DeclaredDiagnostic[];
   // The robot configuration's CAN bus names in `/hw/status` `can_buses` slot
-  // order (`hardware::CanBuses`: slot 0 "rio", then extra buses in byte order).
+  // order (`hardware::CanBuses`: slot 0 "can_s2", then extra buses in byte order).
   // Absent or empty in declared graphs written before this field was added.
   can_buses?: string[];
 };

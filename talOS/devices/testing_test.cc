@@ -646,7 +646,7 @@ TEST_F(SimHardwareTest, CancoderPositionWrapsAsTheRoboRioReportsIt) {
 }
 
 // A simulated robot has no CAN bus to read: SimHardware's /hw/status lists
-// every bus the config names, "rio" first, as SIMULATED, never as a failing
+// every bus the config names, "can_s2" first, as SIMULATED, never as a failing
 // bus or an idle one, so no test under Sim raises
 // alert_warning_can_bus_unread.
 // REQ-OPS-20

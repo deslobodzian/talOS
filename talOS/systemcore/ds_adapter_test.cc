@@ -51,7 +51,7 @@ TEST(DsAdapterTest, DefaultOpModesProduceDistinctNonZeroIdsWithModeBits) {
 // REQ-DEV-34
 TEST(DsAdapterTest, ResolveSystemCoreCanBusMapsRioAndEmptyToDefaultCanS2) {
   EXPECT_EQ(ResolveSystemCoreCanBusName(""), "can_s2");
-  EXPECT_EQ(ResolveSystemCoreCanBusName("rio"), "can_s2");
+  EXPECT_EQ(ResolveSystemCoreCanBusName("can_s2"), "can_s2");
   EXPECT_EQ(ResolveSystemCoreCanBusName("can_s0"), "can_s0");
   EXPECT_EQ(ResolveSystemCoreCanBusName("can_s4"), "can_s4");
   EXPECT_EQ(ResolveSystemCoreCanBusName("DriveTrain"), "DriveTrain");

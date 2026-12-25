@@ -339,10 +339,10 @@ class CheckCommissioningTest(ScratchRepository):
         for label, content, expected in (
             ("add bus", MOTOR + 'bus = "Shooter"\n',
              'motor.toml: sets a CAN bus: motors.drive.bus = "Shooter"'),
-            ("move bus", MOTOR + 'bus = "rio"\n',
-             'motor.toml: changes a CAN bus: motors.drive.bus from "Shooter" to "rio"'),
+            ("move bus", MOTOR + 'bus = "can_s2"\n',
+             'motor.toml: changes a CAN bus: motors.drive.bus from "Shooter" to "can_s2"'),
             ("remove bus", MOTOR,
-             'motor.toml: removes a CAN bus: motors.drive.bus = "rio"'),
+             'motor.toml: removes a CAN bus: motors.drive.bus = "can_s2"'),
         ):
             before = self.head()
             self.put_and_commit(MOTOR_TOML, content, f"bench: {label}")
@@ -369,7 +369,7 @@ class CheckCommissioningTest(ScratchRepository):
             (r'robot = { "\u0063ommissioned" = true }',
              "sets commissioned = true"),
             (r'"\u0062us" = "canivore"', "sets a CAN bus"),
-            (r'"\U00000062us" = "rio"', "sets a CAN bus"),
+            (r'"\U00000062us" = "can_s2"', "sets a CAN bus"),
             (r'drive = { type = "TalonFX", "\u0062us" = "Shooter" }',
              "sets a CAN bus"),
         )
@@ -412,7 +412,7 @@ class CheckCommissioningTest(ScratchRepository):
         self.put(ROBOT_TOML,
                  ROBOT + '# set commissioned = true or bus = "Shooter"\n'
                  'note = "can_id = 3, bus = Shooter"\n'
-                 'can_bus = "rio"\n'
+                 'can_bus = "can_s2"\n'
                  'bus_name = "Shooter"\n'
                  "can_bus_count = 2\n"
                  "[subsystems.bus]\n")
@@ -1278,7 +1278,7 @@ class RobotRepositoryTest(ScratchRepository):
             "robot_sim.toml": REPOSITORY_SIM,
             "subsystems/teleop.toml": TELEOP,
             "subsystems/intake.toml": INTAKE,
-            "fixtures/motor_defaults.toml": '[motors.intake]\nbus = "rio"\n',
+            "fixtures/motor_defaults.toml": '[motors.intake]\nbus = "can_s2"\n',
             "README.md": "# my_robot\n",
         })
         self.commit("my_robot: from new_robot --standalone",
@@ -1332,7 +1332,7 @@ class RobotRepositoryTest(ScratchRepository):
              "robot.inc: changes commissioned at robot.commissioned"),
             ("fixtures/motor_defaults.toml", '[motors.intake]\nbus = "can1"\n',
              'fixtures/motor_defaults.toml: changes a CAN bus: '
-             'motors.intake.bus from "rio" to "can1"'),
+             'motors.intake.bus from "can_s2" to "can1"'),
             ("practice/robot.toml", COMMISSIONED_TRUE,
              "practice/robot.toml: sets commissioned = true"),
         )

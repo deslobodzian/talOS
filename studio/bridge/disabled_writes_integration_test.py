@@ -98,7 +98,7 @@ setpoint_rad = 0.75 # keep setpoint comment
 
 [subsystems.arm.motors.shoulder]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 11 # hardware CAN ID
 max_velocity_rps = 80.0
 slot0 = { p = 1.5, i = 0.0, d = 0.1, s = 0.2, v = 0.12, a = 0.01, g = 0.35, gravity_type = "ElevatorStatic" } # slot0 comment

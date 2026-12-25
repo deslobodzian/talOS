@@ -14,6 +14,7 @@ cc_library(
     visibility = ["//talOS:__subpackages__"],
     deps = [
         "//talOS/driver_station",
+        "//talOS/hardware:config",
     ],
 )
 

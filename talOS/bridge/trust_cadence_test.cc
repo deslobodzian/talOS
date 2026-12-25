@@ -995,7 +995,7 @@ period_us = 5000
 period_us = 5000
 [subsystems.zebra.motors.tail]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 42
 [subsystems.zebra.pwm_outputs.chute]
 channel = 5
@@ -1004,7 +1004,7 @@ channel = 5
 period_us = 5000
 [subsystems.alpha.motors.front]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 7
 [subsystems.alpha.digital_outputs.lamp]
 dio = 9
@@ -1018,7 +1018,7 @@ dio = 2
 period_us = 5000
 [subsystems.middle.motors.center]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 19
 )";
   const auto dense_cfg = config::ParseRobotConfigString(kSparseToml);
@@ -1132,21 +1132,21 @@ period_us = 5000
 period_us = 5000
 [subsystems.alpha.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.beta]
 period_us = 5000
 [subsystems.beta.motors.m2]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 
 [subsystems.gamma]
 period_us = 5000
 [subsystems.gamma.motors.m3]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 3
 )";
   const auto multi_cfg = config::ParseRobotConfigString(kThreeOwnerToml);

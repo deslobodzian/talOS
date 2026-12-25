@@ -80,13 +80,13 @@ export type CanBus = {
   channel: string;  // the slot's read_state channel
 };
 
-// Slot 0 is the RoboRIO's own bus; the others are the configuration's
+// Slot 0 is SystemCore's default bus; the others are the configuration's
 // further buses in byte order. When the declared graph carries the slot names
-// (hardware::CanBuses), use them; otherwise fall back to "rio" and "CAN bus N".
+// (hardware::CanBuses), use them; otherwise fall back to "can_s2" and "CAN bus N".
 export const canBusLabel = (
     index: number, busNames?: readonly string[]): string => {
   const configured = busNames?.[index];
-  return configured ? configured : index === 0 ? 'rio' : `CAN bus ${index}`;
+  return configured ? configured : index === 0 ? 'can_s2' : `CAN bus ${index}`;
 };
 
 export function canBuses(

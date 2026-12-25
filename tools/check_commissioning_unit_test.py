@@ -124,7 +124,7 @@ class CheckCommissioningUnitTest(unittest.TestCase):
         innocent = (
             '# commissioned = true\n'
             'note = "can_id = 3, bus = Shooter"\n'
-            'can_bus = "rio"\n'
+            'can_bus = "can_s2"\n'
             'bus_name = "Shooter"\n'
             r"'\u0063an_id' = 5" + "\n"
             '[other]\n'

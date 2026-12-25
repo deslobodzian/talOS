@@ -73,7 +73,7 @@ TEST(LintPythonActuatorPeriods, DescribeOnlyEnforcesPythonFloorOnRealBinaries) {
             << "period_us = " << period_us << "\n"
             << "[subsystems.arm.motors.lift]\n"
             << "type = \"TalonFX\"\n"
-            << "bus = \"rio\"\n"
+            << "bus = \"can_s2\"\n"
             << "can_id = 1\n"
             << "slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, "
             << "a = 0.0, g = 0.0 }\n";

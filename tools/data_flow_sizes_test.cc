@@ -58,7 +58,7 @@ void ExpectRtmsSlot() {
 
 // REQ-DEV-35
 TEST(DataFlowSizesTest, UdpFrameAndHardwareWireBudgets) {
-  static_assert(kProtocolVersion == 15);
+  static_assert(kProtocolVersion == 16);
   static_assert(kFrameHeaderSize == 40);
   static_assert(kMaxPayloadSize == 1432);
   static_assert(kMaxFrameSize == kFrameHeaderSize + kMaxPayloadSize);
@@ -70,7 +70,7 @@ TEST(DataFlowSizesTest, UdpFrameAndHardwareWireBudgets) {
   static_assert(kFrameHeaderSize + hw::kGatewayHealthSize == 100);
   static_assert(hw::kGatewayHealthSize < kMaxPayloadSize);
 
-  EXPECT_EQ(kProtocolVersion, std::uint16_t{15});
+  EXPECT_EQ(kProtocolVersion, std::uint16_t{16});
   EXPECT_EQ(kFrameHeaderSize, std::size_t{40});
   EXPECT_EQ(kMaxPayloadSize, std::size_t{1432});
   EXPECT_EQ(kMaxFrameSize, std::size_t{1472});

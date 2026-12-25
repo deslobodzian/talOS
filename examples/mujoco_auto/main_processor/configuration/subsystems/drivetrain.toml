@@ -14,7 +14,7 @@ seed_alliance_flip = true
 [motors.front_left_drive]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 brake = true
 supply_limit_a = 45.0
@@ -27,7 +27,7 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 [motors.front_left_steer]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 brake = true
 feedback = "RemoteCANcoder"
@@ -44,13 +44,13 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 
 [sensors.front_left_encoder]
 type = "CANcoder"
-bus = "rio"
+bus = "can_s2"
 can_id = 21
 
 [motors.front_right_drive]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 3
 brake = true
 supply_limit_a = 45.0
@@ -63,7 +63,7 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 [motors.front_right_steer]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 4
 brake = true
 feedback = "RemoteCANcoder"
@@ -80,13 +80,13 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 
 [sensors.front_right_encoder]
 type = "CANcoder"
-bus = "rio"
+bus = "can_s2"
 can_id = 22
 
 [motors.back_left_drive]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 5
 brake = true
 supply_limit_a = 45.0
@@ -99,7 +99,7 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 [motors.back_left_steer]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 6
 brake = true
 feedback = "RemoteCANcoder"
@@ -116,13 +116,13 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 
 [sensors.back_left_encoder]
 type = "CANcoder"
-bus = "rio"
+bus = "can_s2"
 can_id = 23
 
 [motors.back_right_drive]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 7
 brake = true
 supply_limit_a = 45.0
@@ -135,7 +135,7 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 [motors.back_right_steer]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 8
 brake = true
 feedback = "RemoteCANcoder"
@@ -152,12 +152,12 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 
 [sensors.back_right_encoder]
 type = "CANcoder"
-bus = "rio"
+bus = "can_s2"
 can_id = 24
 
 [sensors.drivetrain_imu]
 type = "Pigeon2"
-bus = "rio"
+bus = "can_s2"
 can_id = 30
 
 [geometry]

@@ -127,7 +127,7 @@ period_us = @PERIOD@
 
 [motors.wheel]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 """
 
@@ -170,7 +170,7 @@ def build_cc_testdata_subsystem(motor, *, params=None, position_frame=False,
     return (
         CC_TESTDATA_SUBSYSTEM_TABLE
         + params_block
-        + build_testdata_devices("", motor, "rio",
+        + build_testdata_devices("", motor, "can_s2",
                                  position_frame=position_frame,
                                  digital_input=digital_input)
     )
@@ -197,7 +197,7 @@ def build_py_testdata_robot(description, motor, *, params=None,
 
 
 CC_TESTDATA_POSITION_DEVICES = build_testdata_devices(
-    "", "@NAME@", "rio", position_frame=True, digital_input="@NAME@_home")
+    "", "@NAME@", "can_s2", position_frame=True, digital_input="@NAME@_home")
 CC_TESTDATA_SUBSYSTEM = build_cc_testdata_subsystem("@NAME@_motor")
 CC_POSITION_TESTDATA_SUBSYSTEM = build_cc_testdata_subsystem(
     "@NAME@", params=TESTDATA_POSITION_PARAMETERS, position_frame=True,
@@ -259,7 +259,7 @@ TARGETS_COMMENT = """\
 # A motor's type, bus and placeholder CAN id.
 MOTOR_CAN_ID = """\
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 # PLACEHOLDER: the lowest id the robot config does not use yet, not the
 # motor's.
 # Replace it with the physical CAN id before the robot drives this motor.
@@ -463,7 +463,7 @@ STANDALONE_SUBSYSTEM_TABLE = SUBSYSTEM_TABLE.replace('"//@PACKAGE@:node"',
 
 STANDALONE_MOTOR_HEAD = """\
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 inverted = false
 brake = true
 supply_limit_a = 40.0

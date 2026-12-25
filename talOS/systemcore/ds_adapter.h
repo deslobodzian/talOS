@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/hardware/config.h"
 
 namespace talos::systemcore {
 
@@ -40,7 +41,8 @@ inline constexpr unsigned kOpModeModeShiftBits = 56u;
 
 // Default native SystemCore CAN bus in CTRE Phoenix 6
 // (ctre/phoenix6/CANBus.hpp).
-inline constexpr std::string_view kDefaultSystemCoreCanBus = "can_s2";
+inline constexpr std::string_view kDefaultSystemCoreCanBus =
+    hardware::kDefaultCanBus;
 
 struct DefaultOpModeSpec {
   RobotMode2027 mode;
@@ -98,7 +100,7 @@ int64_t MakeOpModeId(RobotMode2027 mode, std::string_view name) noexcept;
 std::span<const DefaultOpModeSpec> DefaultOpModes() noexcept;
 
 // Translates a talOS robot.toml CAN bus string to a SystemCore Phoenix 6 bus
-// name (mapping "" and "rio" to "can_s2", preserving explicit bus names).
+// name (mapping "" to "can_s2", preserving explicit bus names).
 std::string ResolveSystemCoreCanBusName(std::string_view configured_bus);
 
 // Maps WPILib 2027 control flags to talos::driver_station::DsFlags.

@@ -30,7 +30,7 @@ namespace talos::hardware {
 namespace {
 
 // The encodings this file pins and the protocol version they belong to.
-constexpr std::uint16_t kGoldenVersion = 15;
+constexpr std::uint16_t kGoldenVersion = 16;
 constexpr std::size_t kStateBytes = 1427;
 constexpr std::uint64_t kStateHash = 0x2c1becc42372bd69;
 constexpr std::size_t kCommandBytes = 528;

@@ -89,7 +89,7 @@ period_us = 5000
 
 [subsystems.alpha.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 )";
 
@@ -600,7 +600,7 @@ TEST(ClosedOutput, MisnamedMemberIsRefusedEvenAllowingGraphErrors) {
                   "[subsystems." +
                       name + "]\nnode = \"//example/" + name +
                       ":node\"\nperiod_us = 5000\n\n[subsystems." + name +
-                      ".motors.m1]\ntype = \"TalonFX\"\nbus = \"rio\"\n"
+                      ".motors.m1]\ntype = \"TalonFX\"\nbus = \"can_s2\"\n"
                       "can_id = 1\n")
             .string();
     const std::string ran = dir.file("ran").string();

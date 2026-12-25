@@ -494,7 +494,7 @@ function RobotPanel() {
                    const configured = declared?.can_buses?.[bus.index];
                    const label = configured
                        ? `CAN ${configured}`
-                       : bus.index === 0 ? 'CAN rio' : `CAN bus ${bus.index}`;
+                       : bus.index === 0 ? 'CAN can_s2' : `CAN bus ${bus.index}`;
                    return <Stat key={bus.index} label={label}
                                 channel={bus.channel}
                                 tone={canBusUnread(bus) ? 'warn' : undefined}>

@@ -55,8 +55,8 @@ test('the parser accepts what the launcher actually writes', () => {
   // tells "no findings" from findings the parser could not see.
   assert.deepEqual(graph.diagnostics, []);
 
-  // The config's CAN buses in /hw/status slot order: "rio", then the motor's.
-  assert.deepEqual(graph.can_buses, ['rio', 'Shooter']);
+  // The config's CAN buses in /hw/status slot order: "can_s2", then the motor's.
+  assert.deepEqual(graph.can_buses, ['can_s2', 'Shooter']);
 });
 
 // The launcher's golden graph.json (talOS/launcher/testdata), which
@@ -108,7 +108,7 @@ test('the parser reads every field of the launcher\'s golden graph.json', () => 
       {severity: 'warning', subject: '/shooter/target/teleop',
        message: 'no node writes this target lane yet'}
     ],
-    can_buses: ['rio', 'canivore']
+    can_buses: ['can_s2', 'canivore']
   });
 });
 

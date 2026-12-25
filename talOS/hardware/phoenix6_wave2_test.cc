@@ -76,7 +76,7 @@ TEST(Phoenix6Wave2, FusedAndSyncCANcoderValidationAndIsolation) {
     EXPECT_TRUE(FeedbackNeedsPro(fb));
     Config c;
     c.commissioned = true;
-    SensorConfig enc{1, "steer_enc", SensorKind::kCANcoder, 20, "rio"};
+    SensorConfig enc{1, "steer_enc", SensorKind::kCANcoder, 20, "can_s2"};
     enc.offset_rot = 0.25;
     c.sensors.push_back(enc);
     auto m = BaseMotor(2, "steer", 21);
@@ -186,12 +186,12 @@ TEST(Phoenix6Wave2, ClosedLoopTorqueCurrentAndExpoGatingAndPhysics) {
 TEST(Phoenix6Wave2, PigeonPitchRollAndCanRangeRoundTripAndSim) {
   Config c;
   c.commissioned = true;
-  SensorConfig gyro{1, "imu", SensorKind::kPigeon2, 10, "rio"};
+  SensorConfig gyro{1, "imu", SensorKind::kPigeon2, 10, "can_s2"};
   gyro.mount_pitch_rot = 0.05;
   gyro.mount_roll_rot = -0.025;
   c.sensors.push_back(gyro);
 
-  SensorConfig range{2, "intake_range", SensorKind::kCANrange, 11, "rio"};
+  SensorConfig range{2, "intake_range", SensorKind::kCANrange, 11, "can_s2"};
   range.proximity_threshold_m = 0.35;
   range.proximity_hysteresis_m = 0.02;
   range.min_signal_strength = 3000.0;
@@ -251,7 +251,7 @@ TEST(Phoenix6Wave2, PigeonPitchRollAndCanRangeRoundTripAndSim) {
 TEST(Phoenix6Wave2, CandleValidationWireCodecAndFailClosedNeutral) {
   Config c;
   c.commissioned = true;
-  LedConfig led{1, "status", 30, "rio", LedStripType::kGrb, 0.75, 24};
+  LedConfig led{1, "status", 30, "can_s2", LedStripType::kGrb, 0.75, 24};
   c.leds.push_back(led);
   ASSERT_NO_THROW(Validate(c));
 
@@ -259,7 +259,7 @@ TEST(Phoenix6Wave2, CandleValidationWireCodecAndFailClosedNeutral) {
   // motor on the same numeric ID is valid (distinct FRC CAN device types).
   Config dup = c;
   dup.leds.push_back(
-      LedConfig{2, "other", 30, "rio", LedStripType::kGrb, 0.5, 8});
+      LedConfig{2, "other", 30, "can_s2", LedStripType::kGrb, 0.5, 8});
   EXPECT_THROW(Validate(dup), std::invalid_argument);
   Config coexists = c;
   coexists.motors.push_back(BaseMotor(2, "m", 30));

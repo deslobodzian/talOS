@@ -233,7 +233,7 @@ TEST(HardwareNodeTest, ReportsLatestGatewayHealthAndConfiguredMotorFaults) {
 // REQ-OPS-20
 TEST(HardwareNodeTest, PublishesEachCanBusSlotFromTheStateThatReportedIt) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
-  cfg.hardware.motors[1].bus = "Shooter";  // Slots: 0 "rio", 1 "Shooter".
+  cfg.hardware.motors[1].bus = "Shooter";  // Slots: 0 "can_s2", 1 "Shooter".
   Link link;
   ASSERT_TRUE(link.Open(cfg));
   HardwareNode& node = link.node.value();
@@ -289,7 +289,7 @@ class AsyncBackend final : public Backend {
 // REQ-OPS-20
 TEST(HardwareNodeTest, ReportsTheBusesOfAnAsynchronouslyAppliedConfiguration) {
   auto cfg = config::ParseRobotConfigString(kTrustToml);
-  cfg.hardware.motors[1].bus = "Shooter";  // Slots: 0 "rio", 1 "Shooter".
+  cfg.hardware.motors[1].bus = "Shooter";  // Slots: 0 "can_s2", 1 "Shooter".
   Link link;
   ASSERT_TRUE(link.Open(cfg, /*open_gateway=*/false));
   HardwareNode& node = link.node.value();

@@ -7,9 +7,9 @@ namespace talos::protocol {
 // Bumped by any change to a payload codec's bytes or to what it accepts,
 // even one that keeps every length: recorded sessions are decoded only under
 // the version they were recorded with (REQ-CONTRACT-03).
-constexpr uint16_t kProtocolVersion = 15;
+constexpr uint16_t kProtocolVersion = 16;
 static_assert(
-    kProtocolVersion == 15,
+    kProtocolVersion == 16,
     "Update tools/data_flow_sizes_test.cc, tools/rio_loop/protocol.py, "
     "and regenerate the wire_golden_test constants in talOS/hardware "
     "and talOS/driver_station");

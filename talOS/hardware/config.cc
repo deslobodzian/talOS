@@ -28,6 +28,9 @@ constexpr double kCanRangeMaxFovCenterDeg = 11.8;
 constexpr double kCanRangeMinFovRangeDeg = 6.75;
 constexpr double kCanRangeMaxFovRangeDeg = 27.0;
 constexpr uint16_t kMaxCandleExternalLeds = 512;
+// The bus name of configs written for the RoboRIO, refused with its
+// replacement rather than opened as a CANivore called "rio".
+constexpr std::string_view kRemovedRoboRioCanBus = "rio";
 
 bool EqualIgnoringAsciiCase(std::string_view a, std::string_view b) noexcept {
   const auto lower = [](char ch) {
@@ -108,7 +111,7 @@ struct HashSink {
 };
 
 bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
-  // Each distinct bus with the first device naming it; "rio" is always
+  // Each distinct bus with the first device naming it; "can_s2" is always
   // there. Names compare byte for byte, as the wire carries them, but two
   // that differ only by case, or "*" beside another CANivore's name, are
   // refused: Phoenix may resolve both to one CANivore, whose load and health
@@ -120,7 +123,7 @@ bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
              kCanDeviceCapacity + 1>
       buses{};
   std::size_t bus_count = 1;
-  buses[0] = {"rio", "the RoboRIO itself"};
+  buses[0] = {kDefaultCanBus, "SystemCore's default bus"};
   const auto add = [&](std::string_view bus, std::string_view device) -> bool {
     for (std::size_t i = 0; i < bus_count; ++i) {
       const auto& [name, first_device] = buses[i];
@@ -136,8 +139,9 @@ bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
         return false;
       }
       // "*" is any CANivore to Phoenix, so beside a CANivore's own name it
-      // may be one bus spelled twice. ("RIO" was refused against "rio".)
-      if ((name == "*" || bus == "*") && name != "rio" && bus != "rio") {
+      // may be one bus spelled twice. SystemCore's own ports are not CANivores.
+      if ((name == "*" || bus == "*") && !IsSystemCoreCanBus(name) &&
+          !IsSystemCoreCanBus(bus)) {
         if (throw_on_error) {
           throw std::invalid_argument(
               "CAN buses \"" + std::string{name} + "\" (" +
@@ -178,13 +182,13 @@ bool CanBusesImpl(const Config& c, CanBusList& out, bool throw_on_error) {
       }
       throw std::invalid_argument(
           "the config names " + std::to_string(other_count) +
-          " CAN buses besides rio (" + names + "); at most " +
+          " CAN buses besides can_s2 (" + names + "); at most " +
           std::to_string(kMaxCanBuses - 1) + " fit /hw/status");
     }
     return false;
   }
   out.names = {};
-  out.names[0] = "rio";
+  out.names[0] = kDefaultCanBus;
   out.count = 1;
   for (std::size_t i = 0; i < other_count; ++i) {
     out.names[out.count++] = others[i];
@@ -300,6 +304,8 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     std::string_view bus;
     CanDeviceClass device_class{CanDeviceClass::kMotorController};
     int can_id{0};
+    std::string_view device_kind;
+    std::string_view device_name;
   };
   std::array<CanAddress, kMaxMotors + kMaxSensors + kMaxLeds> addresses{};
   std::size_t address_count = 0;
@@ -326,17 +332,18 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     names[name_count++] = name;
     return true;
   };
-  const auto insert_address = [&](std::string_view bus,
-                                  CanDeviceClass device_class, int can) {
+  // Claims `address`, or returns the device that already holds it.
+  const auto insert_address =
+      [&](const CanAddress& address) -> const CanAddress* {
     for (std::size_t i = 0; i < address_count; ++i) {
-      if (addresses[i].bus == bus &&
-          addresses[i].device_class == device_class &&
-          addresses[i].can_id == can) {
-        return false;
+      if (addresses[i].bus == address.bus &&
+          addresses[i].device_class == address.device_class &&
+          addresses[i].can_id == address.can_id) {
+        return &addresses[i];
       }
     }
-    addresses[address_count++] = {bus, device_class, can};
-    return true;
+    addresses[address_count++] = address;
+    return nullptr;
   };
   // `kind` `name`'s `key` = `channel` takes `owners[pin]`, the holder of
   // `pin_kind` `pin` ("DIO 18"), unless a device already holds it. One
@@ -389,12 +396,31 @@ bool ValidateImpl(const Config& c, bool throw_on_error) {
     if (bus.empty() || bus.overflowed() || bus.size() > kMaxConfigNameLength) {
       return fail("invalid CAN bus name");
     }
+    if (EqualIgnoringAsciiCase(bus.view(), kRemovedRoboRioCanBus)) {
+      if (throw_on_error) {
+        throw std::invalid_argument(
+            std::string{kind} + " '" + name.str() + "' has bus = \"" +
+            bus.str() + "\", but SystemCore has no RoboRIO bus; use \"" +
+            std::string{kDefaultCanBus} +
+            "\" (or the can_s0..can_s4 port it is wired to)");
+      }
+      return false;
+    }
     // Phoenix 6 addresses a device by an id in 0..62 (63 is broadcast).
     if (can < 0 || can > 62) {
       return refuse_key(kind, name.view(), "can_id", can, "is outside [0, 62]");
     }
-    if (!insert_address(bus.view(), device_class, can)) {
-      return fail("duplicate CAN address on a bus");
+    if (const CanAddress* owner = insert_address(
+            {bus.view(), device_class, can, kind, name.view()})) {
+      if (throw_on_error) {
+        throw std::invalid_argument(
+            std::string{kind} + " '" + name.str() + "' and " +
+            std::string{owner->device_kind} + " '" +
+            std::string{owner->device_name} + "' both use can_id = " +
+            std::to_string(can) + " on bus \"" + bus.str() +
+            "\"; give each its own ID in Phoenix Tuner X and in the config");
+      }
+      return false;
     }
     return true;
   };

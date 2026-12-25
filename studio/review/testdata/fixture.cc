@@ -346,7 +346,7 @@ void WriteFixtureSession(const std::string& dir) {
       << "{\n"
       << "  \"describe_version\": 1,\n"
       << "  \"session_id\": \"" << kSessionId << "\",\n"
-      << "  \"can_buses\": [\"rio\"],\n"
+      << "  \"can_buses\": [\"can_s2\"],\n"
       << "  \"nodes\": [\n"
       << "    {\n"
       << "      \"name\": \"observer\",\n"

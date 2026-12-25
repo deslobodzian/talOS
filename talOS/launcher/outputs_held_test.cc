@@ -161,7 +161,7 @@ period_us = 10000
 
 [subsystems.held_motor.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 )";
 

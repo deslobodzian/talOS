@@ -71,7 +71,7 @@ check below.
   out`: an actuator node is not commanding (down or crash-looping; see
   Subsystems). `can bus unread`: a CAN bus's status read is failing or stopped,
   so its health is unknown (Studio's Hardware panel shows which bus by its
-  slot, `rio` first; the RoboRIO console names it). The Raised list keeps every
+  slot, `can_s2` first; the RoboRIO console names it). The Raised list keeps every
   alert seen this match with its count: read it after the match.
 - [ ] Field: the robot drawn at its starting position, with no `POSE NOT
   VALID` (the layout's `valid` channel false) or `NOT LOCALIZED` (its

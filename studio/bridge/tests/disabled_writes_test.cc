@@ -127,7 +127,7 @@ max_speed_rps = 25.0 # nested param comment
 
 [subsystems.arm.motors.shoulder]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 11 # hardware CAN ID must never change
 max_velocity_rps = 80.0
 slot0 = { p = 1.5, i = 0.0, d = 0.1, s = 0.2, v = 0.12, a = 0.01, g = 0.35, gravity_type = "ElevatorStatic" } # inline slot0 comment
@@ -136,7 +136,7 @@ acceleration_rps2 = 80.0
 
 [subsystems.arm.motors.shoulder_follower]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 12
 follow = "shoulder"
 max_velocity_rps = 80.0
@@ -144,7 +144,7 @@ max_velocity_rps = 80.0
 [subsystems.arm.motors.wrist]
 type = "TalonFXS"
 motor_arrangement = "minion_jst"
-bus = "rio"
+bus = "can_s2"
 can_id = 13
 max_velocity_rps = 60.0
 
@@ -832,7 +832,7 @@ max_speed_rps = 12.0 # nested comment
 [motors.wrist]
 type = "TalonFXS"
 motor_arrangement = "minion_jst"
-bus = "rio"
+bus = "can_s2"
 can_id = 21 # keep can_id comment
 max_velocity_rps = 50.0
 
@@ -1037,7 +1037,7 @@ homing_v = -3.0
 
 [subsystems.elevator.motors.lift]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 max_velocity_rps = 11.0
 

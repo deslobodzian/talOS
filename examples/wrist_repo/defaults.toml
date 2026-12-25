@@ -8,7 +8,7 @@ period_us = 20000
 
 [motors.wrist_motor]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 inverted = false
 brake = true
 supply_limit_a = 40.0

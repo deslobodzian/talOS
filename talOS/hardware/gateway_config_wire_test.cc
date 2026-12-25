@@ -300,8 +300,8 @@ Config EveryDeviceKindConfig() {
   roller.motor_type.value = MotorType::kKrakenX44;
   c.motors = {arm, follower, roller};
   c.sensors = {
-      {10, "arm_encoder", SensorKind::kCANcoder, 20, "rio", true, 0.125},
-      {11, "imu", SensorKind::kPigeon2, 30, "rio", false, -0.25}};
+      {10, "arm_encoder", SensorKind::kCANcoder, 20, "can_s2", true, 0.125},
+      {11, "imu", SensorKind::kPigeon2, 30, "can_s2", false, -0.25}};
   c.digital_inputs = {{20, "beam_break", 0}};
   c.digital_outputs = {{21, "solenoid", 1}};
   c.analog_inputs = {{22, "pressure", 2}};
@@ -417,8 +417,8 @@ TEST(ConfigWire, BothEndsComputeOneIdCoveringEveryWireSetting) {
   });
   {
     auto base = config;
-    base.sensors.push_back(
-        {12, "arm_encoder_alt", SensorKind::kCANcoder, 21, "rio", false, 0.0});
+    base.sensors.push_back({12, "arm_encoder_alt", SensorKind::kCANcoder, 21,
+                            "can_s2", false, 0.0});
     auto m = base;
     m.motors[0].feedback_sensor_id = 12;
     expect_id_changes("arm.feedback_sensor_id", base, m);
@@ -1008,20 +1008,20 @@ TEST(ConfigWire, SerializedConfigIsLittleEndian) {
       {0x0904, "e", EncoderKind::kDutyCycle, 0x51525354, -1, 2048, 0.5});
   config.pwm_outputs.push_back({0x0905, "p", 0x61626364});
   std::vector<uint8_t> expected{
-      0x88, 0x13, 0,    0,    0xA0, 0x86, 0x01, 0,    0,    0,    0, 0,
-      0,    0,    0x69, 0x40, 1,    1,    0,    0x02, 0x01, 1,    0, 'm',
-      0x04, 0x03, 0x02, 0x01, 3,    0,    'r',  'i',  'o',  0,    1, 0,
-      0,    0,    0,    0,    0,    0,    0,    0,    0x44, 0x40, 0, 0,
-      0,    0,    0,    0,    0x54, 0x40, 0,    0,    0,    0,    0, 0,
-      0x28, 0x40, 1,    0x06, 0x05, 0,    0,    0,    0,    0,    0, 0xF0,
-      0x3F, 0,    0,    0,    0,    0,    0,    0xF0, 0x3F, 0,    0, 0,
-      0,    0,    0,    0,    0,    0xF0, 0xBF, 0,    0,    0,    0, 0,
-      0,    0xF0, 0x3F, 0,    2,    0,    0,    0,    0,    0,    0, 0x59,
-      0x40, 0,    0,    0,    0,    0,    0,    0x34, 0x40, 0,    0, 0,
-      0,    0,    0,    0x44, 0x40, 0,    0,    0,    0,    0,    0, 0,
-      0,    0,    0,    0,    0,    0,    0,    0xD0, 0x3F, 0,    0, 0,
-      0,    0,    0,    0xE0, 0x3F, 0,    0,    0,    0,    0,    0, 0xF8,
-      0x3F};
+      0x88, 0x13, 0,    0,    0xA0, 0x86, 0x01, 0,    0,    0,    0,    0,
+      0,    0,    0x69, 0x40, 1,    1,    0,    0x02, 0x01, 1,    0,    'm',
+      0x04, 0x03, 0x02, 0x01, 6,    0,    'c',  'a',  'n',  '_',  's',  '2',
+      0,    1,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0x44,
+      0x40, 0,    0,    0,    0,    0,    0,    0x54, 0x40, 0,    0,    0,
+      0,    0,    0,    0x28, 0x40, 1,    0x06, 0x05, 0,    0,    0,    0,
+      0,    0,    0xF0, 0x3F, 0,    0,    0,    0,    0,    0,    0xF0, 0x3F,
+      0,    0,    0,    0,    0,    0,    0,    0,    0xF0, 0xBF, 0,    0,
+      0,    0,    0,    0,    0xF0, 0x3F, 0,    2,    0,    0,    0,    0,
+      0,    0,    0x59, 0x40, 0,    0,    0,    0,    0,    0,    0x34, 0x40,
+      0,    0,    0,    0,    0,    0,    0x44, 0x40, 0,    0,    0,    0,
+      0,    0,    0,    0,    0,    0,    0,    0,    0,    0,    0xD0, 0x3F,
+      0,    0,    0,    0,    0,    0,    0xE0, 0x3F, 0,    0,    0,    0,
+      0,    0,    0xF8, 0x3F};
   expected.insert(expected.end(), size_t{6} * 8, uint8_t{0});
   expected.push_back(1);
   expected.insert(expected.end(), size_t{2} * (7 * 8 + 1), uint8_t{0});

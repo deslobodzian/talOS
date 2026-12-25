@@ -104,7 +104,7 @@ std::string GoldenGraph() {
       42, "/robot/main_processor/configuration/robot.toml", described,
       diagnostics,
       "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0",
-      {"rio", "canivore"});
+      {"can_s2", "canivore"});
 }
 
 std::string ReadFile(const std::filesystem::path& path) {

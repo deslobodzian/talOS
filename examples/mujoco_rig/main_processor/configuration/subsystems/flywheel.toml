@@ -26,7 +26,7 @@ period_us = 20000
 # Device names are robot-wide, so the key carries the subsystem's name.
 [motors.flywheel_motor]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 # PLACEHOLDER: the lowest id the robot config does not use yet, not the
 # motor's.
 # Replace it with the physical CAN id before the robot drives this motor.

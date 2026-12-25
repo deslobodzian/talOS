@@ -127,7 +127,7 @@ period_us = 5000
 
 [subsystems.drivetrain.motors.drive]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.shooter]
@@ -135,7 +135,7 @@ period_us = 10000
 
 [subsystems.shooter.motors.flywheel]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 
 [subsystems.driver]

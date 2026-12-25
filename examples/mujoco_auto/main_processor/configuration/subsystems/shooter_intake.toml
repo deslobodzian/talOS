@@ -9,7 +9,7 @@ flywheel_tolerance_rps = 3.0
 [motors.roller]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 9
 inverted = false
 brake = true
@@ -23,7 +23,7 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 [motors.feeder]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 10
 inverted = false
 brake = true
@@ -37,7 +37,7 @@ slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.0, a = 0.0, g = 0.0 }
 [motors.flywheel]
 type = "TalonFX"
 motor_type = "kraken_x60"
-bus = "rio"
+bus = "can_s2"
 can_id = 11
 inverted = false
 brake = false

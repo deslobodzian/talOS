@@ -121,6 +121,7 @@ cc_library(
     name = "config",
     srcs = ["config.cc"],
     hdrs = [
+        "can_bus_name.h",
         "config.h",
         "config_visit.h",
         "fixed_containers.h",

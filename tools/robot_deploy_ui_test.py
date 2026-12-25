@@ -328,7 +328,7 @@ class DeployUITest(unittest.TestCase):
             )
 
             # Commented-out systemcore_can_s2_fd must not set can_s2_fd_expected,
-            # and bus = "rio" maps to SystemCore's default can_s2.
+            # and bus = "" maps to SystemCore's default can_s2.
             with open(os.path.join(bundle, "config", "robot_field.toml"), "w", encoding="utf-8") as fh:
                 fh.write("# systemcore_can_s2_fd = true in another config\n[robot]\n")
             with open(
@@ -336,7 +336,7 @@ class DeployUITest(unittest.TestCase):
                 "w",
                 encoding="utf-8",
             ) as fh:
-                fh.write('[motors.fl]\nbus = "rio"\n')
+                fh.write('[motors.fl]\nbus = ""\n')
             parsed_no_fd = self._run_probe_script(tmp, self._sample_systemcore_ip_output())
             self.assertEqual(parsed_no_fd["configured_buses"], ["can_s2"])
             self.assertFalse(parsed_no_fd["can_s2_fd_expected"])

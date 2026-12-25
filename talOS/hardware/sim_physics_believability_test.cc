@@ -634,10 +634,10 @@ TEST(SimBelievability, CancoderOffsetAppliesInPhysicsAndIdealBackends) {
     cfg.motors[0].feedback_sensor_id = 2;
     cfg.motors[0].slots[0].p = 10.0;
     cfg.motors[0].slots[0].d = 0.2;
-    SensorConfig linked{2, "linked", SensorKind::kCANcoder, 20, "rio"};
+    SensorConfig linked{2, "linked", SensorKind::kCANcoder, 20, "can_s2"};
     linked.inverted = sensor_inverted;
     linked.offset_rot = 0.25;
-    SensorConfig unlinked{3, "unlinked", SensorKind::kCANcoder, 21, "rio"};
+    SensorConfig unlinked{3, "unlinked", SensorKind::kCANcoder, 21, "can_s2"};
     unlinked.inverted = sensor_inverted;
     unlinked.offset_rot = -0.375;
     cfg.sensors.push_back(linked);
@@ -947,7 +947,7 @@ TEST(SimBelievability,
     auto ref = TestMotor(3, "rotor_ref", 3);
     ref.inverted = sensor_inverted;
     cfg.motors.push_back(ref);
-    SensorConfig enc{2, "encoder", SensorKind::kCANcoder, 20, "rio"};
+    SensorConfig enc{2, "encoder", SensorKind::kCANcoder, 20, "can_s2"};
     enc.inverted = sensor_inverted;
     enc.offset_rot = kOffsetRot;
     cfg.sensors.push_back(enc);

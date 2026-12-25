@@ -260,7 +260,7 @@ node = "//talOS/launcher:replay_source"
 
 [subsystems.replay_source.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.replay_consumer]
@@ -274,7 +274,7 @@ node = "//talOS/launcher:replay_motor"
 
 [subsystems.replay_motor.motors.m2]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 
 [subsystems.replay_impostor]
@@ -294,7 +294,7 @@ node = "//talOS/launcher:replay_source"
 
 [subsystems.replay_source.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.replay_sampler]

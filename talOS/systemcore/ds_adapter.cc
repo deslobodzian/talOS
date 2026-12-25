@@ -102,7 +102,7 @@ std::span<const DefaultOpModeSpec> DefaultOpModes() noexcept {
 }
 
 std::string ResolveSystemCoreCanBusName(std::string_view configured_bus) {
-  if (configured_bus.empty() || configured_bus == "rio") {
+  if (configured_bus.empty()) {
     return std::string{kDefaultSystemCoreCanBus};
   }
   return std::string{configured_bus};

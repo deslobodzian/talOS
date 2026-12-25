@@ -69,7 +69,8 @@ TEST(LauncherGraphTest, ProbesEveryBinaryAndPutsWhatItSaysInTheGraph) {
   EXPECT_NE(graph.find("\"session_id\": \"81985529216486895\""),
             std::string::npos)
       << graph;
-  EXPECT_NE(graph.find("\"can_buses\": [\"rio\"]"), std::string::npos) << graph;
+  EXPECT_NE(graph.find("\"can_buses\": [\"can_s2\"]"), std::string::npos)
+      << graph;
   EXPECT_NE(graph.find("\"name\": \"alpha\""), std::string::npos) << graph;
   EXPECT_NE(graph.find("\"kind\": \"SENDER\", \"name\": \"/alpha/state\""),
             std::string::npos)
@@ -116,9 +117,9 @@ can_id = 2
                                 .string();
   env.options.describe_only = true;
   EXPECT_EQ(Launcher{env.options}.Run(), 0);
-  EXPECT_NE(
-      env.graph_json().find("\"can_buses\": [\"rio\", \"Drive\", \"Shooter\"]"),
-      std::string::npos)
+  EXPECT_NE(env.graph_json().find(
+                "\"can_buses\": [\"can_s2\", \"Drive\", \"Shooter\"]"),
+            std::string::npos)
       << env.graph_json();
 }
 
@@ -367,7 +368,7 @@ node = "//example/alpha:node"
 
 [subsystems.alpha.motors.m1]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 1
 
 [subsystems.beta]
@@ -375,7 +376,7 @@ node = "//example/beta:node"
 
 [subsystems.beta.motors.m2]
 type = "TalonFX"
-bus = "rio"
+bus = "can_s2"
 can_id = 2
 
 [subsystems.gamma]

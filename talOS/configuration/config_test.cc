@@ -158,7 +158,8 @@ can_id = 1
 // REQ-SAFE-26: position_frame = "absolute" without RemoteCANcoder feedback
 // is refused, naming position_frame.
 TEST(ConfigTest, RejectsParserOwnedErrors) {
-  ExpectRejected("[subsystems.test.motors.m2]\nbus = \"rio\"\n");  // no can_id
+  ExpectRejected(
+      "[subsystems.test.motors.m2]\nbus = \"can_s2\"\n");  // no can_id
   ExpectRejected("[subsystems.test.motors.m2]\ncan_id = \"2\"\n");
   ExpectRejected(
       "[subsystems.test.motors.m2]\ncan_id = 2\ntype = \"SparkMax\"\n");

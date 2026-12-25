@@ -26,14 +26,20 @@ inline constexpr double kCanBusWarnFrac = 0.70;
 // Per device at a 100 Hz status rate, from CTR Electronics' Phoenix 6 "CAN
 // Bus Utilization" page
 // (https://v6.docs.ctr-electronics.com/en/stable/docs/migration/canbus-utilization.html),
-// which also advises keeping a bus below 90 %: on CAN FD (a CANivore: any
-// bus but "rio") a Talon FX 0.018, a CANcoder 0.009, a Pigeon 2 0.013; on
-// classic CAN ("rio") 0.041, 0.017 and 0.031. Each device's figure scales
-// with its status rate over 100 Hz, and every CAN device sends at the
-// config's `status_hz` (no device sets its own rate). Each bus adds 0.05
-// for the vendor's diagnostic server. Calibration: the bench's three Talon
-// FX, CANcoder and Pigeon 2 on a CANivore at 200 Hz estimate 0.152 plus
-// that 0.05, against 0.16 to 0.18 measured on /hw/status.
+// which also advises keeping a bus below 90 %: on CAN FD (a CANivore,
+// or can_s2 with [robot] systemcore_can_s2_fd = true) a Talon FX 0.018, a
+// CANcoder 0.009, a Pigeon 2 0.013; on classic CAN (SystemCore's other ports)
+// 0.041, 0.017 and 0.031. Each device's figure scales with its status rate over
+// 100 Hz, and every CAN device sends at the config's `status_hz` (no device
+// sets its own rate). Each bus adds 0.05 for the vendor's diagnostic server.
+// Calibration: the bench's three Talon FX, CANcoder and Pigeon 2 on a CANivore
+// at 200 Hz estimate 0.152 plus that 0.05, against 0.16 to 0.18 measured on
+// /hw/status.
+inline bool IsClassicCanBus(std::string_view bus, bool can_s2_fd) {
+  return hardware::IsSystemCoreCanBus(bus) &&
+         !(can_s2_fd && bus == hardware::kDefaultCanBus);
+}
+
 struct CanBusLoad {
   std::string bus;
   std::size_t motors{0}, cancoders{0}, gyros{0}, canranges{0}, leds{0};
@@ -41,7 +47,7 @@ struct CanBusLoad {
 };
 
 inline std::vector<CanBusLoad> EstimateCanBusLoads(
-    const hardware::Config& config) {
+    const hardware::Config& config, bool can_s2_fd = false) {
   std::map<std::string, CanBusLoad, std::less<>> buses;
   const auto at = [&](std::string_view bus) -> CanBusLoad& {
     auto it = buses.find(bus);
@@ -66,7 +72,7 @@ inline std::vector<CanBusLoad> EstimateCanBusLoads(
   std::vector<CanBusLoad> out;
   out.reserve(buses.size());
   for (auto& [name, load] : buses) {
-    const bool classic = name == "rio";
+    const bool classic = IsClassicCanBus(name, can_s2_fd);
     const double per_100_hz =
         static_cast<double>(load.motors) * (classic ? 0.041 : 0.018) +
         static_cast<double>(load.cancoders) * (classic ? 0.017 : 0.009) +
@@ -81,7 +87,7 @@ inline std::vector<CanBusLoad> EstimateCanBusLoads(
 
 // Advisory hardware limits, not configuration errors.
 inline std::vector<Diagnostic> CheckHardwareConfig(
-    const hardware::Config& config) {
+    const hardware::Config& config, bool can_s2_fd = false) {
   std::vector<Diagnostic> out;
   for (const auto& motor : config.motors) {
     const double sensor_velocity =
@@ -95,17 +101,18 @@ inline std::vector<Diagnostic> CheckHardwareConfig(
                "the configured maximum velocity"});
     }
   }
-  for (const auto& load : EstimateCanBusLoads(config)) {
+  for (const auto& load : EstimateCanBusLoads(config, can_s2_fd)) {
     if (load.estimate_frac <= kCanBusWarnFrac) continue;
     char line[256];
-    std::snprintf(line, sizeof line,
-                  "estimated CAN bus utilization %.2f (%zu motors, %zu "
-                  "CANcoders, %zu gyros at status_hz %g, on %s) is above "
-                  "%.2f; reduce status_hz or move devices to another CAN bus",
-                  load.estimate_frac, load.motors, load.cancoders, load.gyros,
-                  config.status_hz,
-                  load.bus == "rio" ? "classic CAN" : "CAN FD",
-                  kCanBusWarnFrac);
+    std::snprintf(
+        line, sizeof line,
+        "estimated CAN bus utilization %.2f (%zu motors, %zu "
+        "CANcoders, %zu gyros at status_hz %g, on %s) is above "
+        "%.2f; reduce status_hz or move devices to another CAN bus",
+        load.estimate_frac, load.motors, load.cancoders, load.gyros,
+        config.status_hz,
+        IsClassicCanBus(load.bus, can_s2_fd) ? "classic CAN" : "CAN FD",
+        kCanBusWarnFrac);
     out.push_back({Severity::WARNING, load.bus, line});
   }
   return out;

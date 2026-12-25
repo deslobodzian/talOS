@@ -837,7 +837,7 @@ test('stale manifest and declared fetches from a prior reconnect never clear man
       })) as typeof fetch;
 
   const declaredWithBus = (bus: string) =>
-      JSON.stringify({...JSON.parse(demoDeclaredGraph()), can_buses: ['rio', bus]});
+      JSON.stringify({...JSON.parse(demoDeclaredGraph()), can_buses: ['can_s2', bus]});
 
   try {
     const socket1 = connect();
@@ -880,7 +880,7 @@ test('stale manifest and declared fetches from a prior reconnect never clear man
     await settle();
     advance(8);
     assert.equal(lastManifest?.session_id, '222');
-    assert.deepEqual(system?.declared?.can_buses, ['rio', 'FreshBus']);
+    assert.deepEqual(system?.declared?.can_buses, ['can_s2', 'FreshBus']);
 
     // Once fetch 2 finishes, the next 1 Hz poll starts fetch 3 normally.
     advance(1100);
