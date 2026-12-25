@@ -335,6 +335,8 @@ def teleop_button(root, robot):
                          and isinstance(value, int))
     binding_files = []
     for path in sorted(files):
+        if not path.endswith(".toml"):
+            continue  # A robot model or other binary the config names.
         with open(os.path.join(root, path), encoding="utf-8") as f:
             text = f.read()
         try:

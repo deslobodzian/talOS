@@ -150,7 +150,8 @@ CC_POSITION_HEADER = cc_actuator_class(
         "  Homing HomingState() const;\n\n"
         "  // A helper, not a requirement: it homes, clamps goals to the travel and\n"
         "  // latches faults. The node may drive its talos::Motor directly instead\n"
-        "  // (or scaffold with --type position --raw; see docs/BRINGUP.md).\n"
+        "  // (or scaffold with --type position --raw; see BRINGUP.md in the\n"
+        "  // talos repository's docs).\n"
         "  talos::mechanisms::PositionMechanism mechanism_;\n"
     ),
 )

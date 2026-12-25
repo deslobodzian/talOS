@@ -38,7 +38,8 @@ class PositionCpp {
 
   // A helper, not a requirement: it homes, clamps goals to the travel and
   // latches faults. The node may drive its talos::Motor directly instead
-  // (or scaffold with --type position --raw; see docs/BRINGUP.md).
+  // (or scaffold with --type position --raw; see BRINGUP.md in the
+  // talos repository's docs).
   talos::mechanisms::PositionMechanism mechanism_;
   talos::Target<Target> target_;
   talos::Publisher<State> state_;
