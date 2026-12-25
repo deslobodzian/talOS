@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -601,15 +602,23 @@ TEST_F(WindowedLogReaderLimits,
     state.cv.wait(lock, [&] { return state.entered >= kPinned; });
   }
 
-  int open_errno = 0;
+  // Read only once descriptors are free again: UBSan opens a pipe to check the
+  // exception's type, and reports a valid object as invalid when it cannot.
+  std::exception_ptr open_error;
   try {
     WindowedLogReader fail_reader{extra};
+  } catch (...) {
+    open_error = std::current_exception();
+  }
+
+  ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &saved));
+  int open_errno = 0;
+  try {
+    if (open_error) std::rethrow_exception(open_error);
     ADD_FAILURE() << "expected EMFILE failure when all descriptors are pinned";
   } catch (const std::system_error& e) {
     open_errno = e.code().value();
   }
-
-  ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &saved));
   {
     const std::lock_guard lock{state.mutex};
     state.release = true;
