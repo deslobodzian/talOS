@@ -1097,17 +1097,21 @@ TEST(RobotModelSwerveTest, CoaxialCoupleRatioMatchesWheelFromDriveOnCarpet) {
 // REQ-DEV-41: the swerve example passes under the test arena's overhead
 // clearance bar (bottom z = 0.565 m). Placed 1.4 m before the bar, centred in
 // its opening, it drives straight at kDriveVolts and within kDriveS its back
-// bumper is beyond the bar, no robot geom having touched an overhead geom.
+// bumper is beyond the bar, the robot having touched only its carpet: a start
+// inside a field element would throw it past the bar without driving there.
 TEST(RobotModelFieldTest, SwerveRobotPassesUnderAnOverheadClearance) {
   constexpr double kDriveVolts = 6.0;
   constexpr double kDriveS = 3.0;
-  constexpr double kBarFarXM = 4.6 + 0.08;
+  constexpr double kBarXM = 3.4;  // arena.xml overhead_bar
+  constexpr double kBarYM = 3.36;
+  constexpr double kBarFarXM = kBarXM + 0.08;
+  constexpr double kStartXM = kBarXM - 1.4;
   constexpr double kBackBumperM = 0.34925 + 0.085;
   const Robot& robot = Robots()[0];
   ASSERT_STREQ(robot.name, "swerve_robot");
   const std::vector<PlantMotor> motors = Motors(robot);
   std::unique_ptr<MujocoPlant> plant =
-      Make(robot, Runfile("FIELD_XML"), motors, 3.2, 0.64);
+      Make(robot, Runfile("FIELD_XML"), motors, kStartXM, kBarYM);
   BindAll(*plant, robot, motors);
   const mjModel* m = plant->model();
   const mjData* d = plant->data();
@@ -1129,11 +1133,12 @@ TEST(RobotModelFieldTest, SwerveRobotPassesUnderAnOverheadClearance) {
       const int g2 = d->contact[c].geom[1];
       for (const auto& [own, other] : {std::pair{g1, g2}, std::pair{g2, g1}}) {
         const char* name = mj_id2name(m, mjOBJ_GEOM, other);
-        if (IsRobotGeom(m, own, root) && name != nullptr &&
-            std::string_view(name).starts_with("overhead_")) {
-          ADD_FAILURE() << mj_id2name(m, mjOBJ_GEOM, own) << " touches " << name
-                        << " at " << t << " s";
+        if (!IsRobotGeom(m, own, root) || IsRobotGeom(m, other, root)) {
+          continue;
         }
+        const std::string_view touched = name == nullptr ? "unnamed" : name;
+        ASSERT_EQ(touched, "carpet_robot")
+            << "robot geom " << own << " touches it at " << t << " s";
       }
     }
   }
