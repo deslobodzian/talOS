@@ -6,15 +6,18 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bridge_client import bridge_binaries, http_json, http_request, running_bridge, stop
+from bridge_client import (LOOPBACK_HOST, TEXT, bridge_binaries, frame_of, http_json,
+                           http_request, running_bridge, stop, upgrade)
 
 REGISTRY_TOPIC = "/talos_registry.7"
+MAX_REFRESHES = 20
 DISABLED_WRITES_TOPICS = (
     "/hw/state",
     "/hw/state/driver_station",
@@ -447,7 +450,24 @@ class DisabledWritesIntegrationTest(unittest.TestCase):
                     )
                     initial_sha = tuning_doc["config_sha256"]
 
-                    # Param tuning apply -> RTMS ParamTuningCommand.
+                    # Param tuning apply -> RTMS ParamTuningCommand. The bridge
+                    # refuses it until a refresh has seen the peer's reader, and
+                    # sends telemetry clients a graph message after each refresh.
+                    with socket.create_connection(
+                        (LOOPBACK_HOST, port), timeout=10
+                    ) as graph_client:
+                        self.assertIn(b"101 ", upgrade(graph_client))
+                        for _ in range(MAX_REFRESHES):
+                            if tuning_doc["params"][0]["live_tunable"]:
+                                break
+                            frame_of(graph_client, TEXT)
+                            status, _, tuning_doc = http_json(
+                                port, "GET", "/api/tuning", timeout=10
+                            )
+                            self.assertEqual(status, 200)
+                    self.assertTrue(
+                        tuning_doc["params"][0]["live_tunable"], tuning_doc["params"]
+                    )
                     refresh_disabled()
                     status, _, apply_p = post_json(
                         port,
