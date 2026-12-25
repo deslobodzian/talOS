@@ -1,4 +1,4 @@
-// `.path.json` v1 schema validation, C++-aligned canonical serialization,
+// `.path.json` schema validation, C++-aligned canonical serialization,
 // and deterministic SHA-256 hashing (synchronous FIPS 180-4 so Node tests and
 // non-HTTPS loopback contexts share identical hashes).
 
@@ -12,6 +12,9 @@ import type {
   WaypointProvenance,
 } from './types';
 
+// Matches frc/trajectory's kSpatialPathSchemaVersion: version 2 is drawn in
+// WPILib's centre-origin field frame, version 1 in the older Blue-corner one.
+export const PATH_SCHEMA_VERSION = 2;
 export const MAX_PATH_JSON_BYTES = 512 * 1024;
 export const DEFAULT_GATE_HEADING_TOLERANCE_RAD = 0.08;
 export const DEFAULT_GATE_PRE_ENTRY_ALIGN_M = 0.6;
@@ -292,8 +295,17 @@ function parseGate(value: unknown, index: number): SpatialGate {
 
 export function validatePathSpec(value: unknown): SpatialPathSpec {
   const obj = asObject(value, 'path');
-  if (obj.version !== 1) {
-    fail(`unsupported path version ${JSON.stringify(obj.version)} (expected 1)`);
+  if (obj.version === 1) {
+    fail(
+      'version 1 paths use the pre-2027 Blue-corner field frame; convert the file ' +
+        'with tools/convert_path_to_field_centre.py',
+    );
+  }
+  if (obj.version !== PATH_SCHEMA_VERSION) {
+    fail(
+      `unsupported path version ${JSON.stringify(obj.version)} ` +
+        `(expected ${PATH_SCHEMA_VERSION})`,
+    );
   }
   const name = reqString(obj, 'name', 'path', 64);
   const sampleSpacing = reqPositive(obj, 'sample_spacing_m', 'path');
@@ -342,7 +354,7 @@ export function validatePathSpec(value: unknown): SpatialPathSpec {
   const gates = rawGates.map((g, i) => parseGate(g, i));
 
   return {
-    version: 1,
+    version: PATH_SCHEMA_VERSION,
     name,
     sample_spacing_m: sampleSpacing,
     default_corridor_m: defaultCorridor,
@@ -392,7 +404,7 @@ function quoteJson(s: string): string {
 // `max_linear_accel_mps2`.
 export function canonicalizePathSpec(spec: SpatialPathSpec): string {
   let out = '{\n';
-  out += `  "version": 1,\n`;
+  out += `  "version": ${PATH_SCHEMA_VERSION},\n`;
   out += `  "name": ${quoteJson(spec.name)},\n`;
   out += `  "sample_spacing_m": ${formatFixed6Trimmed(spec.sample_spacing_m, 'sample_spacing_m')},\n`;
   out += `  "default_corridor_m": ${formatFixed6Trimmed(spec.default_corridor_m, 'default_corridor_m')},\n`;

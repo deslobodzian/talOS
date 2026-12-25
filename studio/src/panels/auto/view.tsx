@@ -168,7 +168,7 @@ export function AutoPanelView(props: AutoViewProps) {
   const allianceLabel = props.alliance ? props.alliance.toUpperCase() : 'BLUE (DEFAULT)';
   const flipHint = props.allianceRed && props.effectiveField ?
       `Red flipped · ${props.effectiveField.alliance_flip}` :
-      'Blue origin';
+      'Blue path';
 
   return (
     <section className="auto-root" aria-label="Autonomous routine control and inspection">

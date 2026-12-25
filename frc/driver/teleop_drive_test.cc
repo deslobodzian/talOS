@@ -850,7 +850,7 @@ turn_stopped_radps = 0.5
   EXPECT_NEAR(harness.chassis().omega_radps(), 4.0 * 0.1, 1e-6);
 }
 
-// Verifies alliance-aware field-oriented driving with Blue-origin
+// Verifies alliance-aware field-oriented driving with a field-frame
 // heading_override_rad (e.g. from /pose_estimator/state), explicit
 // SyncFieldFrame(), manual rezero override, SnapToAngle integration, and
 // fail-closed release on non-finite heading_override_rad.
@@ -872,18 +872,19 @@ TEST(Driver, AllianceAwareHeadingOverrideSyncFieldFrameAndSnapToAngle) {
     EXPECT_NEAR(lane->message.vy_mps(), vy, 1e-9);
   };
 
-  // Arm with Red alliance and Blue-origin heading_override_rad = pi (robot
-  // facing away from Red wall, toward field -X). No /drivetrain/state needed.
-  drv.heading_override_rad = std::numbers::pi;
+  // Arm with Red alliance and heading_override_rad = 0 (robot facing away from
+  // the Red wall, toward field +X). No /drivetrain/state needed.
+  drv.heading_override_rad = 0.0;
   push(ds::Alliance::kRed, Stick(0, 0, 0));
 
   // Push stick forward (away from Red wall) -> robot drives forward (+X).
   expect_xy(push(ds::Alliance::kRed, Stick(0, -1.0f, 0)), kMaxLinear, 0.0);
-  // Blue alliance with same robot yaw = pi -> drives robot backward (-X).
+  // Blue alliance with same robot yaw = 0 -> drives robot backward (-X).
   expect_xy(push(ds::Alliance::kBlue, Stick(0, -1.0f, 0)), -kMaxLinear, 0.0);
 
   // SnapToAngle toward -pi/2 from yaw = pi -> shortest wrapped error = +pi/2
   // -> clamped to +max_angular_radps (4.0 * pi/2 = 6.28 > 6.0 -> 6.0).
+  drv.heading_override_rad = std::numbers::pi;
   drv.snap_target_rad = -kQuarterTurnRad;
   auto lane = push(ds::Alliance::kRed, Stick(0, 0, 0));
   ASSERT_TRUE(lane.has_value() && lane->active != 0);
@@ -895,14 +896,15 @@ TEST(Driver, AllianceAwareHeadingOverrideSyncFieldFrameAndSnapToAngle) {
   drv.heading_override_rad = kQuarterTurnRad;
   expect_xy(push(ds::Alliance::kRed, Stick(0, -1.0f, 0, 1)), kMaxLinear, 0.0);
 
-  // Explicit SyncFieldFrame() re-enables Blue-origin alliance flip on gyro
-  // heading even without heading_override_rad.
-  push(ds::Alliance::kRed, Stick(0, 0, 0));
+  // Explicit SyncFieldFrame() re-enables the Blue alliance flip on gyro
+  // heading even without heading_override_rad: at yaw = pi, away from the Blue
+  // wall is robot forward.
+  push(ds::Alliance::kBlue, Stick(0, 0, 0));
   drv.heading_override_rad.reset();
   drv.drive_.SyncFieldFrame();
   sim.publish(drivetrain::topics::kState, HeadingState(std::numbers::pi));
-  push(ds::Alliance::kRed, Stick(0, 0, 0));
-  expect_xy(push(ds::Alliance::kRed, Stick(0, -1.0f, 0)), kMaxLinear, 0.0);
+  push(ds::Alliance::kBlue, Stick(0, 0, 0));
+  expect_xy(push(ds::Alliance::kBlue, Stick(0, -1.0f, 0)), kMaxLinear, 0.0);
 
   // Non-finite heading_override_rad fails closed and releases the lane.
   drv.heading_override_rad = kNaN;

@@ -4,7 +4,10 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <span>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -53,6 +56,8 @@ bool IsBodyInSubtree(const mjModel* m, int body, int ancestor) {
 
 constexpr double kRayAabbPadM = 1e-6;
 constexpr double kRayDirAxisEps = 1e-15;
+// How far site field_centre may sit from the origin: rounding, not offset.
+constexpr double kFieldCentreToleranceM = 1e-6;
 
 bool RaySegmentHitsAabb(const double origin[3], const double dir[3],
                         const double inv_dir[3], const bool axis_parallel[3],
@@ -494,21 +499,43 @@ bool MujocoPlant::IsRayClearIgnoringBody(const double origin[3],
   return true;
 }
 
+std::optional<FieldFloor> MujocoPlant::field_floor() const {
+  if (!model_) return std::nullopt;
+  const mjModel* m = model_.get();
+  const int centre = mj_name2id(m, mjOBJ_SITE, "field_centre");
+  if (centre < 0 || m->site_bodyid[centre] != 0) return std::nullopt;
+  const mjtNum* pos = At(m->site_pos, 3, centre);
+  const mjtNum* half_size = At(m->site_size, 3, centre);
+  if (!(std::abs(pos[0]) <= kFieldCentreToleranceM &&
+        std::abs(pos[1]) <= kFieldCentreToleranceM)) {
+    std::ostringstream message;
+    message << "field model: site field_centre is at (" << pos[0] << ", "
+            << pos[1]
+            << "), but the field frame's origin is the field centre (WPILib "
+               "2027, +X toward the Blue wall); move the model there";
+    throw std::invalid_argument(message.str());
+  }
+  if (m->site_type[centre] != mjGEOM_BOX || !std::isfinite(half_size[0]) ||
+      !std::isfinite(half_size[1]) || half_size[0] <= 0.0 ||
+      half_size[1] <= 0.0) {
+    throw std::invalid_argument(
+        "field model: site field_centre must be type=\"box\" with half the "
+        "field's length and width as its first two sizes");
+  }
+  return FieldFloor{.length_m = 2.0 * half_size[0],
+                    .width_m = 2.0 * half_size[1]};
+}
+
 StaticScene MujocoPlant::ExtractStaticScene() const {
   StaticScene scene;
   if (!model_ || !data_) return scene;
   const mjModel* m = model_.get();
   const mjData* d = data_.get();
 
-  const int centre = mj_name2id(m, mjOBJ_SITE, "field_centre");
-  if (centre >= 0 && centre < m->nsite && m->site_bodyid[centre] == 0) {
-    const mjtNum* pos = At(m->site_pos, 3, centre);
-    if (std::isfinite(pos[0]) && pos[0] > 0.0 && std::isfinite(pos[1]) &&
-        pos[1] > 0.0) {
-      scene.field_length_m = 2.0 * pos[0];
-      scene.field_width_m = 2.0 * pos[1];
-      scene.has_field_dimensions = true;
-    }
+  if (const std::optional<FieldFloor> floor = field_floor()) {
+    scene.field_length_m = floor->length_m;
+    scene.field_width_m = floor->width_m;
+    scene.has_field_dimensions = true;
   }
 
   constexpr std::size_t kMaxSceneGeoms = 1024;

@@ -40,8 +40,8 @@ Pose MakePose(double x_m, double y_m, double heading_rad) {
 constexpr double kMaxStep_s = 0.04;
 
 Trajectory Curve() {
-  const LoadResult result =
-      LoadChoreoFile(testing::FixturePath("TALOS_TRAJECTORY_CURVE"));
+  const LoadResult result = LoadChoreoFile(
+      testing::FixturePath("TALOS_TRAJECTORY_CURVE"), testing::kFixtureField);
   if (!result) throw std::runtime_error(result.error);
   return result.trajectory;
 }

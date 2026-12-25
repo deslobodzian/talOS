@@ -121,7 +121,7 @@ talos::geometry::SE2<double> TrajectorySample::pose() const {
 TrajectorySample Flip(const TrajectorySample& sample, AllianceFlip flip,
                       const FieldDimensions& field) {
   TrajectorySample out = sample;
-  FlipPointUnchecked(out.x_m, out.y_m, flip, field);
+  FlipPointUnchecked(out.x_m, out.y_m, flip);
   out.heading_rad = FlipHeadingUnwrapped(sample.heading_rad, flip);
   out.vx_mps = -sample.vx_mps;
   out.ax_mps2 = -sample.ax_mps2;
@@ -143,7 +143,7 @@ talos::geometry::SE2<double> Flip(const talos::geometry::SE2<double>& pose,
                                   const FieldDimensions& field) {
   double x_m = pose.translation().x();
   double y_m = pose.translation().y();
-  FlipPointUnchecked(x_m, y_m, flip, field);
+  FlipPointUnchecked(x_m, y_m, flip);
   return talos::geometry::SE2<double>(FlipHeadingUnwrapped(pose.angle(), flip),
                                       Eigen::Vector2d(x_m, y_m));
 }

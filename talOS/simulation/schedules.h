@@ -61,7 +61,8 @@ struct FaultEvent {
 };
 
 // External load on the chassis: a planar force through the robot's centre of
-// mass and a yaw torque, in the field frame (blue origin, +X toward red).
+// mass and a yaw torque, in the field frame (origin at the field centre, +X
+// toward blue).
 struct PlanarWrench {
   double fx_n{0.0};
   double fy_n{0.0};

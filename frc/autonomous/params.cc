@@ -85,10 +85,11 @@ int PositiveIntParam(const talos::Node& node, std::string_view key,
 void CheckUsableBox(const talos::Node& node, std::string_view key, double value,
                     double span_m) {
   if (!FieldMirror::IsUsableCoordinate(value, span_m)) {
+    const double limit_m = FieldMirror::kUsableHalfSpans * span_m;
     BadParameter(
         node, key,
         std::format("(= {:g}) must be within usable-pose box [{:g}, {:g}]",
-                    value, -span_m, 2.0 * span_m));
+                    value, -limit_m, limit_m));
   }
 }
 

@@ -28,19 +28,19 @@ baseline_score = "../trajectories/baseline_score.path.json"
 choreo_approach = "../trajectories/choreo_approach.traj"
 
 [subsystem.pose.score_pose]
-x_m = 1.907
-y_m = 5.302
-yaw_rad = 2.705
+x_m = 6.093
+y_m = -1.302
+yaw_rad = -0.4366
 
 [subsystem.pose.stage_pose]
-x_m = 2.400
-y_m = 5.300
-yaw_rad = 2.705
+x_m = 5.600
+y_m = -1.300
+yaw_rad = -0.4366
 
 [subsystem.routine.baseline_score]
-start_x_m = 3.400
-start_y_m = 5.300
-start_yaw_rad = 2.7050
+start_x_m = 4.600
+start_y_m = -1.300
+start_yaw_rad = -0.4366
 steps = [
   "parallel mpcc baseline_score & start hold_intake",
   "wait 0.4",

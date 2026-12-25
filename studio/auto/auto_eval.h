@@ -91,6 +91,7 @@ Response EvaluatePathRequest(const WorkspaceState& state,
 Response EvaluateRoutineRequest(const WorkspaceState& state,
                                 std::string_view body);
 
-Response ImportChoreoRequest(std::string_view body);
+Response ImportChoreoRequest(const WorkspaceState& state,
+                             std::string_view body);
 
 }  // namespace studio::auto_builder::internal

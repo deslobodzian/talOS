@@ -1,4 +1,4 @@
-// Pure field geometry, alliance transforms (Blue-origin <-> Red rotational
+// Pure field geometry, alliance transforms (Blue <-> Red rotational
 // `rotate` and mirrored `mirror` symmetry matching talOS AllianceFlip),
 // time-accurate & arc-length sampling, snapping, path reversal, and
 // world <-> canvas pixel projection. Zero DOM dependencies so every transform
@@ -205,25 +205,26 @@ export function snapAngleRad(
 }
 
 // AllianceFlip::kRotate / AllianceFlip::kMirror — exact self-inverse mappings
-// between Blue-origin coordinates and Red-alliance field view (matches
-// `frc/trajectory/trajectory.cc`).
+// between a Blue-alliance path and its Red counterpart (matches
+// `frc/trajectory/alliance_flip.h`). The field frame is WPILib 2027's: origin at
+// the field centre, +X toward the Blue wall, so both flips are about the origin.
+// `0 - v` rather than `-v` keeps a zero coordinate from becoming -0.
 export function transformPoseForAlliance(
   pose: Pose2D,
   alliance: Alliance,
-  field: FieldDimensions,
   flip: AllianceFlip = 'rotate',
 ): Pose2D {
   if (alliance === 'blue') return {...pose};
   if (flip === 'mirror') {
     return {
-      x_m: field.length_m - pose.x_m,
+      x_m: 0 - pose.x_m,
       y_m: pose.y_m,
       yaw_rad: wrapAngleRad(Math.PI - pose.yaw_rad),
     };
   }
   return {
-    x_m: field.length_m - pose.x_m,
-    y_m: field.width_m - pose.y_m,
+    x_m: 0 - pose.x_m,
+    y_m: 0 - pose.y_m,
     yaw_rad: wrapAngleRad(pose.yaw_rad + Math.PI),
   };
 }
@@ -232,14 +233,13 @@ export function transformPointForAlliance(
   x_m: number,
   y_m: number,
   alliance: Alliance,
-  field: FieldDimensions,
   flip: AllianceFlip = 'rotate',
 ): {x_m: number; y_m: number} {
   if (alliance === 'blue') return {x_m, y_m};
   if (flip === 'mirror') {
-    return {x_m: field.length_m - x_m, y_m};
+    return {x_m: 0 - x_m, y_m};
   }
-  return {x_m: field.length_m - x_m, y_m: field.width_m - y_m};
+  return {x_m: 0 - x_m, y_m: 0 - y_m};
 }
 
 export function transformAngleForAlliance(
@@ -289,27 +289,24 @@ export interface TransformedGateGeometry {
   allowed_headings_rad: number[];
 }
 
-// Transforms a Blue-origin `SpatialGate` into active alliance full-field display
+// Transforms a Blue-alliance `SpatialGate` into active alliance full-field display
 // coordinates, swapping left/right walls under `AllianceFlip::kMirror` to match
 // `SpatialPath::flipped()` in `frc/trajectory/spatial_path.cc`.
 export function transformGateForAlliance(
   gate: SpatialGate,
   alliance: Alliance,
-  field: FieldDimensions,
   flip: AllianceFlip = 'rotate',
 ): TransformedGateGeometry {
   const entry = transformPointForAlliance(
     gate.entry_x_m,
     gate.entry_y_m,
     alliance,
-    field,
     flip,
   );
   const exit = transformPointForAlliance(
     gate.exit_x_m,
     gate.exit_y_m,
     alliance,
-    field,
     flip,
   );
   const swapSides = alliance === 'red' && flip === 'mirror';
@@ -557,10 +554,17 @@ export function reversePathSpec(
   };
 }
 
+// Clamps a coordinate along a field axis `spanM` long to at least `marginM`
+// inside both edges.
+export function clampToField(v: number, spanM: number, marginM: number): number {
+  const limit = spanM / 2 - marginM;
+  return clamp(v, -limit, limit);
+}
+
 export interface CanvasProjection {
   scale: number; // px per meter
-  originX: number; // px of field x=0
-  originY: number; // px of field y=0 (bottom-left of field)
+  originX: number; // px of field x=0 (the field centre)
+  originY: number; // px of field y=0 (the field centre)
 }
 
 export function computeFieldProjection(
@@ -576,10 +580,8 @@ export function computeFieldProjection(
   const availH = Math.max(40, canvasHeight - padPx * 2);
   const baseScale = Math.min(availW / field.length_m, availH / field.width_m);
   const scale = baseScale * clamp(zoom, 0.5, 6);
-  const fieldW = field.length_m * scale;
-  const fieldH = field.width_m * scale;
-  const originX = (canvasWidth - fieldW) / 2 + panX;
-  const originY = (canvasHeight + fieldH) / 2 + panY;
+  const originX = canvasWidth / 2 + panX;
+  const originY = canvasHeight / 2 + panY;
   return {scale, originX, originY};
 }
 

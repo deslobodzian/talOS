@@ -660,8 +660,8 @@ ApiResponse SimDsClient::HandlePostResetPose(std::string_view body,
                      "x_m, y_m, and yaw_rad must be finite numbers");
   }
   if (field_length_m_ > 0.0 && field_width_m_ > 0.0) {
-    if (x_m < 0.0 || x_m > field_length_m_ || y_m < 0.0 ||
-        y_m > field_width_m_) {
+    if (std::fabs(x_m) > 0.5 * field_length_m_ ||
+        std::fabs(y_m) > 0.5 * field_width_m_) {
       return JsonError(kHttpBadRequest,
                        "x_m and y_m must be within configured field bounds");
     }

@@ -9,6 +9,8 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <limits>
+#include <numbers>
 #include <string>
 #include <string_view>
 
@@ -19,6 +21,7 @@ namespace frc::trajectory {
 namespace {
 
 using testing::FixturePath;
+using testing::kFixtureField;
 
 // A minimal document: `version`, `samples`, then `extra` spliced into the
 // root object and `trajectory_extra` into the trajectory object.
@@ -38,27 +41,29 @@ constexpr std::string_view kTwoSamples =
          "ax": 0, "ay": 0, "alpha": 0}])";
 
 // Guards: each sample key lands in its own member (a swapped pair, say vx
-// and vy, would pass every sampling test).
+// and vy, would pass every sampling test), turned from Choreo's Blue-corner
+// frame to the field frame: (8 - x, 4 - y, heading + pi) on a 16 m x 8 m
+// field, with velocities and accelerations reversed.
 // REQ-DEV-13
 TEST(ChoreoTest, MapsSampleFieldsToMembers) {
   const LoadResult result = ParseChoreo(
-      Document("3", R"([{"t": 0.5, "x": 1, "y": 2, "heading": 3, "vx": 4,
+      Document("3", R"([{"t": 0.5, "x": 1, "y": 1, "heading": 3, "vx": 4,
                          "vy": 5, "omega": 6, "ax": 7, "ay": 8, "alpha": 9,
                          "fx": [1, 2, 3, 4], "fy": [5, 6, 7, 8]}])"),
-      "fields");
+      "fields", kFixtureField);
   ASSERT_TRUE(result) << result.error;
   EXPECT_TRUE(result.note.empty()) << result.note;
   ASSERT_EQ(result.trajectory.samples().size(), 1U);
   const TrajectorySample& s = result.trajectory.samples()[0];
   EXPECT_EQ(s.t_s, 0.5);
-  EXPECT_EQ(s.x_m, 1);
-  EXPECT_EQ(s.y_m, 2);
-  EXPECT_EQ(s.heading_rad, 3);
-  EXPECT_EQ(s.vx_mps, 4);
-  EXPECT_EQ(s.vy_mps, 5);
+  EXPECT_EQ(s.x_m, 7);
+  EXPECT_EQ(s.y_m, 3);
+  EXPECT_EQ(s.heading_rad, 3 + std::numbers::pi);
+  EXPECT_EQ(s.vx_mps, -4);
+  EXPECT_EQ(s.vy_mps, -5);
   EXPECT_EQ(s.omega_radps, 6);
-  EXPECT_EQ(s.ax_mps2, 7);
-  EXPECT_EQ(s.ay_mps2, 8);
+  EXPECT_EQ(s.ax_mps2, -7);
+  EXPECT_EQ(s.ay_mps2, -8);
   EXPECT_EQ(s.alpha_radps2, 9);
   EXPECT_EQ(result.trajectory.interpolation(),
             Interpolation::kConstantAcceleration);
@@ -69,16 +74,16 @@ TEST(ChoreoTest, MapsSampleFieldsToMembers) {
 // times and forces) loads, with its unwrapped end heading and both markers.
 // REQ-DEV-13
 TEST(ChoreoTest, LoadsChoreoSchema3File) {
-  const LoadResult result =
-      LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CHOREO_V3_SWERVE"));
+  const LoadResult result = LoadChoreoFile(
+      FixturePath("TALOS_TRAJECTORY_CHOREO_V3_SWERVE"), kFixtureField);
   ASSERT_TRUE(result) << result.error;
   const Trajectory& trajectory = result.trajectory;
   EXPECT_EQ(trajectory.samples().size(), 3U);
   EXPECT_DOUBLE_EQ(trajectory.total_time_s(), 1.19651);
   const TrajectorySample last = trajectory.final_sample();
-  EXPECT_DOUBLE_EQ(last.x_m, 3.0);
-  EXPECT_DOUBLE_EQ(last.y_m, 3.0);
-  EXPECT_DOUBLE_EQ(last.heading_rad, 3.12431);
+  EXPECT_DOUBLE_EQ(last.x_m, 5.0);
+  EXPECT_DOUBLE_EQ(last.y_m, 1.0);
+  EXPECT_DOUBLE_EQ(last.heading_rad, 3.12431 + std::numbers::pi);
   ASSERT_EQ(trajectory.events().size(), 2U);
   EXPECT_EQ(trajectory.events()[0].name, "Marker");
   EXPECT_DOUBLE_EQ(trajectory.events()[0].t_s, 0.0);
@@ -93,8 +98,25 @@ TEST(ChoreoTest, LoadsChoreoSchema3File) {
 TEST(ChoreoTest, AcceptsVersionsOneToThree) {
   for (const char* version : {"1", "2", "3"}) {
     SCOPED_TRACE(version);
-    const LoadResult result = ParseChoreo(Document(version, kTwoSamples), "v");
+    const LoadResult result =
+        ParseChoreo(Document(version, kTwoSamples), "v", kFixtureField);
     EXPECT_TRUE(result) << result.error;
+  }
+}
+
+// Guards: a Choreo path cannot be placed without the field it was drawn on;
+// a bad dimension is an error, not a path at the wrong place.
+// REQ-DEV-13
+TEST(ChoreoTest, RefusesUnusableFieldDimensions) {
+  constexpr double kNan = std::numeric_limits<double>::quiet_NaN();
+  for (const FieldDimensions& field :
+       {FieldDimensions{}, FieldDimensions{.length_m = 16.0, .width_m = -8.0},
+        FieldDimensions{.length_m = kNan, .width_m = 8.0}}) {
+    const LoadResult result =
+        ParseChoreo(Document("3", kTwoSamples), "field", field);
+    EXPECT_FALSE(result);
+    EXPECT_NE(result.error.find("field dimensions"), std::string::npos)
+        << result.error;
   }
 }
 
@@ -111,7 +133,7 @@ TEST(ChoreoTest, ReadsSplits) {
   for (const char* splits : {R"(, "splits": [0, 1])", R"(, "splits": [1])"}) {
     SCOPED_TRACE(splits);
     const LoadResult result =
-        ParseChoreo(Document("1", kThree, "", splits), "splits");
+        ParseChoreo(Document("1", kThree, "", splits), "splits", kFixtureField);
     ASSERT_TRUE(result) << result.error;
     ASSERT_EQ(result.trajectory.split_count(), 2U);
     EXPECT_EQ(result.trajectory.split_starts()[0], 0U);
@@ -136,7 +158,7 @@ TEST(ChoreoTest, ReadsEventsAndDropsAsChoreoLibDoes) {
         "offset": {"exp": "-0.2 s", "val": -0.2}}},
       {"name": "", "from": {"targetTimestamp": 0.5}},
       {"name": "no_from"}])"),
-                                        "events");
+                                        "events", kFixtureField);
   ASSERT_TRUE(result) << result.error;
   EXPECT_EQ(result.dropped_event_count, 4U);
   const Trajectory& trajectory = result.trajectory;
@@ -156,7 +178,7 @@ TEST(ChoreoTest, MissingAccelerationsAreReported) {
                          "vy": 0, "omega": 0, "ax": 0, "ay": 0, "alpha": 0},
                         {"t": 1, "x": 1, "y": 2, "heading": 0, "vx": 0,
                          "vy": 0, "omega": 0}])"),
-      "partial");
+      "partial", kFixtureField);
   ASSERT_TRUE(result) << result.error;
   EXPECT_EQ(result.trajectory.interpolation(), Interpolation::kHermite);
   EXPECT_NE(result.note.find("trajectory.samples[1]"), std::string::npos)
@@ -296,7 +318,7 @@ TEST(ChoreoTest, RejectsMalformedInputWithAClearError) {
   for (const Malformed& c : cases) {
     SCOPED_TRACE(c.what);
     LoadResult result;
-    EXPECT_NO_THROW(result = ParseChoreo(c.json, kSource));
+    EXPECT_NO_THROW(result = ParseChoreo(c.json, kSource, kFixtureField));
     EXPECT_FALSE(result);
     EXPECT_TRUE(result.trajectory.empty());
     EXPECT_LE(result.error.size(), kSource.size() + 2 + kMaxProblemBytes)
@@ -313,7 +335,8 @@ TEST(ChoreoTest, RejectsMalformedInputWithAClearError) {
 // Guards: a file that cannot be read is an error naming it.
 // REQ-DEV-13
 TEST(ChoreoTest, MissingFileIsAnError) {
-  const LoadResult result = LoadChoreoFile("/nonexistent/talos/path.traj");
+  const LoadResult result =
+      LoadChoreoFile("/nonexistent/talos/path.traj", kFixtureField);
   EXPECT_FALSE(result);
   EXPECT_NE(result.error.find("/nonexistent/talos/path.traj"),
             std::string::npos);
@@ -357,7 +380,7 @@ TEST(ChoreoTest, RejectsDuplicateKeysNonFiniteNumbersAndDeepNesting) {
   for (const Malformed& c : cases) {
     SCOPED_TRACE(c.what);
     LoadResult result;
-    EXPECT_NO_THROW(result = ParseChoreo(c.json, kSource));
+    EXPECT_NO_THROW(result = ParseChoreo(c.json, kSource, kFixtureField));
     EXPECT_FALSE(result);
     EXPECT_TRUE(result.trajectory.empty());
     EXPECT_LE(result.error.size(), kSource.size() + 2 + kMaxProblemBytes)

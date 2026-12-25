@@ -618,15 +618,16 @@ TEST(FieldMirror, CoordinateBoundsGuard) {
   const double inf = std::numeric_limits<double>::infinity();
   const double max_dbl = std::numeric_limits<double>::max();
 
-  EXPECT_TRUE(FieldMirror::IsUsableCoordinate(-kFieldLengthM, kFieldLengthM));
+  EXPECT_TRUE(
+      FieldMirror::IsUsableCoordinate(-1.5 * kFieldLengthM, kFieldLengthM));
   EXPECT_TRUE(FieldMirror::IsUsableCoordinate(0.0, kFieldLengthM));
   EXPECT_TRUE(FieldMirror::IsUsableCoordinate(kFieldLengthM, kFieldLengthM));
   EXPECT_TRUE(
-      FieldMirror::IsUsableCoordinate(2.0 * kFieldLengthM, kFieldLengthM));
+      FieldMirror::IsUsableCoordinate(1.5 * kFieldLengthM, kFieldLengthM));
 
-  EXPECT_FALSE(
-      FieldMirror::IsUsableCoordinate(-kFieldLengthM - 1e-6, kFieldLengthM));
-  EXPECT_FALSE(FieldMirror::IsUsableCoordinate(2.0 * kFieldLengthM + 1e-6,
+  EXPECT_FALSE(FieldMirror::IsUsableCoordinate(-1.5 * kFieldLengthM - 1e-6,
+                                               kFieldLengthM));
+  EXPECT_FALSE(FieldMirror::IsUsableCoordinate(1.5 * kFieldLengthM + 1e-6,
                                                kFieldLengthM));
   EXPECT_FALSE(FieldMirror::IsUsableCoordinate(nan, kFieldLengthM));
   EXPECT_FALSE(FieldMirror::IsUsableCoordinate(inf, kFieldLengthM));
@@ -644,7 +645,7 @@ TEST(FieldMirror, CoordinateBoundsGuard) {
   EXPECT_FALSE(mirror.IsUsablePose(
       FieldMirror::Pose2d(nan, FieldMirror::Point2d(3.0, 4.0))));
   EXPECT_FALSE(mirror.IsUsablePose(FieldMirror::Pose2d(
-      0.0, FieldMirror::Point2d(2.0 * kFieldLengthM + 1.0, 4.0))));
+      0.0, FieldMirror::Point2d(1.5 * kFieldLengthM + 1.0, 4.0))));
 }
 
 TEST(FieldMirror, RotationalFlipInvolutionAndExactValues) {
@@ -652,8 +653,8 @@ TEST(FieldMirror, RotationalFlipInvolutionAndExactValues) {
 
   const auto pt = mirror.FlipPoint(2.5, 1.5);
   ASSERT_TRUE(pt.has_value());
-  EXPECT_NEAR(pt->x(), kFieldLengthM - 2.5, kCoordEpsM);
-  EXPECT_NEAR(pt->y(), kFieldWidthM - 1.5, kCoordEpsM);
+  EXPECT_NEAR(pt->x(), -2.5, kCoordEpsM);
+  EXPECT_NEAR(pt->y(), -1.5, kCoordEpsM);
 
   const auto pt_back = mirror.FlipPoint(*pt);
   ASSERT_TRUE(pt_back.has_value());
@@ -677,8 +678,8 @@ TEST(FieldMirror, RotationalFlipInvolutionAndExactValues) {
     ASSERT_TRUE(flipped.has_value());
     EXPECT_GT(flipped->angle(), -std::numbers::pi);
     EXPECT_LE(flipped->angle(), std::numbers::pi);
-    EXPECT_NEAR(flipped->translation().x(), kFieldLengthM - 3.25, kCoordEpsM);
-    EXPECT_NEAR(flipped->translation().y(), kFieldWidthM - 2.75, kCoordEpsM);
+    EXPECT_NEAR(flipped->translation().x(), -3.25, kCoordEpsM);
+    EXPECT_NEAR(flipped->translation().y(), -2.75, kCoordEpsM);
 
     const auto se2_flipped = mirror.FlipPose(
         FieldMirror::Pose2d(yaw, FieldMirror::Point2d(3.25, 2.75)));
@@ -702,7 +703,7 @@ TEST(FieldMirror, ReflectionMirrorInvolutionAndExactValues) {
 
   const auto pt = mirror.MirrorPoint(2.5, 1.5);
   ASSERT_TRUE(pt.has_value());
-  EXPECT_NEAR(pt->x(), kFieldLengthM - 2.5, kCoordEpsM);
+  EXPECT_NEAR(pt->x(), -2.5, kCoordEpsM);
   EXPECT_NEAR(pt->y(), 1.5, kCoordEpsM);
 
   const auto pt_back = mirror.MirrorPoint(*pt);
@@ -710,7 +711,7 @@ TEST(FieldMirror, ReflectionMirrorInvolutionAndExactValues) {
   EXPECT_NEAR(pt_back->x(), 2.5, kCoordEpsM);
   EXPECT_NEAR(pt_back->y(), 1.5, kCoordEpsM);
 
-  // Headings along +Y and -Y are invariant under reflection across x = L / 2.
+  // Headings along +Y and -Y are invariant under reflection across x = 0.
   const auto plus_y = mirror.MirrorPose(1.0, 2.0, std::numbers::pi / 2.0);
   ASSERT_TRUE(plus_y.has_value());
   EXPECT_NEAR(plus_y->angle(), std::numbers::pi / 2.0, kAngleEpsRad);
@@ -741,7 +742,7 @@ TEST(FieldMirror, ReflectionMirrorInvolutionAndExactValues) {
     ASSERT_TRUE(mirrored.has_value());
     EXPECT_GT(mirrored->angle(), -std::numbers::pi);
     EXPECT_LE(mirrored->angle(), std::numbers::pi);
-    EXPECT_NEAR(mirrored->translation().x(), kFieldLengthM - 4.5, kCoordEpsM);
+    EXPECT_NEAR(mirrored->translation().x(), -4.5, kCoordEpsM);
     EXPECT_NEAR(mirrored->translation().y(), 6.25, kCoordEpsM);
 
     const auto se2_mirrored = mirror.MirrorPose(
@@ -788,10 +789,14 @@ TEST(FieldMirror, RejectsNonFiniteInputsInvalidFieldAndOverflow) {
   EXPECT_FALSE(invalid_mirror.MirrorPoint(1.0, 1.0).has_value());
   EXPECT_FALSE(invalid_mirror.MirrorPose(1.0, 1.0, 0.0).has_value());
 
-  // Overflow on subtraction (length_m - x_m = +Inf) fails closed.
+  // Flips about the origin only negate, so no finite point overflows.
   const FieldMirror huge_field({max_dbl, max_dbl});
-  EXPECT_FALSE(huge_field.FlipPoint(-max_dbl, 0.0).has_value());
-  EXPECT_FALSE(huge_field.MirrorPoint(-max_dbl, 0.0).has_value());
+  const auto flipped = huge_field.FlipPoint(-max_dbl, 0.0);
+  ASSERT_TRUE(flipped.has_value());
+  EXPECT_EQ(flipped->x(), max_dbl);
+  const auto mirrored = huge_field.MirrorPoint(-max_dbl, 0.0);
+  ASSERT_TRUE(mirrored.has_value());
+  EXPECT_EQ(mirrored->x(), max_dbl);
 }
 
 }  // namespace

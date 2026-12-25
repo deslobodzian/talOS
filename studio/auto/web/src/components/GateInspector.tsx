@@ -1,5 +1,5 @@
 // Right Inspector sub-panel for editing a field-anchored `SpatialGate`:
-// name, entry/exit Blue-origin endpoints, asymmetric left/right corridor walls,
+// name, entry/exit endpoints of the Blue-alliance path, asymmetric left/right corridor walls,
 // allowed headings (presets + custom list in degrees), heading tolerance,
 // optional speed limit, optional pre-entry alignment distance, and active
 // traversal readout (REQ-DEV-51, REQ-DEV-57).
@@ -140,7 +140,7 @@ export const GateInspector: React.FC<GateInspectorProps> = ({
     <div className="gate-inspector" data-testid="gate-inspector">
       {alliance === 'red' && (
         <div className="notice-box">
-          Stored in Blue-origin coordinates inside{' '}
+          Stored as the Blue-alliance path inside{' '}
           <span className="mono">.path.json</span>; flipped automatically for
           Red alliance (left/right walls swap under Mirror).
         </div>

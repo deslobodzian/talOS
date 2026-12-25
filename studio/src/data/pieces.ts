@@ -8,9 +8,8 @@
 // latest while live, else those of the last message at or before the shown
 // frame's time.
 //
-// Positions and orientations are in the field frame the field model uses in
-// the viewport (field_model.ts): x along the field from the blue wall, y away
-// from the scoring table, z up, metres. The viewport's scene is that frame, so
+// Positions and orientations are in the field frame (WPILib 2027: origin at the
+// field centre, x toward the blue wall, y left of that, z up, metres). The viewport's scene is that frame, so
 // a piece is drawn where the gateway's MuJoCo world has it.
 
 export const MAX_PIECES = 640;

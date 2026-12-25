@@ -1,5 +1,5 @@
 // Persistent Three.js object pool for `/world/state` tracked objects in Z-up
-// field coordinates (+X downfield, +Y left, +Z up). Re-exports the disposable
+// field coordinates (+X toward the Blue wall, +Y left, +Z up). Re-exports the disposable
 // builders and badge pool from `./world_object_builders` for callers/tests.
 
 import * as THREE from 'three';

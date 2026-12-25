@@ -271,7 +271,7 @@ function demoVision(sequence: bigint, timestampNs: bigint, phase: number,
 export function demoPacket(sequence: bigint): Uint8Array {
   const t = Number(sequence % 100000n) * .02;
   const phase = t * DEMO_LAP_RADPS;
-  const x = 8 + DEMO_PATH_X_M * Math.cos(phase), y = 4 + DEMO_PATH_Y_M * Math.sin(phase),
+  const x = DEMO_PATH_X_M * Math.cos(phase), y = DEMO_PATH_Y_M * Math.sin(phase),
         yaw = phase + Math.PI / 2;
   const header: PageHeader = {
     streamId: DEMO_STREAM_ID,

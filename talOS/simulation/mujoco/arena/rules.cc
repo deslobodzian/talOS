@@ -37,9 +37,9 @@ constexpr double kMinReleaseMps = 3.0;
 constexpr double kMaxReleaseMps = 5.0;
 constexpr double kMaxReleaseYawRad =
     20.0 * std::numbers::pi / kDegreesPerHalfTurn;
-constexpr double kParkX0M = 0.5;
-constexpr double kParkY0M = -2.6;
-constexpr double kParkPitchM = 0.2;
+constexpr double kParkX0M = 7.5;
+constexpr double kParkY0M = 6.6;
+constexpr double kParkPitchM = -0.2;
 constexpr double kParkLiftM = 0.0005;
 constexpr double kMinHeadingNorm = 1e-6;
 constexpr double kGameLetterSplit = 0.5;

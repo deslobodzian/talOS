@@ -224,7 +224,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               <>
                 {alliance === 'red' && (
                   <div className="notice-box">
-                    Stored in Blue-origin coordinates inside{' '}
+                    Stored as the Blue-alliance path inside{' '}
                     <span className="mono">.path.json</span>; rendered flipped
                     for Red alliance.
                   </div>

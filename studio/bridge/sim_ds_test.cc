@@ -456,10 +456,10 @@ TEST(SimDsClientTest, ResetPoseValidatesBoundsRefusesEnabledAndForwardsUdp) {
       R"({"x_m":2.0,"y_m":4.0})",
       R"({"x_m":"2.0","y_m":4.0,"yaw_rad":0.0})",
       R"({"x_m":true,"y_m":4.0,"yaw_rad":0.0})",
-      R"({"x_m":-0.1,"y_m":4.0,"yaw_rad":0.0})",
-      R"({"x_m":17.0,"y_m":4.0,"yaw_rad":0.0})",
-      R"({"x_m":2.0,"y_m":-0.5,"yaw_rad":0.0})",
-      R"({"x_m":2.0,"y_m":9.0,"yaw_rad":0.0})",
+      R"({"x_m":-8.1,"y_m":0.0,"yaw_rad":0.0})",
+      R"({"x_m":8.1,"y_m":0.0,"yaw_rad":0.0})",
+      R"({"x_m":2.0,"y_m":-4.5,"yaw_rad":0.0})",
+      R"({"x_m":2.0,"y_m":4.5,"yaw_rad":0.0})",
   };
   for (const auto& body : bad_bodies) {
     SCOPED_TRACE(body);
@@ -514,7 +514,7 @@ TEST(SimDsClientTest, ResetPoseValidatesBoundsRefusesEnabledAndForwardsUdp) {
                              .hw_fresh = true,
                              .ds_fresh = true};
   const ApiResponse ok1 = client.HandlePostResetPose(
-      R"({"x_m":14.25,"y_m":6.5,"yaw_rad":-1.57079632679})",
+      R"({"x_m":-6.0,"y_m":-2.5,"yaw_rad":-1.57079632679})",
       kBaseTimeNs + 30 * kOneMsNs, &disabled_gate);
   ASSERT_EQ(ok1.status, 200) << ok1.body;
   const json ok1_doc = json::parse(ok1.body);
@@ -522,8 +522,8 @@ TEST(SimDsClientTest, ResetPoseValidatesBoundsRefusesEnabledAndForwardsUdp) {
   EXPECT_EQ(ok1_doc["reset_nonce"].get<std::uint64_t>(), 1u);
   EXPECT_EQ(ok1_doc["sequence"].get<std::uint64_t>(), 3u);
   EXPECT_EQ(ok1_doc["port"].get<std::uint16_t>(), rx.port);
-  EXPECT_DOUBLE_EQ(ok1_doc["pose"]["x_m"].get<double>(), 14.25);
-  EXPECT_DOUBLE_EQ(ok1_doc["pose"]["y_m"].get<double>(), 6.5);
+  EXPECT_DOUBLE_EQ(ok1_doc["pose"]["x_m"].get<double>(), -6.0);
+  EXPECT_DOUBLE_EQ(ok1_doc["pose"]["y_m"].get<double>(), -2.5);
   EXPECT_NEAR(ok1_doc["pose"]["yaw_rad"].get<double>(), -1.57079632679, 1e-12);
 
   ds::VirtualDsPacket pkt1{};
@@ -532,8 +532,8 @@ TEST(SimDsClientTest, ResetPoseValidatesBoundsRefusesEnabledAndForwardsUdp) {
   EXPECT_EQ(pkt1.control_flags, ds::kVirtualDsControlResetPose);
   EXPECT_EQ(pkt1.data.fms.flags, 0u);
   EXPECT_EQ(pkt1.reset_pose.nonce, 1u);
-  EXPECT_DOUBLE_EQ(pkt1.reset_pose.x_m, 14.25);
-  EXPECT_DOUBLE_EQ(pkt1.reset_pose.y_m, 6.5);
+  EXPECT_DOUBLE_EQ(pkt1.reset_pose.x_m, -6.0);
+  EXPECT_DOUBLE_EQ(pkt1.reset_pose.y_m, -2.5);
   EXPECT_NEAR(pkt1.reset_pose.yaw_rad, -1.57079632679, 1e-12);
 
   // 5. E-Stop latches and blocks reset_pose even after disabled packets until

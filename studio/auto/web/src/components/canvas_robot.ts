@@ -14,7 +14,6 @@ import type {PoseRingBuffer} from '../telemetry_client';
 import type {
   Alliance,
   AllianceFlip,
-  FieldDimensions,
   RobotFootprint,
   TelemetryConnectionState,
   EvaluatedSample,
@@ -72,7 +71,6 @@ export function drawLiveTelemetryOverlay(params: {
   ctx: CanvasRenderingContext2D;
   proj: CanvasProjection;
   pal: CanvasPalette;
-  field: FieldDimensions;
   fp: RobotFootprint;
   halfLenM: number;
   halfWidM: number;
@@ -86,7 +84,6 @@ export function drawLiveTelemetryOverlay(params: {
     ctx,
     proj,
     pal,
-    field,
     fp,
     halfLenM,
     halfWidM,
@@ -109,7 +106,6 @@ export function drawLiveTelemetryOverlay(params: {
         rawPt.x_m,
         rawPt.y_m,
         alliance,
-        field,
         flip,
       );
       const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
@@ -126,7 +122,7 @@ export function drawLiveTelemetryOverlay(params: {
 
   if (telemetry.latest_pose && telemetry.status !== 'offline') {
     const lp = telemetry.latest_pose;
-    const pt = transformPointForAlliance(lp.x_m, lp.y_m, alliance, field, flip);
+    const pt = transformPointForAlliance(lp.x_m, lp.y_m, alliance, flip);
     const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
     const yaw = transformAngleForAlliance(lp.yaw_rad, alliance, flip);
     const color =

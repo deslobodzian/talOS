@@ -159,7 +159,7 @@ export interface SpatialGate {
 }
 
 export interface SpatialPathSpec {
-  version: 1;
+  version: 2;
   name: string;
   sample_spacing_m: number;
   default_corridor_m: number;

@@ -1,7 +1,7 @@
 // The 3D viewport's floor, from the session's [field] (REQ-DEV-51): numbers
 // only, so a test checks it without WebGL. With a field, a slab of its size
-// centred on the field's middle, a metre grid over it as wide as its longer
-// side, and the orbit about that middle. With none, no slab: only a metre
+// centred on the origin (the field's middle), a metre grid over it as wide as
+// its longer side, and the orbit about that middle. With none, no slab: only a metre
 // grid NO_FIELD_GRID_M on a side about the origin, which the orbit turns
 // about, and the axes there, nothing that reads as a field's edge.
 
@@ -32,6 +32,6 @@ export function floorOf(field: FieldSize|null): Floor {
   return {
     slab: {length_m: field.length_m, width_m: field.width_m},
     grid_m: Math.ceil(Math.max(field.length_m, field.width_m)),
-    centre: [field.length_m / 2, field.width_m / 2]
+    centre: [0, 0]
   };
 }

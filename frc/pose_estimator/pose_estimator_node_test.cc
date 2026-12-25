@@ -233,8 +233,8 @@ TEST_F(PoseEstimatorCcTest, DisabledRedAllianceFlipsSeedAndLatchesLocalized) {
   const auto est = State();
   EXPECT_TRUE(est.valid());
   EXPECT_TRUE(est.localized());
-  EXPECT_NEAR(est.pose().x_m(), kFieldLengthM - kInitXM, kPoseTolM);
-  EXPECT_NEAR(est.pose().y_m(), kFieldWidthM - kInitYM, kPoseTolM);
+  EXPECT_NEAR(est.pose().x_m(), -kInitXM, kPoseTolM);
+  EXPECT_NEAR(est.pose().y_m(), -kInitYM, kPoseTolM);
   EXPECT_NEAR(std::abs(est.pose().yaw_rad()), std::numbers::pi, kYawTolRad);
 
   // Disabled runtime PoseSeed re-seeds cleanly.
@@ -274,12 +274,12 @@ TEST_F(PoseEstimatorCcTest, InnovationGateAndTwoCameraRelocalization) {
   EXPECT_EQ(State().observation_rejected_count(), 3u);
   EXPECT_EQ(Status().consecutive_vision_rejects_count(), 3u);
 
-  // Large jump (to x=10, y=5) from one camera alone cannot relocalize even with
-  // 3 frames because 2 cameras are configured.
+  // Large jump (to x=-6, y=-3) from one camera alone cannot relocalize even
+  // with 3 frames because 2 cameras are configured.
   for (int i = 0; i < 3; ++i) {
     const std::uint64_t t = NowNs();
     sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
-    sim_.publish("/front_camera/state", MakeObs(t, 10.0, 5.0, 0.0));
+    sim_.publish("/front_camera/state", MakeObs(t, -6.0, -3.0, 0.0));
     sim_.step(20ms);
   }
   EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
@@ -289,10 +289,10 @@ TEST_F(PoseEstimatorCcTest, InnovationGateAndTwoCameraRelocalization) {
   // sample.
   const std::uint64_t t_confirm = NowNs();
   sim_.publish(drivetrain::topics::kState, MakeDriveState(t_confirm, 0.0));
-  sim_.publish("/back_camera/state", MakeObs(t_confirm, 10.0, 5.0, 0.0));
+  sim_.publish("/back_camera/state", MakeObs(t_confirm, -6.0, -3.0, 0.0));
   sim_.step(20ms);
-  EXPECT_NEAR(State().pose().x_m(), 10.0, kPoseTolM);
-  EXPECT_NEAR(State().pose().y_m(), 5.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().x_m(), -6.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().y_m(), -3.0, kPoseTolM);
   EXPECT_EQ(Status().consecutive_vision_rejects_count(), 0u);
 }
 
@@ -403,7 +403,7 @@ TEST_F(PoseEstimatorCcTest, SingleCameraMultiTagRelocalizationWhenBlind) {
     const std::uint64_t t = NowNs();
     sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
     sim_.publish("/front_camera/state",
-                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+                 MakeObs(t, -6.0, -3.0, 0.0, 0.05, 0.05, 0.02, 2));
     sim_.step(20ms);
   }
   EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
@@ -423,7 +423,7 @@ TEST_F(PoseEstimatorCcTest, SingleCameraMultiTagRelocalizationWhenBlind) {
     const std::uint64_t t = NowNs();
     sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
     sim_.publish("/front_camera/state",
-                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 1));
+                 MakeObs(t, -6.0, -3.0, 0.0, 0.05, 0.05, 0.02, 1));
     sim_.step(20ms);
   }
   EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
@@ -432,10 +432,10 @@ TEST_F(PoseEstimatorCcTest, SingleCameraMultiTagRelocalizationWhenBlind) {
   // Noisy multi-tag observations (1.0 m spread > 0.25 m) must NOT relocalize.
   for (int i = 0; i < 6; ++i) {
     const std::uint64_t t = NowNs();
-    const double x_m = (i % 2 == 0) ? 10.0 : 11.0;
+    const double x_m = (i % 2 == 0) ? -6.0 : -7.0;
     sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
     sim_.publish("/front_camera/state",
-                 MakeObs(t, x_m, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+                 MakeObs(t, x_m, -3.0, 0.0, 0.05, 0.05, 0.02, 2));
     sim_.step(20ms);
   }
   EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
@@ -445,7 +445,7 @@ TEST_F(PoseEstimatorCcTest, SingleCameraMultiTagRelocalizationWhenBlind) {
     const std::uint64_t t = NowNs();
     sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
     sim_.publish("/front_camera/state",
-                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+                 MakeObs(t, -6.0, -3.0, 0.0, 0.05, 0.05, 0.02, 2));
     sim_.step(20ms);
   }
   EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
@@ -454,10 +454,10 @@ TEST_F(PoseEstimatorCcTest, SingleCameraMultiTagRelocalizationWhenBlind) {
   const std::uint64_t t_reloc = NowNs();
   sim_.publish(drivetrain::topics::kState, MakeDriveState(t_reloc, 0.0));
   sim_.publish("/front_camera/state",
-               MakeObs(t_reloc, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+               MakeObs(t_reloc, -6.0, -3.0, 0.0, 0.05, 0.05, 0.02, 2));
   sim_.step(20ms);
-  EXPECT_NEAR(State().pose().x_m(), 10.0, kPoseTolM);
-  EXPECT_NEAR(State().pose().y_m(), 5.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().x_m(), -6.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().y_m(), -3.0, kPoseTolM);
   EXPECT_EQ(Status().consecutive_vision_rejects_count(), 0u);
   EXPECT_EQ(Status().vision_blind_us(), 0u);
   EXPECT_FALSE(Status().alert_warning_vision_blind());
@@ -481,7 +481,7 @@ TEST_F(PoseEstimatorCcTest,
     const std::uint64_t t = NowNs();
     sim_.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
     sim_.publish("/front_camera/state",
-                 MakeObs(t, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+                 MakeObs(t, -6.0, -3.0, 0.0, 0.05, 0.05, 0.02, 2));
     sim_.step(20ms);
   }
   EXPECT_NEAR(State().pose().x_m(), kInitXM, 0.1);
@@ -492,10 +492,10 @@ TEST_F(PoseEstimatorCcTest,
   const std::uint64_t t_reloc = NowNs();
   sim_.publish(drivetrain::topics::kState, MakeDriveState(t_reloc, 0.0));
   sim_.publish("/front_camera/state",
-               MakeObs(t_reloc, 10.0, 5.0, 0.0, 0.05, 0.05, 0.02, 2));
+               MakeObs(t_reloc, -6.0, -3.0, 0.0, 0.05, 0.05, 0.02, 2));
   sim_.step(20ms);
-  EXPECT_NEAR(State().pose().x_m(), 10.0, kPoseTolM);
-  EXPECT_NEAR(State().pose().y_m(), 5.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().x_m(), -6.0, kPoseTolM);
+  EXPECT_NEAR(State().pose().y_m(), -3.0, kPoseTolM);
   EXPECT_EQ(Status().consecutive_vision_rejects_count(), 0u);
 }
 
@@ -590,19 +590,19 @@ TEST(PoseEstimatorCcConfigTest,
   for (int i = 0; i < 2; ++i) {
     const std::uint64_t t = static_cast<std::uint64_t>(sim.now().nanos());
     sim.publish(drivetrain::topics::kState, MakeDriveState(t, 0.0));
-    sim.publish("/vision/state/front_left", MakeObs(t, 10.0, 5.0, 0.0));
+    sim.publish("/vision/state/front_left", MakeObs(t, -6.0, -3.0, 0.0));
     sim.step(20ms);
   }
   const std::uint64_t t_confirm = static_cast<std::uint64_t>(sim.now().nanos());
   sim.publish(drivetrain::topics::kState, MakeDriveState(t_confirm, 0.0));
-  sim.publish("/vision/state/front_right", MakeObs(t_confirm, 10.0, 5.0, 0.0));
+  sim.publish("/vision/state/front_right", MakeObs(t_confirm, -6.0, -3.0, 0.0));
   sim.step(20ms);
 
   const auto est =
       sim.latest<geometry::PoseEstimate>(::pose_estimator::topics::kState);
   ASSERT_TRUE(est.has_value());
-  EXPECT_NEAR(est->pose().x_m(), 10.0, kPoseTolM);
-  EXPECT_NEAR(est->pose().y_m(), 5.0, kPoseTolM);
+  EXPECT_NEAR(est->pose().x_m(), -6.0, kPoseTolM);
+  EXPECT_NEAR(est->pose().y_m(), -3.0, kPoseTolM);
 }
 
 // REQ-RT-06: steady-state update() and callbacks perform zero heap allocations.

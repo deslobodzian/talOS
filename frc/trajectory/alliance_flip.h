@@ -3,8 +3,11 @@
 // Canonical planar FRC alliance-flip symmetries shared by time trajectories,
 // spatial paths, and autonomous FieldMirror.
 //
-// Field frame: origin at the blue-alliance corner, +X downfield [0, length_m],
-// +Y left [0, width_m], CCW+ headings in radians.
+// Field frame (WPILib 2027): origin at the field centre, +X toward the Blue
+// alliance wall, +Y left when facing +X, CCW+ headings in radians. The floor is
+// [-length_m / 2, length_m / 2] x [-width_m / 2, width_m / 2]. Both flips keep
+// the origin fixed, so they need no field dimension; dimensions are still
+// validated so that a missing [field] fails closed.
 
 #include <cmath>
 #include <numbers>
@@ -15,8 +18,8 @@
 
 namespace frc::trajectory {
 
-// Field size for alliance flips. Choreo paths are drawn for the blue
-// alliance; the origin is the blue-alliance corner.
+// Field size. Paths are drawn for the blue alliance; the origin is the field
+// centre.
 struct FieldDimensions {
   double length_m = 0;  // along x
   double width_m = 0;   // along y
@@ -24,10 +27,10 @@ struct FieldDimensions {
 
 enum class AllianceFlip {
   // 180-degree rotation about the field centre (a rotationally symmetric
-  // field): (x, y, heading) -> (L - x, W - y, heading + pi).
+  // field): (x, y, heading) -> (-x, -y, heading + pi).
   kRotate,
-  // Mirror across the centre line x = L / 2 (a mirror-symmetric field):
-  // (x, y, heading) -> (L - x, y, pi - heading).
+  // Mirror across the centre line x = 0 (a mirror-symmetric field):
+  // (x, y, heading) -> (-x, y, pi - heading).
   kMirror,
 };
 
@@ -43,14 +46,13 @@ inline constexpr bool IsValidFieldDimensions(
          std::isfinite(field.width_m) && field.width_m > 0.0;
 }
 
-// Flips planar point `(x_m, y_m)` in place under `flip` and `field`.
-// Caller is responsible for validating `flip` and `field`.
-inline constexpr void FlipPointUnchecked(
-    double& x_m, double& y_m, AllianceFlip flip,
-    const FieldDimensions& field) noexcept {
-  x_m = field.length_m - x_m;
+// Flips planar point `(x_m, y_m)` in place under `flip`.
+// Caller is responsible for validating `flip`.
+inline constexpr void FlipPointUnchecked(double& x_m, double& y_m,
+                                         AllianceFlip flip) noexcept {
+  x_m = -x_m;
   if (flip == AllianceFlip::kRotate) {
-    y_m = field.width_m - y_m;
+    y_m = -y_m;
   }
 }
 
@@ -64,7 +66,7 @@ inline constexpr double FlipHeadingUnwrapped(double heading_rad,
 }
 
 // Fail-closed planar point flip: validates `flip`, `field`, inputs, and
-// outputs for finiteness (catching subtraction overflow to +/-inf).
+// outputs for finiteness.
 inline std::optional<talos::geometry::SE2<double>::Vector2> TryFlipPoint(
     double x_m, double y_m, AllianceFlip flip,
     const FieldDimensions& field) noexcept {
@@ -74,7 +76,7 @@ inline std::optional<talos::geometry::SE2<double>::Vector2> TryFlipPoint(
   }
   double out_x_m = x_m;
   double out_y_m = y_m;
-  FlipPointUnchecked(out_x_m, out_y_m, flip, field);
+  FlipPointUnchecked(out_x_m, out_y_m, flip);
   if (!std::isfinite(out_x_m) || !std::isfinite(out_y_m)) {
     return std::nullopt;
   }

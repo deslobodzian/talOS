@@ -927,7 +927,7 @@ test('fieldWidget aligns trail coordinates by matching timestamp after layout re
   const match = html.match(/<polyline class="trail" points="([^"]+)"\/>/);
   assert.ok(match, `expected trail polyline in ${html}`);
   const expected = [5, 6, 7]
-      .map(v => `${v.toFixed(2)},${(FIELD.width_m - v).toFixed(2)}`)
+      .map(v => `${v.toFixed(2)},${(-v).toFixed(2)}`)
       .join(' ');
   assert.equal(match[1], expected,
                `trail paired misaligned indices instead of matching timestamps: ${match[1]}`);
@@ -1139,16 +1139,16 @@ test('checkPasses: each condition on both sides of its bound and at it', () => {
 });
 
 // REQ-OPS-39: the field widget draws the robot at its pose in WPILib field
-// coordinates (blue origin, +x away from the blue wall, +y left, yaw
+// coordinates (origin at the centre, +x toward the blue wall, +y left, yaw
 // counter-clockwise from +x; the Field panel's convention) on an SVG whose y
 // points down, the same for either alliance: the heading's tip, 0.6 m along
 // the robot's +x, lands at (x + 0.6 cos yaw, y + 0.6 sin yaw) on the field,
 // so SVG's rotate, clockwise on screen, takes minus the yaw in degrees.
 test('the field widget draws the robot heading along its yaw, for either alliance', () => {
   const poses = [
-    {x: 3.2, y: 4.1, yaw: Math.PI / 6, transform: 'translate(3.200 0.900) rotate(-30.0)'},
+    {x: 3.2, y: 4.1, yaw: Math.PI / 6, transform: 'translate(3.200 -4.100) rotate(-30.0)'},
     {x: 8.5, y: 1.7, yaw: -2 * Math.PI / 3,
-     transform: 'translate(8.500 3.300) rotate(120.0)'},
+     transform: 'translate(8.500 -1.700) rotate(120.0)'},
   ];
   for (const pose of poses) {
     for (const alliance of [1, 2]) {  // red, blue
@@ -1164,7 +1164,7 @@ test('the field widget draws the robot heading along its yaw, for either allianc
       assert.equal(m[1], pose.transform, what);
       assert.match(html, /<path class="heading" d="M0 0 L0.6 0"\/>/);
       const [tx, ty, rad] = [Number(m[2]), Number(m[3]), Number(m[4]) * Math.PI / 180];
-      const tip = {x: tx + 0.6 * Math.cos(rad), y: FIELD.width_m - (ty + 0.6 * Math.sin(rad))};
+      const tip = {x: tx + 0.6 * Math.cos(rad), y: -(ty + 0.6 * Math.sin(rad))};
       assert.ok(Math.abs(tip.x - (pose.x + 0.6 * Math.cos(pose.yaw))) < 0.002 &&
                     Math.abs(tip.y - (pose.y + 0.6 * Math.sin(pose.yaw))) < 0.002,
                 `${what}: heading tip drawn at field (${tip.x}, ${tip.y})`);
@@ -1178,10 +1178,11 @@ function fieldDrawn(html: string) {
   const box = html.match(/<svg class="field" viewBox="([^"]+)"/);
   assert.ok(box, `no field svg in ${html}`);
   const [x, y, width, height] = box[1].split(' ').map(Number);
-  const carpet = html.match(/<rect class="carpet" x="0" y="0" width="([^"]+)" height="([^"]+)"\/>/);
+  const carpet = html.match(/<rect class="carpet" x="([^"]+)" y="([^"]+)" width="([^"]+)" height="([^"]+)"\/>/);
   return {
     view: {x, y, width, height},
-    carpet: carpet ? {width: Number(carpet[1]), height: Number(carpet[2])} : null,
+    carpet: carpet ? {x: Number(carpet[1]), y: Number(carpet[2]),
+                      width: Number(carpet[3]), height: Number(carpet[4])} : null,
     grid: html.includes('class="grid"'),
     axes: html.includes('class="axis"')
   };
@@ -1197,8 +1198,9 @@ test('the field widget outlines the session\'s field, or with none fits the grid
   const h = connectWith({[X]: 3, [Y]: 2});
   h.model.field = FIELD;
   const outlined = fieldDrawn(renderWidget(widgetOf('field'), h.model, h.clock.now));
-  assert.deepEqual(outlined.carpet, {width: 10, height: 5});
-  assert.deepEqual(outlined.view, {x: 0, y: 0, width: 10, height: 5});
+  // Centred on the origin.
+  assert.deepEqual(outlined.carpet, {x: -5, y: -2.5, width: 10, height: 5});
+  assert.deepEqual(outlined.view, {x: -5, y: -2.5, width: 10, height: 5});
 
   // The trail runs from (30, -12) to (41, -3): SVG (30, 12) to (41, 3).
   const far = connectWith({[X]: 30, [Y]: -12});
@@ -1394,7 +1396,7 @@ test('patchFieldElement preserves /drive SVG and robot element identity across p
   const initialRobot = initialSvg.querySelector('g')!;
   assert.equal(creates, 1);
   assert.equal(puts, 1);
-  assert.equal(initialRobot.getAttribute('transform'), 'translate(2.000 3.500) rotate(0.0)');
+  assert.equal(initialRobot.getAttribute('transform'), 'translate(2.000 -1.500) rotate(0.0)');
 
   // Stream 10 consecutive 100 ms pose updates: SVG & robot <g> keep identity!
   let initialTrail: MiniNode|null = null;
@@ -1415,7 +1417,7 @@ test('patchFieldElement preserves /drive SVG and robot element identity across p
   }
   assert.equal(creates, 1, 'no widget re-creation across pose updates');
   assert.equal(puts, 1, 'no grid.replaceChild across pose updates');
-  assert.match(initialRobot.getAttribute('transform') ?? '', /^translate\(4\.500 2\.500\) rotate\(/);
+  assert.match(initialRobot.getAttribute('transform') ?? '', /^translate\(4\.500 -2\.500\) rotate\(/);
 
   // Transitioning to STALE updates header badge in place without replacing SVG.
   h.at(h.clock.now + STALE_MS + 50);

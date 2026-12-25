@@ -13,7 +13,8 @@ inline constexpr std::size_t kMinFieldKeepoutPolygonVertices = 3;
 inline constexpr double kMinFieldKeepoutEdgeLengthM = 1e-9;
 inline constexpr double kMinFieldKeepoutPolygonAreaM2 = 1e-12;
 
-// 2D point in the full-field Blue-origin frame (+X downfield, +Y left, metres).
+// 2D point in the field frame (WPILib 2027: origin at the field
+// centre, +X toward the Blue alliance wall, +Y left, metres).
 struct FieldPoint2d {
   double x_m{0.0};
   double y_m{0.0};
@@ -27,10 +28,10 @@ enum class FieldKeepoutKind {
   kPolygon,  // Simple 2D polygon (convex or non-convex, >= 3 vertices).
 };
 
-// A static solid field structure in full-field Blue-origin coordinates
-// (+X in [0, length_m], +Y in [0, width_m], CCW+ yaw_rad).
+// A static solid field structure in field-frame coordinates (x within
+// +/- length_m / 2, y within +/- width_m / 2, CCW+ yaw_rad).
 //
-// Storing all field structures in one full-field Blue-origin frame allows both
+// Storing all field structures in the one field frame allows both
 // Blue and Red paths (under either rotate or mirror alliance flips) to be
 // checked against the same authoritative geometry without symmetry errors.
 //
@@ -65,7 +66,7 @@ struct FieldConfig {
   // Resolved keep-out TOML path when `[field] keepouts` is set; empty when
   // unset.
   std::string keepouts_path;
-  // Parsed full-field Blue-origin keep-out structures (empty when unset).
+  // Parsed field-frame keep-out structures (empty when unset).
   std::vector<FieldKeepout> keepouts;
 
   bool operator==(const FieldConfig&) const = default;

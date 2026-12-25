@@ -17,8 +17,8 @@ struct AxisState {
   double rotor_velocity_rps{0.0};
 };
 
-// Blue-alliance field frame: x downfield, y left, yaw CCW+. Velocity is in
-// that same field frame, not the rotating robot frame.
+// Field frame: origin at the centre, +x toward the Blue wall, y left, yaw CCW+.
+// Velocity is in that same field frame, not the rotating robot frame.
 struct WorldState {
   double x_m{};
   double y_m{};

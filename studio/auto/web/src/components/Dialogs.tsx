@@ -263,7 +263,7 @@ export const RedStampDialog: React.FC<RedStampDialogProps> = ({
           onClick={onConfirm}
           data-testid="red-stamp-confirm"
         >
-          Stamp Blue-origin waypoint
+          Stamp Blue waypoint
         </button>
       </>
     }
@@ -273,7 +273,7 @@ export const RedStampDialog: React.FC<RedStampDialogProps> = ({
       <strong>
         Red alliance ({flip === 'mirror' ? 'mirror' : 'rotate 180°'})
       </strong>
-      . Path files store Blue-origin coordinates so autonomous flips cleanly on
+      . Path files store the Blue-alliance path so autonomous flips cleanly on
       both sides. Verify both poses before stamping.
     </p>
 
@@ -282,7 +282,7 @@ export const RedStampDialog: React.FC<RedStampDialogProps> = ({
         {(
           [
             ['Red field pose (live)', redPose],
-            ['Stored Blue-origin pose', bluePose],
+            ['Stored Blue pose', bluePose],
           ] as const
         ).map(([heading, pose]) => (
           <div key={heading} className="pose-compare-col">

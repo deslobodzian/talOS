@@ -1,6 +1,6 @@
 #pragma once
 
-// TOML parser for full-field Blue-origin keep-out geometry files referenced
+// TOML parser for field-frame keep-out geometry files referenced
 // from `[field] keepouts = "<relative-path.toml>"` (REQ-DEV-51).
 
 #include <string>
@@ -11,7 +11,7 @@
 
 namespace talos::config {
 
-// Parses a field keep-out TOML document string into full-field Blue-origin
+// Parses a field keep-out TOML document string into field-frame
 // `FieldKeepout` regions. Every error names `source_label` and the offending
 // key or entry.
 //

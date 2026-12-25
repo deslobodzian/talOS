@@ -424,11 +424,13 @@ FootprintClearanceResult ComputePoseClearancePrepared(
   };
 
   // Exact signed distance from the 4 rotated bumper corners to the 4 floor
-  // perimeter walls [0, field_length_m] x [0, field_width_m].
+  // perimeter walls, half a field dimension either side of the origin.
+  const double half_length_m = 0.5 * field_length_m;
+  const double half_width_m = 0.5 * field_width_m;
   const auto snap_touch = [](double d_m) {
     return std::abs(d_m) <= kTouchToleranceM ? 0.0 : d_m;
   };
-  double best_clearance_m = snap_touch(bumper_aabb.min_x_m);
+  double best_clearance_m = snap_touch(half_length_m + bumper_aabb.min_x_m);
   std::string_view best_structure = kFieldPerimeterXMinName;
 
   const auto update_best = [&](double clearance_m, std::string_view name) {
@@ -437,10 +439,11 @@ FootprintClearanceResult ComputePoseClearancePrepared(
       best_structure = name;
     }
   };
-  update_best(snap_touch(field_length_m - bumper_aabb.max_x_m),
+  update_best(snap_touch(half_length_m - bumper_aabb.max_x_m),
               kFieldPerimeterXMaxName);
-  update_best(snap_touch(bumper_aabb.min_y_m), kFieldPerimeterYMinName);
-  update_best(snap_touch(field_width_m - bumper_aabb.max_y_m),
+  update_best(snap_touch(half_width_m + bumper_aabb.min_y_m),
+              kFieldPerimeterYMinName);
+  update_best(snap_touch(half_width_m - bumper_aabb.max_y_m),
               kFieldPerimeterYMaxName);
 
   for (const PreparedKeepout& keepout : keepouts) {

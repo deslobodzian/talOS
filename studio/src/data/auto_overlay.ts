@@ -435,10 +435,10 @@ export function resolveAutoField(
   return null;
 }
 
-// Transforms a Blue-origin pose into the active alliance's field frame,
+// Transforms a Blue-alliance pose into the active alliance's field frame,
 // matching frc/autonomous/field_mirror.h:
-//   - rotate (180° about field center): (L - x, W - y, wrap(yaw + pi))
-//   - mirror (reflection across midline): (L - x, y, wrap(pi - yaw))
+//   - rotate (180° about field center): (-x, -y, wrap(yaw + pi))
+//   - mirror (reflection across midline): (-x, y, wrap(pi - yaw))
 export function flipPoseForAlliance(
     pose: StartPose,
     allianceRed: boolean,
@@ -449,14 +449,14 @@ export function flipPoseForAlliance(
   }
   if (field.alliance_flip === 'mirror') {
     return {
-      x_m: field.length_m - pose.x_m,
+      x_m: 0 - pose.x_m,
       y_m: pose.y_m,
       yaw_rad: wrapAngleRad(Math.PI - pose.yaw_rad)
     };
   }
   return {
-    x_m: field.length_m - pose.x_m,
-    y_m: field.width_m - pose.y_m,
+    x_m: 0 - pose.x_m,
+    y_m: 0 - pose.y_m,
     yaw_rad: wrapAngleRad(pose.yaw_rad + Math.PI)
   };
 }

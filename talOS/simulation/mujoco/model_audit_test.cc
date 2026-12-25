@@ -140,8 +140,8 @@ TEST(ModelAuditTest, StaticAuditPassesOnArenaAndCheckedInRobots) {
   {
     auto plant = MakePlant({.field_xml = arena,
                             .robot_xml = Runfile("SWERVE_ROBOT_XML"),
-                            .start_x_m = 2.0,
-                            .start_y_m = 4.0},
+                            .start_x_m = 6.0,
+                            .start_y_m = 0.0},
                            ExampleSwerveRobotMotors());
     const StaticAuditReport report = AuditCompiledModel(*plant->model());
     EXPECT_TRUE(report.ok()) << report.Summary();
@@ -156,8 +156,8 @@ TEST(ModelAuditTest, StaticAuditPassesOnArenaAndCheckedInRobots) {
   {
     auto plant = MakePlant({.field_xml = arena,
                             .robot_xml = Runfile("SHOOTER_RIG_XML"),
-                            .start_x_m = 2.0,
-                            .start_y_m = 4.0},
+                            .start_x_m = 6.0,
+                            .start_y_m = 0.0},
                            ExampleShooterRigMotors());
     const StaticAuditReport report = AuditCompiledModel(*plant->model());
     EXPECT_TRUE(report.ok()) << report.Summary();
@@ -166,8 +166,8 @@ TEST(ModelAuditTest, StaticAuditPassesOnArenaAndCheckedInRobots) {
   {
     auto plant = MakePlant({.field_xml = arena,
                             .robot_xml = Runfile("RIG_XML"),
-                            .start_x_m = 2.0,
-                            .start_y_m = 4.0},
+                            .start_x_m = 6.0,
+                            .start_y_m = 0.0},
                            RigMotors());
     const StaticAuditReport report = AuditCompiledModel(*plant->model());
     EXPECT_TRUE(report.ok()) << report.Summary();

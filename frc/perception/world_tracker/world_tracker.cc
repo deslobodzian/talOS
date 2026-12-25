@@ -316,10 +316,8 @@ int WorldTracker::FindCameraIndex(std::uint32_t camera_id) const noexcept {
 bool WorldTracker::FieldAccepts(const Eigen::Vector3d& p_field) const noexcept {
   if (!p_field.allFinite()) return false;
   if (!has_field_bounds_) return true;
-  return p_field.x() >= -kFieldMarginM &&
-         p_field.x() <= field_length_m_ + kFieldMarginM &&
-         p_field.y() >= -kFieldMarginM &&
-         p_field.y() <= field_width_m_ + kFieldMarginM;
+  return std::abs(p_field.x()) <= 0.5 * field_length_m_ + kFieldMarginM &&
+         std::abs(p_field.y()) <= 0.5 * field_width_m_ + kFieldMarginM;
 }
 
 void WorldTracker::MarkVisionSeen(std::uint64_t now_ns) noexcept {

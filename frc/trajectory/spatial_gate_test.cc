@@ -450,12 +450,12 @@ TEST(SpatialGateTest, RedFlipTransformsGatesAndCorridorsForRotateAndMirror) {
     // Build reference path directly from manually flipped waypoints and gate.
     std::vector<SpatialWaypoint> ref_wps = wps;
     for (SpatialWaypoint& wp : ref_wps) {
-      FlipPointUnchecked(wp.x_m, wp.y_m, flip, field);
+      FlipPointUnchecked(wp.x_m, wp.y_m, flip);
       wp.yaw_rad = WrapAngle(FlipHeadingUnwrapped(wp.yaw_rad, flip));
     }
     SpatialGate ref_gate = gate;
-    FlipPointUnchecked(ref_gate.entry_x_m, ref_gate.entry_y_m, flip, field);
-    FlipPointUnchecked(ref_gate.exit_x_m, ref_gate.exit_y_m, flip, field);
+    FlipPointUnchecked(ref_gate.entry_x_m, ref_gate.entry_y_m, flip);
+    FlipPointUnchecked(ref_gate.exit_x_m, ref_gate.exit_y_m, flip);
     if (flip == AllianceFlip::kMirror) {
       std::swap(ref_gate.corridor_left_m, ref_gate.corridor_right_m);
     }
@@ -494,14 +494,14 @@ TEST(SpatialGateTest, RedFlipTransformsGatesAndCorridorsForRotateAndMirror) {
 }
 
 // REQ-DEV-14, REQ-CONTRACT-29
-// Guards: v1 `.path.json` files without `"gates"` load identically and do not
+// Guards: `.path.json` files without `"gates"` load identically and do not
 // gain a `"gates"` field on canonical serialization; specs with `"gates"`
 // round-trip losslessly; malformed gates fail closed.
 TEST(SpatialGateTest, JsonBackwardCompatibilityAndGateRoundTrip) {
-  const std::string v1_json =
+  const std::string gateless_json =
       "{\n"
-      "  \"version\": 1,\n"
-      "  \"name\": \"legacy_v1\",\n"
+      "  \"version\": 2,\n"
+      "  \"name\": \"gateless\",\n"
       "  \"sample_spacing_m\": 0.05,\n"
       "  \"default_corridor_m\": 0.35,\n"
       "  \"default_max_speed_mps\": 4,\n"
@@ -514,15 +514,16 @@ TEST(SpatialGateTest, JsonBackwardCompatibilityAndGateRoundTrip) {
       "  \"obstacles\": [],\n"
       "  \"events\": []\n"
       "}\n";
-  const SpatialPathSpecLoadResult v1_parsed =
-      ParseSpatialPathSpec(v1_json, "legacy_v1.path.json");
-  ASSERT_TRUE(v1_parsed) << v1_parsed.error;
-  EXPECT_TRUE(v1_parsed.spec.gates.empty());
-  const std::string v1_ser = SerializeSpatialPathSpec(v1_parsed.spec);
-  EXPECT_EQ(v1_ser, v1_json);
+  const SpatialPathSpecLoadResult gateless_parsed =
+      ParseSpatialPathSpec(gateless_json, "gateless.path.json");
+  ASSERT_TRUE(gateless_parsed) << gateless_parsed.error;
+  EXPECT_TRUE(gateless_parsed.spec.gates.empty());
+  const std::string gateless_ser =
+      SerializeSpatialPathSpec(gateless_parsed.spec);
+  EXPECT_EQ(gateless_ser, gateless_json);
 
   // Add a gate and verify lossless canonical round-trip + CapSpatialPathSpec.
-  SpatialPathSpec with_gate = v1_parsed.spec;
+  SpatialPathSpec with_gate = gateless_parsed.spec;
   with_gate.gates.push_back(SpatialGateSpec{
       .name = "lane_a",
       .entry_x_m = 2.0,
@@ -549,19 +550,19 @@ TEST(SpatialGateTest, JsonBackwardCompatibilityAndGateRoundTrip) {
 
   // Malformed gates fail closed.
   EXPECT_FALSE(ParseSpatialPathSpec(
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":3,"y_m":0,"yaw_rad":0}],
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":3,"y_m":0,"yaw_rad":0}],
           "gates":[{"entry_x_m":1,"entry_y_m":0,"exit_x_m":2,"exit_y_m":0,
                     "corridor_left_m":0.2,"corridor_right_m":0.2,
                     "allowed_headings_rad":[]}]})",
       "empty_headings"));
   EXPECT_FALSE(ParseSpatialPathSpec(
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":3,"y_m":0,"yaw_rad":0}],
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":3,"y_m":0,"yaw_rad":0}],
           "gates":[{"entry_x_m":1,"entry_y_m":0,"exit_x_m":1,"exit_y_m":0,
                     "corridor_left_m":0.2,"corridor_right_m":0.2,
                     "allowed_headings_rad":[0]}]})",
       "coincident_endpoints"));
   EXPECT_FALSE(ParseSpatialPathSpec(
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":3,"y_m":0,"yaw_rad":0}],
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":3,"y_m":0,"yaw_rad":0}],
           "gates":[{"entry_x_m":1,"entry_y_m":0,"exit_x_m":2,"exit_y_m":0,
                     "corridor_left_m":0.2,"corridor_right_m":0.2,
                     "allowed_headings_rad":[0],"heading_tolerance_rad":4.0}]})",

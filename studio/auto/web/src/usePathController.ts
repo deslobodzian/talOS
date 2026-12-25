@@ -4,6 +4,7 @@
 
 import {useCallback, useMemo, useRef, useState} from 'react';
 import type {AutoApiClient} from './api_client';
+import {clampToField} from './field_math';
 import {
   createStarterPathSpec,
   insertEventSorted,
@@ -660,21 +661,21 @@ export function usePathController(params: UsePathControllerParams) {
             x_m: 0.5 * (wps[0].x_m + wps[wps.length - 1].x_m),
             y_m: 0.5 * (wps[0].y_m + wps[wps.length - 1].y_m),
           }
-        : {x_m: field.length_m * 0.5, y_m: field.width_m * 0.5};
-    const entryX = Math.max(
-      GATE_FIELD_EDGE_MARGIN_M,
-      Math.min(
-        field.length_m - GATE_FIELD_EDGE_MARGIN_M - DEFAULT_GATE_HALF_SPAN_M * 2,
-        midWp.x_m - DEFAULT_GATE_HALF_SPAN_M,
+        : {x_m: 0, y_m: 0};
+    // Entered from the Blue side: Blue drives toward -X.
+    const maxX = field.length_m / 2 - GATE_FIELD_EDGE_MARGIN_M;
+    const entryX = Math.min(
+      maxX,
+      Math.max(
+        -maxX + DEFAULT_GATE_HALF_SPAN_M * 2,
+        midWp.x_m + DEFAULT_GATE_HALF_SPAN_M,
       ),
     );
-    const exitX = Math.min(
-      field.length_m - GATE_FIELD_EDGE_MARGIN_M,
-      entryX + DEFAULT_GATE_HALF_SPAN_M * 2,
-    );
-    const y = Math.max(
+    const exitX = Math.max(-maxX, entryX - DEFAULT_GATE_HALF_SPAN_M * 2);
+    const y = clampToField(
+      midWp.y_m,
+      field.width_m,
       GATE_FIELD_EDGE_MARGIN_M,
-      Math.min(field.width_m - GATE_FIELD_EDGE_MARGIN_M, midWp.y_m),
     );
     const newGate: SpatialGate = {
       name: `gate_${nextIdx + 1}`,

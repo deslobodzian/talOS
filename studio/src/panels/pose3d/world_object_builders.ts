@@ -1,6 +1,6 @@
 // Disposable Three.js builders, Canvas2D Track ID badge pooling, and shared
 // visual constants for `/world/state` tracked objects in Z-up field
-// coordinates (+X downfield, +Y left, +Z up).
+// coordinates (+X toward the Blue wall, +Y left, +Z up).
 //
 // Zero CDN / zero external font dependencies: Track ID badges are rendered
 // locally via Canvas2D onto `THREE.CanvasTexture` sprites (with a 1x1

@@ -108,19 +108,20 @@ TEST(MujocoGatewayFields, LoadsFieldModelDefaultFieldAndCustomGameRules) {
 }
 
 // REQ-DEV-37, REQ-DEV-40: when [simulation.start_pose] is set and the compiled
-// world has world-body site `field_centre` with positive x and y, Configure
-// enforces 0 <= x_m <= 2*pos[0] and 0 <= y_m <= 2*pos[1]; --start-pose
+// world has the box site `field_centre` at the origin, Configure enforces
+// |x_m| <= size[0] and |y_m| <= size[1]; --start-pose
 // (options without config start_pose) and worlds without field_centre impose
 // no box.
 TEST(MujocoGatewayFields, ChecksConfigStartPoseAgainstCompiledFieldCentre) {
   InstallMujocoProcessHandlers();
-  // Edges of arena.xml (field_centre = (8, 4, 0) -> [0, 16] x [0, 8]) pass.
+  // Edges of arena.xml (field_centre half-extents 8 x 4 -> [-8, 8] x [-4, 4])
+  // pass.
   for (const auto& [name, pose] : {
-           std::pair{"origin",
-                     "[simulation.start_pose]\nx_m = 0.0\ny_m = 0.0\n"
+           std::pair{"near_corner",
+                     "[simulation.start_pose]\nx_m = -8.0\ny_m = -4.0\n"
                      "yaw_rad = 0.0\n"},
            std::pair{"far_corner",
-                     "[simulation.start_pose]\nx_m = 16.0\ny_m = 8.0\n"
+                     "[simulation.start_pose]\nx_m = 8.0\ny_m = 4.0\n"
                      "yaw_rad = 1.5\n"},
        }) {
     SCOPED_TRACE(name);
@@ -135,19 +136,19 @@ TEST(MujocoGatewayFields, ChecksConfigStartPoseAgainstCompiledFieldCentre) {
   // x_m/y_m.
   for (const auto& [name, pose, key] : {
            std::tuple{"x_low",
-                      "[simulation.start_pose]\nx_m = -0.01\ny_m = 4.0\n"
+                      "[simulation.start_pose]\nx_m = -8.01\ny_m = 0.0\n"
                       "yaw_rad = 0.0\n",
                       "[simulation.start_pose] x_m"},
            std::tuple{"x_high",
-                      "[simulation.start_pose]\nx_m = 16.01\ny_m = 4.0\n"
+                      "[simulation.start_pose]\nx_m = 8.01\ny_m = 0.0\n"
                       "yaw_rad = 0.0\n",
                       "[simulation.start_pose] x_m"},
            std::tuple{"y_low",
-                      "[simulation.start_pose]\nx_m = 8.0\ny_m = -0.01\n"
+                      "[simulation.start_pose]\nx_m = 0.0\ny_m = -4.01\n"
                       "yaw_rad = 0.0\n",
                       "[simulation.start_pose] y_m"},
            std::tuple{"y_high",
-                      "[simulation.start_pose]\nx_m = 8.0\ny_m = 8.01\n"
+                      "[simulation.start_pose]\nx_m = 0.0\ny_m = 4.01\n"
                       "yaw_rad = 0.0\n",
                       "[simulation.start_pose] y_m"},
        }) {

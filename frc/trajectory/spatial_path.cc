@@ -718,7 +718,7 @@ SpatialPath SpatialPath::flipped(AllianceFlip flip,
 
   std::vector<SpatialSample> out_samples = samples_;
   for (SpatialSample& s : out_samples) {
-    FlipPointUnchecked(s.x_m, s.y_m, flip, field);
+    FlipPointUnchecked(s.x_m, s.y_m, flip);
     s.heading_rad = FlipHeadingUnwrapped(s.heading_rad, flip);
     s.tangent_rad = WrapAngle(FlipHeadingUnwrapped(s.tangent_rad, flip));
     if (flip == AllianceFlip::kMirror) {
@@ -730,13 +730,13 @@ SpatialPath SpatialPath::flipped(AllianceFlip flip,
 
   std::vector<SpatialObstacle> out_obstacles = obstacles_;
   for (SpatialObstacle& obs : out_obstacles) {
-    FlipPointUnchecked(obs.x_m, obs.y_m, flip, field);
+    FlipPointUnchecked(obs.x_m, obs.y_m, flip);
   }
 
   std::vector<SpatialGate> out_gates = gates_;
   for (SpatialGate& gate : out_gates) {
-    FlipPointUnchecked(gate.entry_x_m, gate.entry_y_m, flip, field);
-    FlipPointUnchecked(gate.exit_x_m, gate.exit_y_m, flip, field);
+    FlipPointUnchecked(gate.entry_x_m, gate.entry_y_m, flip);
+    FlipPointUnchecked(gate.exit_x_m, gate.exit_y_m, flip);
     if (flip == AllianceFlip::kMirror) {
       std::swap(gate.corridor_left_m, gate.corridor_right_m);
     }

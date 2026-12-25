@@ -317,7 +317,7 @@ TEST(WorldPerceptionIntegration,
   const double pitch_rad = kPitchTiltDeg * kDegToRad;
   const double yaw_rad = 0.15;
 
-  // Targets in blue-origin field frame:
+  // Targets in the field frame:
   // 1. Moving GamePiece (floor plane via cam_left only, +0.8 m/s in +Y)
   // 2. RobotBlue (monocular depth via cam_right only)
   // 3. RobotRed (floor plane via cam_right only)

@@ -34,11 +34,11 @@ releases its drive lane cleanly (README.md, "Rules (both backends)").
 A state rejected as implausible invalidates the estimate until the next
 usable one.
 
-The configured initial_* pose is the startup seed in the blue-origin field
-frame. It is trusted (localized) only once a fresh, attached, disabled Driver
+The configured initial_* pose is the blue alliance's startup seed, in the field
+frame (WPILib 2027: origin at the field centre, +X toward the blue wall). It is trusted (localized) only once a fresh, attached, disabled Driver
 Station view reports a known alliance; on red the seed is the field-flipped
 pose (the rotation by pi about the field centre that autonomous applies to its
-blue-origin targets). While the robot has not been enabled and cameras have
+blue targets). While the robot has not been enabled and cameras have
 not confirmed a pose, an alliance change re-seeds. The first enabled view
 fixes the decision; an enabled-first restart never trusts the seed.
 
@@ -791,11 +791,9 @@ class PoseEstimator:
         x_m, y_m, yaw_rad = self.seed_pose
         if self.seed_flip and self.seed_alliance == talos.Alliance.RED:
             if self.alliance_flip == "mirror":
-                x_m, yaw_rad = self.field_length_m - x_m, math.pi - yaw_rad
+                x_m, yaw_rad = -x_m, math.pi - yaw_rad
             else:
-                x_m, y_m, yaw_rad = (
-                    self.field_length_m - x_m, self.field_width_m - y_m,
-                    yaw_rad + math.pi)
+                x_m, y_m, yaw_rad = -x_m, -y_m, yaw_rad + math.pi
         anchor = (self.backend.initial_pose if self.seed_anchor is None
                   else self.seed_anchor)
         pose = Pose2d(x_m, y_m, Rotation2d(yaw_rad)).transformBy(
@@ -923,8 +921,8 @@ class PoseEstimator:
                 or min(o.x_std_m, o.y_std_m) < MIN_OBSERVATION_STD_M
                 or o.yaw_std_rad < MIN_OBSERVATION_STD_RAD
                 or self.first_ns is None
-                or not 0.0 <= o.pose_x_m <= self.field_length_m
-                or not 0.0 <= o.pose_y_m <= self.field_width_m
+                or abs(o.pose_x_m) > 0.5 * self.field_length_m
+                or abs(o.pose_y_m) > 0.5 * self.field_width_m
                 or o.sample_time_ns < self.first_ns):
             return False
         latest_s, time_s = self.latest_ns / _NS, o.sample_time_ns / _NS

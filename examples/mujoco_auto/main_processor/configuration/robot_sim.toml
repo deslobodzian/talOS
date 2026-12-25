@@ -7,11 +7,11 @@ simulation_only = true
 sim_gateway = "//talOS/simulation/mujoco/arena:sim_gateway"
 
 # Default Blue start pose clear of the arena bin and staged pieces, aligned to
-# approach the blue shooting pose at (1.907, 5.302, 2.705).
+# approach the blue shooting pose at (6.093, -1.302, -0.4366).
 [simulation.start_pose]
-x_m = 3.4
-y_m = 5.3
-yaw_rad = 2.705
+x_m = 4.6
+y_m = -1.3
+yaw_rad = -0.4366
 
 [simulation.mujoco]
 robot_model = "mujoco/robot.xml"

@@ -25,7 +25,7 @@ Schemas live in [world.fbs](../../../talOS/msgs/world.fbs) (`//talOS/msgs:world`
 
 ## Coordinate Frames
 
-- **Field frame**: blue-origin, `+X` downfield, `+Y` left, `+Z` up.
+- **Field frame**: origin at the field centre, `+X` toward the blue wall, `+Y` left, `+Z` up.
 - **Robot body frame**: `+X` forward, `+Y` left, `+Z` up; intrinsic `Z-Y'-X''`
   (`yaw_rad`, `pitch_rad`, `roll_rad`).
 - **Camera optical frame**: `+X` forward (optical axis), `+Y` left, `+Z` up.

@@ -16,6 +16,7 @@ import {
   buildPlacedGate,
   buildPlacedZone,
 } from '../web/src/components/canvas_drag';
+import {drawFieldBackground} from '../web/src/components/canvas_field';
 import {drawFieldScene} from '../web/src/components/canvas_draw';
 import type {CanvasPalette} from '../web/src/components/canvas_field';
 import {
@@ -329,7 +330,7 @@ test('HttpAutoClient.rollout posts full RolloutRequest to /api/rollout and forwa
 // REQ-DEV-51, REQ-DEV-57
 test('variable corridor ribbon respects asymmetric per-sample walls and falls back to waypoint/zone corridors', () => {
   const baseSpec: SpatialPathSpec = {
-    version: 1,
+    version: 2,
     name: 'corridor_test',
     sample_spacing_m: 0.1,
     default_corridor_m: 0.6,
@@ -454,7 +455,6 @@ test('gate alliance mirror transform, canvas hit-testing, and gate/zone drag hel
   const mirrored = transformGateForAlliance(
     asymmetricGate,
     'red',
-    MOCK_FIELD,
     'mirror',
   );
   assert.equal(mirrored.corridor_left_m, 0.35);
@@ -465,7 +465,6 @@ test('gate alliance mirror transform, canvas hit-testing, and gate/zone drag hel
   const gateGeom = computeGateLaneGeometry(
     asymmetricGate,
     'blue',
-    MOCK_FIELD,
     'rotate',
   )!;
   const entryPx = fieldToCanvas(gateGeom.entry.x_m, gateGeom.entry.y_m, proj);
@@ -478,7 +477,6 @@ test('gate alliance mirror transform, canvas hit-testing, and gate/zone drag hel
     evaluation,
     alliance: 'blue',
     flip: 'rotate',
-    field: MOCK_FIELD,
     selection: {kind: 'gate', index: 0},
     isViewerMode: false,
   });
@@ -498,7 +496,6 @@ test('gate alliance mirror transform, canvas hit-testing, and gate/zone drag hel
     evaluation,
     alliance: 'blue',
     flip: 'rotate',
-    field: MOCK_FIELD,
     selection: null,
     isViewerMode: false,
   });
@@ -561,20 +558,20 @@ test('gate alliance mirror transform, canvas hit-testing, and gate/zone drag hel
 // REQ-DEV-51, REQ-DEV-57
 test('drawFieldScene renders dashed ideal centerline, solid rollout, red bumper collision, keep-outs, and gates cleanly', () => {
   const project = createMockProject();
-  // Route path straight across north_barrier (x=8.25, y=7.45) to trigger wall collision.
+  // Route path straight across north_barrier (x=0, y=3.35) to trigger wall collision.
   const collidingSpec: SpatialPathSpec = {
     ...structuredClone(project.paths[0].spec),
     waypoints: [
-      {x_m: 6.5, y_m: 7.45, heading_rad: 0, stop: true},
-      {x_m: 10.0, y_m: 7.45, heading_rad: 0, stop: true},
+      {x_m: -1.75, y_m: 3.35, heading_rad: 0, stop: true},
+      {x_m: 1.75, y_m: 3.35, heading_rad: 0, stop: true},
     ],
     gates: [
       {
         name: 'north_gate',
-        entry_x_m: 7.0,
-        entry_y_m: 7.45,
-        exit_x_m: 9.0,
-        exit_y_m: 7.45,
+        entry_x_m: -1.25,
+        entry_y_m: 3.35,
+        exit_x_m: 0.75,
+        exit_y_m: 3.35,
         corridor_left_m: 0.15,
         corridor_right_m: 0.3,
         allowed_headings_rad: [0, Math.PI],
@@ -637,6 +634,61 @@ test('drawFieldScene renders dashed ideal centerline, solid rollout, red bumper 
   assert.ok(rec.texts.some(t => /^Hits by \d+\.\d cm$/.test(t)));
   assert.ok(rec.texts.includes('North barrier'));
   assert.ok(rec.texts.some(t => t.includes('north_gate')));
+});
+
+// REQ-DEV-51: the field frame has Blue at +X, drawn on the right for either
+// alliance; the season images show Blue on the left, so they are drawn turned
+// half way round the field centre.
+test('the field background puts Blue at +X and turns the season image to match', () => {
+  const [width, height, marginM] = [900, 480, 0.5];
+  const proj = computeFieldProjection(width, height, MOCK_FIELD);
+  for (const alliance of ['blue', 'red'] as const) {
+    const calls: {name: string; args: number[]; fillStyle: unknown}[] = [];
+    const ctx = new Proxy(makeRecordingCanvasContext().ctx, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (typeof value !== 'function' && key !== 'drawImage') return value;
+        return (...args: unknown[]) => {
+          calls.push({
+            name: String(key),
+            args: args.filter((a): a is number => typeof a === 'number'),
+            fillStyle: target.fillStyle,
+          });
+          if (typeof value !== 'function') return undefined;
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+      set: (target, key, value) => Reflect.set(target, key, value),
+    });
+    drawFieldBackground({
+      ctx,
+      width,
+      height,
+      proj,
+      pal: TEST_PALETTE,
+      field: MOCK_FIELD,
+      gridSnapM: 0,
+      alliance,
+      flip: 'rotate',
+      fieldImage: {complete: true, naturalWidth: 1} as HTMLImageElement,
+      fieldImageMarginM: marginM,
+      theme: 'dark',
+    });
+
+    const image = calls.findIndex(c => c.name === 'drawImage');
+    assert.ok(image >= 2);
+    assert.deepEqual(calls[image - 2].args, [width / 2, height / 2]);
+    assert.equal(calls[image - 1].name, 'rotate');
+    assert.equal(calls[image - 1].args[0], Math.PI);
+    const w = (MOCK_FIELD.length_m + 2 * marginM) * proj.scale;
+    const h = (MOCK_FIELD.width_m + 2 * marginM) * proj.scale;
+    assert.deepEqual(calls[image].args, [-w / 2, -h / 2, w, h]);
+
+    const wallX = (color: string) =>
+      calls.find(c => c.name === 'fillRect' && c.fillStyle === color)!.args[0];
+    assert.ok(wallX(TEST_PALETTE.allianceBlue) > width / 2);
+    assert.ok(wallX(TEST_PALETTE.allianceRed) < width / 2);
+  }
 });
 
 // REQ-DEV-57

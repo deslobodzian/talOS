@@ -77,8 +77,8 @@ constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
 <actuator><motor name="flywheel" joint="flywheel_joint"/></actuator>
 </mujoco>)";
 
-constexpr double kGoalX = 4.6;
-constexpr double kGoalY = 4.0;
+constexpr double kGoalX = 3.4;
+constexpr double kGoalY = 0.0;
 constexpr std::size_t kArenaPieces = 16;
 
 std::string FieldXml() {
@@ -257,10 +257,10 @@ TEST(MujocoGatewayPieces, MessageIsTheModelsBodiesAndTheGamesPlay) {
       ASSERT_EQ(pieces.x_m()->Get(i_k), static_cast<float>(at[0])) << k;
       ASSERT_EQ(pieces.y_m()->Get(i_k), static_cast<float>(at[1])) << k;
       ASSERT_EQ(pieces.z_m()->Get(i_k), static_cast<float>(at[2])) << k;
-      // ArenaRules parks held and reserve pieces at y <= -2.0 m; every piece
-      // on the field (y >= 0) is in play.
+      // ArenaRules parks held and reserve pieces at y >= 6.0 m; every piece
+      // on the field (y <= 4) is in play.
       const bool piece_in_play = pieces.in_play()->Get(i_k);
-      EXPECT_EQ(piece_in_play, at[1] > -1.0) << "piece " << k;
+      EXPECT_EQ(piece_in_play, at[1] < 5.0) << "piece " << k;
       if (was_in_play[k] && !piece_in_play) transitioned_out_of_play = true;
       if (piece_in_play) was_in_play[k] = true;
       in_play += piece_in_play ? 1 : 0;

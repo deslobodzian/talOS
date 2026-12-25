@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "talOS/hardware/sim_plant.h"
+#include "talOS/simulation/mujoco/static_scene.h"
 #include "talOS/simulation/mujoco/world_rules.h"
 #include "talOS/simulation/schedules.h"
 
@@ -105,40 +106,6 @@ struct WheelContactSample {
   float slip_mps{0.0F};
 };
 
-// Static primitive geom extracted from the compiled field model for
-// sim_scene.json export (REQ-DEV-56).
-struct SceneGeom {
-  enum class Kind { kBox, kCylinder, kSphere, kCapsule };
-  std::string name;
-  Kind kind{Kind::kBox};
-  std::array<double, 3> pos_m{};
-  std::array<double, 4> quat_wxyz{1.0, 0.0, 0.0, 0.0};
-  std::array<double, 3> size_m{};
-  std::array<double, 4> rgba{0.5, 0.5, 0.5, 1.0};
-};
-
-struct SceneModule {
-  std::string name;
-  std::array<double, 3> pos_m{};
-};
-
-struct SceneRobot {
-  std::array<double, 3> frame_m{};
-  std::array<double, 3> bumper_m{};
-  double bumper_z_m{0.0};
-  double wheel_radius_m{0.0508};
-  double wheel_width_m{0.038};
-  std::vector<SceneModule> modules;
-};
-
-struct StaticScene {
-  double field_length_m{16.0};
-  double field_width_m{8.0};
-  bool has_field_dimensions{false};
-  std::vector<SceneGeom> field_geoms;
-  std::optional<SceneRobot> robot;
-};
-
 class MujocoPlant final : public hardware::sim::ExternalPlant {
  public:
   struct ModelDeleter {
@@ -220,6 +187,13 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   bool IsRayClearIgnoringBody(const double origin[3], const double target[3],
                               int ego_ignore_body_id, int target_ignore_body_id,
                               double backing_clearance_m = 0.02) const;
+  // The compiled world's floor, from its world-body site `field_centre`: a box
+  // at the origin whose half sizes are half the field's length and width.
+  // nullopt without that site. Throws std::invalid_argument when the site is
+  // not such a box, as in a model drawn from a field corner, whose every pose
+  // would be off by half a field.
+  std::optional<FieldFloor> field_floor() const;
+
   // Static field obstacles (`contype & 1`) and robot anchors for sim_scene.json
   // (REQ-DEV-56).
   StaticScene ExtractStaticScene() const;

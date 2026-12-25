@@ -1,8 +1,8 @@
 #pragma once
 
 // Position-based (arc-length s) holonomic spatial paths (README.md).
-// Field frame: x downfield, y left, headings CCW+ in radians, all SI.
-// Construction (FromWaypoints, FromSpec, FromTrajectory, ParseSpatialPath,
+// Field frame: x toward the Blue wall, y left, headings CCW+ in radians, all
+// SI. Construction (FromWaypoints, FromSpec, FromTrajectory, ParseSpatialPath,
 // ParseSpatialPathSpec, LoadSpatialPathFile, flipped) allocates and belongs in
 // a node's constructor or mode transition; per-tick calls (sample, project,
 // SpatialEventCursor::advance) are bounded O(1) and allocate nothing.
@@ -25,7 +25,10 @@
 namespace frc::trajectory {
 
 // Supported `.path.json` schema version.
-inline constexpr int kSpatialPathSchemaVersion = 1;
+// Version 2 is version 1 in WPILib's centre-origin field frame (+X toward the
+// Blue wall). Version 1 drew from the Blue corner and is
+// refused: read as version 2 it would drive half a field away.
+inline constexpr int kSpatialPathSchemaVersion = 2;
 
 // Minimum arc-length sample spacing (m): 5 mm bounds SpatialPath::project()'s
 // default 2.0 m local window to at most 400 segments, enforcing true O(1)

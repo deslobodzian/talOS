@@ -61,7 +61,7 @@ void WriteTextFile(const fs::path& path, std::string_view text) {
 
 std::string MakeSpatialPathJson() {
   return R"json({
-  "version": 1,
+  "version": 2,
   "name": "score_path",
   "sample_spacing_m": 0.05,
   "default_corridor_m": 0.25,
@@ -360,6 +360,10 @@ name = "path_bot"
 period_us = 10000
 command_timeout_us = 100000
 
+[field]
+length_m = 16.0
+width_m = 8.0
+
 [subsystems.autonomous]
 node = "//frc/autonomous:node"
 routines = ["full_auto"]
@@ -409,8 +413,9 @@ steps = [
   EXPECT_EQ(*r.steps[1].target_name, "split_traj");
   EXPECT_NE(r.steps[1].label.find("split 1"), std::string::npos);
   ASSERT_TRUE(r.steps[1].target_pose.has_value());
-  EXPECT_NEAR(r.steps[1].target_pose->x_m, 5.0, kPoseEpsM);
-  EXPECT_NEAR(r.steps[1].target_pose->y_m, 2.5, kPoseEpsM);
+  // Choreo's (5.0, 2.5) from the Blue corner, turned about the 16 x 8 m field.
+  EXPECT_NEAR(r.steps[1].target_pose->x_m, 3.0, kPoseEpsM);
+  EXPECT_NEAR(r.steps[1].target_pose->y_m, 1.5, kPoseEpsM);
   ASSERT_TRUE(r.steps[1].estimated_duration_s.has_value());
   EXPECT_NEAR(*r.steps[1].estimated_duration_s, 2.0, kTimeEpsS);
 
@@ -452,8 +457,8 @@ steps = [
     }
     if (wp.kind == "goal") {
       ++goal_count;
-      EXPECT_NEAR(wp.x_m, 5.0, kPoseEpsM);
-      EXPECT_NEAR(wp.y_m, 2.5, kPoseEpsM);
+      EXPECT_NEAR(wp.x_m, 3.0, kPoseEpsM);
+      EXPECT_NEAR(wp.y_m, 1.5, kPoseEpsM);
     }
   }
   EXPECT_TRUE(saw_spatial_event);
@@ -464,8 +469,8 @@ steps = [
   ASSERT_FALSE(r.trajectory.empty());
   EXPECT_LE(r.trajectory.size(), kMaxAutoTrajectoryPoints);
   EXPECT_NEAR(r.trajectory.front().x_m, 2.0, kPoseEpsM);
-  EXPECT_NEAR(r.trajectory.back().x_m, 5.0, kPoseEpsM);
-  EXPECT_NEAR(r.trajectory.back().y_m, 2.5, kPoseEpsM);
+  EXPECT_NEAR(r.trajectory.back().x_m, 3.0, kPoseEpsM);
+  EXPECT_NEAR(r.trajectory.back().y_m, 1.5, kPoseEpsM);
 }
 
 // REQ-SAFE-49: Long multi-segment routines stay strictly within the 200-point

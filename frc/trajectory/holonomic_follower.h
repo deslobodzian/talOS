@@ -51,7 +51,7 @@ struct ChassisSpeeds {
 };
 
 enum class SpeedsFrame {
-  kField,  // x downfield, y left (the trajectory's frame)
+  kField,  // x toward the Blue wall, y left (the trajectory's frame)
   kRobot,  // x forward, y left of the measured heading (drivetrain targets)
 };
 

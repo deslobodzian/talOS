@@ -182,8 +182,8 @@ TEST(ArenaRulesTest, ScoresDownwardCrossingParksAndReturnsWithoutAllocation) {
                         .schedule_us = kSecondUs});
 
   // Upward pass inside blue_goal does not score.
-  d->qpos[q0 + 0] = 4.6;
-  d->qpos[q0 + 1] = 4.0;
+  d->qpos[q0 + 0] = 3.4;
+  d->qpos[q0 + 1] = 0.0;
   d->qpos[q0 + 2] = 1.36;
   d->qvel[v0 + 0] = 0.0;
   d->qvel[v0 + 1] = 0.0;
@@ -195,8 +195,8 @@ TEST(ArenaRulesTest, ScoresDownwardCrossingParksAndReturnsWithoutAllocation) {
   EXPECT_TRUE(rules->InPlay(p0));
 
   // Downward pass scores and parks piece_00 out of play; probe allocations.
-  d->qpos[q0 + 0] = 4.6;
-  d->qpos[q0 + 1] = 4.0;
+  d->qpos[q0 + 0] = 3.4;
+  d->qpos[q0 + 1] = 0.0;
   d->qpos[q0 + 2] = 1.37;
   d->qvel[v0 + 0] = 0.0;
   d->qvel[v0 + 1] = 0.0;
@@ -220,7 +220,7 @@ TEST(ArenaRulesTest, ScoresDownwardCrossingParksAndReturnsWithoutAllocation) {
   EXPECT_EQ(match.blue_points_count(), 1u);
   EXPECT_EQ(match.pieces_in_play_count(), 7u);
   EXPECT_FALSE(rules->InPlay(p0));
-  EXPECT_LT(d->qpos[q0 + 1], -2.0);
+  EXPECT_GT(d->qpos[q0 + 1], 6.0);
 
   // Still parked one step before return delay (0.5 s); returned on the next.
   constexpr double kReturnDelayS = 0.5;
@@ -233,17 +233,17 @@ TEST(ArenaRulesTest, ScoresDownwardCrossingParksAndReturnsWithoutAllocation) {
   EXPECT_TRUE(rules->InPlay(p0));
   rules->Report(match);
   EXPECT_EQ(match.pieces_in_play_count(), 8u);
-  EXPECT_NEAR(d->qpos[q0 + 0], 5.35, 1e-6);
-  EXPECT_NEAR(d->qpos[q0 + 1], 4.0, 1e-6);
-  EXPECT_GT(d->qvel[v0 + 0], 2.5);
+  EXPECT_NEAR(d->qpos[q0 + 0], 2.65, 1e-6);
+  EXPECT_NEAR(d->qpos[q0 + 1], 0.0, 1e-6);
+  EXPECT_LT(d->qvel[v0 + 0], -2.5);
 }
 
 // REQ-DEV-40, REQ-DEV-43, REQ-DEV-51: preflight negative and positive goal
 // controls ensure scoring predicates are neither vacuous nor overly strict.
 TEST(ArenaRulesTest, PreflightNegativeAndPositiveGoalControls) {
   InstallMujocoProcessHandlers();
-  constexpr double kGoalCenterXM = 4.6;
-  constexpr double kGoalCenterYM = 4.0;
+  constexpr double kGoalCenterXM = 3.4;
+  constexpr double kGoalCenterYM = 0.0;
   constexpr double kGoalCenterZM = 1.36;
   constexpr double kGoalRadiusM = 0.45;
   constexpr double kGoalHalfHeightM = 0.08;

@@ -458,7 +458,6 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       evaluation,
       alliance,
       flip,
-      field,
       selection,
       isViewerMode,
     });
@@ -651,7 +650,6 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         wp.x_m,
         wp.y_m,
         alliance,
-        field,
         flip,
       );
       const dx = (displayPt.x_m - wpDisplay.x_m) * drag.sign;
@@ -677,7 +675,6 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         wp.x_m,
         wp.y_m,
         alliance,
-        field,
         flip,
       );
       const displayAngle = snapAngleRad(
@@ -872,7 +869,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         <div className="field-hud" aria-hidden="true">
           <span>
             {alliance === 'blue'
-              ? 'Blue origin'
+              ? 'Blue path · origin at centre'
               : `Red ${flip === 'mirror' ? 'mirror' : 'rotate 180°'} (stored Blue)`}
           </span>
           <span>

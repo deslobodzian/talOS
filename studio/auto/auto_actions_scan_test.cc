@@ -99,7 +99,7 @@ fs::path CreateRobotWorkspace(const std::string& tag,
 
   WriteTextFile(cfg / "trajectories" / "leg_a.path.json",
                 "{\n"
-                "  \"version\": 1,\n"
+                "  \"version\": 2,\n"
                 "  \"name\": \"leg_a\",\n"
                 "  \"sample_spacing_m\": 0.1,\n"
                 "  \"default_corridor_m\": 0.35,\n"

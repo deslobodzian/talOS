@@ -24,7 +24,7 @@ constexpr double kTightEps = 1e-12;
 // REQ-DEV-51: Field keep-outs parser loads axis-aligned bounds boxes, oriented
 // center boxes (with default and explicit yaw_rad), convex polygons, concave
 // polygons (both CCW and CW winding), integer coordinates, and empty files.
-TEST(FieldKeepoutsTest, ParsesBoxesAndPolygonsInBlueOriginFrame) {
+TEST(FieldKeepoutsTest, ParsesBoxesAndPolygonsInTheFieldFrame) {
   EXPECT_TRUE(ParseFieldKeepoutsString("", "empty.toml").empty());
   EXPECT_TRUE(
       ParseFieldKeepoutsString("keepout = []\n", "empty_arr.toml").empty());

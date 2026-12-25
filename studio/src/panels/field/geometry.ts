@@ -1,13 +1,13 @@
 // Pure field geometry and viewport math for the field panel. No React, no DOM:
 // every function here maps numbers to numbers so it can be unit-tested without
-// a browser. The SVG user space has the field origin at bottom-left, +X
-// pointing right and +Y pointing up; SVG y grows downward, so `toPy` flips.
+// a browser. SVG user (0, 0) is the field frame's origin, the field centre
+// (WPILib 2027), with +X (toward the Blue wall) pointing right and +Y pointing
+// up; SVG y grows downward, so `toPy` negates.
 //
 // The field's size is the robot config's [field] (REQ-DEV-51), carried in
 // the session manifest; there is no default, since any default would be some
-// game's field. With a field, the flip puts its far edge (y = width_m) at
-// SVG y 0, so the field fills [0, length] x [0, width] in user units. With
-// none, the flip is about y = 0 and the view fits the data shown.
+// game's field. With a field, it fills half its size either side of (0, 0).
+// With none, the view fits the data shown.
 
 import type {FieldSize} from '../../data/manifest';
 
@@ -34,8 +34,7 @@ export function fieldPx(field: FieldSize|null): {width: number; height: number}|
 }
 
 export const toPx = (x: number) => x * PX_PER_M;
-export const toPy = (y: number, field: FieldSize|null) =>
-    (field ? field.width_m * PX_PER_M : 0) - y * PX_PER_M;
+export const toPy = (y: number) => 0 - y * PX_PER_M;
 
 export const clamp = (v: number, lo: number, hi: number) =>
     Math.min(hi, Math.max(lo, v));
@@ -66,14 +65,14 @@ export function stalenessFade(sampleTimeNs: number|string,
 // The whole view: with a field, the field plus margin for the axis labels;
 // with none, the box around `data` (the poses and trails shown), at least
 // MIN_DATA_SPAN_M on a side, plus the same margin. With no data either it is
-// that square with the origin at its lower-left corner.
+// that square with the origin at its lower-left corner (there is no centre).
 export function wholeFieldViewport(field: FieldSize|null,
                                    data: readonly PointM[] = []): Viewport {
   const size = fieldPx(field);
   if (size) {
     return {
-      x: -FIELD_MARGIN_PX,
-      y: -FIELD_MARGIN_PX,
+      x: -size.width / 2 - FIELD_MARGIN_PX,
+      y: -size.height / 2 - FIELD_MARGIN_PX,
       width: size.width + 2 * FIELD_MARGIN_PX,
       height: size.height + 2 * FIELD_MARGIN_PX
     };
@@ -97,7 +96,7 @@ export function wholeFieldViewport(field: FieldSize|null,
   [minY, maxY] = grow(minY, maxY);
   return {
     x: toPx(minX) - FIELD_MARGIN_PX,
-    y: toPy(maxY, null) - FIELD_MARGIN_PX,
+    y: toPy(maxY) - FIELD_MARGIN_PX,
     width: (maxX - minX) * PX_PER_M + 2 * FIELD_MARGIN_PX,
     height: (maxY - minY) * PX_PER_M + 2 * FIELD_MARGIN_PX
   };
@@ -111,10 +110,10 @@ export function followViewport(robot: PointM, field: FieldSize|null,
                                windowMeters = 4): Viewport {
   const half = (windowMeters * PX_PER_M) / 2;
   const size = fieldPx(field);
-  let cx = toPx(robot.x), cy = toPy(robot.y, field);
+  let cx = toPx(robot.x), cy = toPy(robot.y);
   if (size) {
     const fit = (c: number, extent: number) =>
-        extent < 2 * half ? extent / 2 : clamp(c, half, extent - half);
+        extent < 2 * half ? 0 : clamp(c, half - extent / 2, extent / 2 - half);
     cx = fit(cx, size.width);
     cy = fit(cy, size.height);
   }

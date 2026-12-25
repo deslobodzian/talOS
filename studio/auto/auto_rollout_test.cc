@@ -69,7 +69,7 @@ void WriteKeepoutsWorkspace(const fs::path& root,
 json MakeLineSpec(double x0_m, double y0_m, double x1_m, double y1_m,
                   double heading_rad = 0.0, double sample_spacing_m = 0.05) {
   return {
-      {"version", 1},
+      {"version", 2},
       {"name", "line_test"},
       {"sample_spacing_m", sample_spacing_m},
       {"default_corridor_m", 0.35},
@@ -100,23 +100,23 @@ TEST(AutoRolloutTest, ProjectExposesFieldKeepoutsAndAutoDriveLimits) {
       "[[keepout]]\n"
       "name = \"west_barrier\"\n"
       "kind = \"box\"\n"
-      "x_min_m = 4.0\n"
-      "x_max_m = 5.0\n"
-      "y_min_m = 2.0\n"
-      "y_max_m = 3.0\n\n"
+      "x_min_m = -4.25\n"
+      "x_max_m = -3.25\n"
+      "y_min_m = -2.1\n"
+      "y_max_m = -1.1\n\n"
       "[[keepout]]\n"
       "name = \"angled_diverter\"\n"
       "kind = \"box\"\n"
-      "x_m = 8.25\n"
-      "y_m = 4.1\n"
+      "x_m = 0.0\n"
+      "y_m = 0.0\n"
       "length_m = 1.6\n"
       "width_m = 0.4\n"
       "yaw_rad = 0.7853981633974483\n\n"
       "[[keepout]]\n"
       "name = \"l_partition\"\n"
       "kind = \"polygon\"\n"
-      "vertices = [[10.0, 1.0], [12.0, 1.0], [12.0, 2.0], [11.0, 2.0], "
-      "[11.0, 3.0], [10.0, 3.0]]\n",
+      "vertices = [[1.75, -3.1], [3.75, -3.1], [3.75, -2.1], [2.75, -2.1], "
+      "[2.75, -1.1], [1.75, -1.1]]\n",
       "max_linear_mps = 3.2\n"
       "max_linear_accel_mps2 = 4.5\n"
       "max_angular_radps = 5.0\n"
@@ -141,16 +141,16 @@ TEST(AutoRolloutTest, ProjectExposesFieldKeepoutsAndAutoDriveLimits) {
 
   EXPECT_EQ(kos[0]["name"], "west_barrier");
   EXPECT_EQ(kos[0]["kind"], "box");
-  EXPECT_DOUBLE_EQ(kos[0]["x_m"].get<double>(), 4.5);
-  EXPECT_DOUBLE_EQ(kos[0]["y_m"].get<double>(), 2.5);
+  EXPECT_DOUBLE_EQ(kos[0]["x_m"].get<double>(), -3.75);
+  EXPECT_DOUBLE_EQ(kos[0]["y_m"].get<double>(), -1.6);
   EXPECT_DOUBLE_EQ(kos[0]["length_m"].get<double>(), 1.0);
   EXPECT_DOUBLE_EQ(kos[0]["width_m"].get<double>(), 1.0);
   EXPECT_DOUBLE_EQ(kos[0]["yaw_rad"].get<double>(), 0.0);
 
   EXPECT_EQ(kos[1]["name"], "angled_diverter");
   EXPECT_EQ(kos[1]["kind"], "box");
-  EXPECT_DOUBLE_EQ(kos[1]["x_m"].get<double>(), 8.25);
-  EXPECT_DOUBLE_EQ(kos[1]["y_m"].get<double>(), 4.1);
+  EXPECT_DOUBLE_EQ(kos[1]["x_m"].get<double>(), 0.0);
+  EXPECT_DOUBLE_EQ(kos[1]["y_m"].get<double>(), 0.0);
   EXPECT_DOUBLE_EQ(kos[1]["length_m"].get<double>(), 1.6);
   EXPECT_DOUBLE_EQ(kos[1]["width_m"].get<double>(), 0.4);
   EXPECT_NEAR(kos[1]["yaw_rad"].get<double>(), kQuarterPi, 1e-9);
@@ -158,8 +158,8 @@ TEST(AutoRolloutTest, ProjectExposesFieldKeepoutsAndAutoDriveLimits) {
   EXPECT_EQ(kos[2]["name"], "l_partition");
   EXPECT_EQ(kos[2]["kind"], "polygon");
   ASSERT_EQ(kos[2]["vertices"].size(), 6U);
-  EXPECT_DOUBLE_EQ(kos[2]["vertices"][0][0].get<double>(), 10.0);
-  EXPECT_DOUBLE_EQ(kos[2]["vertices"][0][1].get<double>(), 1.0);
+  EXPECT_DOUBLE_EQ(kos[2]["vertices"][0][0].get<double>(), 1.75);
+  EXPECT_DOUBLE_EQ(kos[2]["vertices"][0][1].get<double>(), -3.1);
 
   ASSERT_TRUE(proj.contains("auto_drive_limits"));
   const json& lim = proj["auto_drive_limits"];
@@ -182,7 +182,7 @@ TEST(AutoRolloutTest, EvaluateEmitsPerSampleCorridorWidthsAndGateTraversals) {
   opts.robot_dir = ws.path();
   AutoApi api(opts);
 
-  json spec = MakeLineSpec(2.0, 4.0, 9.0, 4.0, 0.0, 0.05);
+  json spec = MakeLineSpec(-6.25, -0.1, 0.75, -0.1, 0.0, 0.05);
   spec["default_corridor_m"] = 0.40;
   spec["zones"] = json::array({
       {{"name", "tight_zone"},
@@ -192,10 +192,10 @@ TEST(AutoRolloutTest, EvaluateEmitsPerSampleCorridorWidthsAndGateTraversals) {
   });
   spec["gates"] = json::array({
       {{"name", "narrow_lane"},
-       {"entry_x_m", 4.5},
-       {"entry_y_m", 4.0},
-       {"exit_x_m", 6.5},
-       {"exit_y_m", 4.0},
+       {"entry_x_m", -3.75},
+       {"entry_y_m", -0.1},
+       {"exit_x_m", -1.75},
+       {"exit_y_m", -0.1},
        {"corridor_left_m", 0.08},
        {"corridor_right_m", 0.30},
        {"allowed_headings_rad", json::array({0.0, kPi})},
@@ -263,40 +263,40 @@ TEST(AutoRolloutTest, EvaluateEmitsPerSampleCorridorWidthsAndGateTraversals) {
 TEST(AutoRolloutTest,
      EvaluateWallClearanceCollisionLowMarginOrientedBumperAndBothAlliances) {
   const ScopedTempDir ws = CreateTempWorkspace(WorkspaceShape::kSwerve);
-  // west_barrier: x in [4.0, 5.0], y in [2.0, 3.0]
-  // angled_diverter: center (8.0, 5.5), 2.0 x 0.4 m tilted +45 deg
-  // red_only_wall: x in [12.0, 13.0], y in [3.5, 4.5] (asymmetric Red-side)
+  // west_barrier: x in [-4.25, -3.25], y in [-2.1, -1.1]
+  // angled_diverter: center (-0.25, 1.4), 2.0 x 0.4 m tilted +45 deg
+  // red_only_wall: x in [3.75, 4.75], y in [-0.6, 0.4] (asymmetric Red-side)
   WriteKeepoutsWorkspace(ws.path(),
                          "[[keepout]]\n"
                          "name = \"west_barrier\"\n"
                          "kind = \"box\"\n"
-                         "x_min_m = 4.0\n"
-                         "x_max_m = 5.0\n"
-                         "y_min_m = 2.0\n"
-                         "y_max_m = 3.0\n\n"
+                         "x_min_m = -4.25\n"
+                         "x_max_m = -3.25\n"
+                         "y_min_m = -2.1\n"
+                         "y_max_m = -1.1\n\n"
                          "[[keepout]]\n"
                          "name = \"angled_diverter\"\n"
                          "kind = \"box\"\n"
-                         "x_m = 8.0\n"
-                         "y_m = 5.5\n"
+                         "x_m = -0.25\n"
+                         "y_m = 1.4\n"
                          "length_m = 2.0\n"
                          "width_m = 0.4\n"
                          "yaw_rad = 0.7853981633974483\n\n"
                          "[[keepout]]\n"
                          "name = \"red_only_wall\"\n"
                          "kind = \"box\"\n"
-                         "x_min_m = 12.0\n"
-                         "x_max_m = 13.0\n"
-                         "y_min_m = 3.5\n"
-                         "y_max_m = 4.5\n");
+                         "x_min_m = 3.75\n"
+                         "x_max_m = 4.75\n"
+                         "y_min_m = -0.6\n"
+                         "y_max_m = 0.4\n");
 
   Options opts;
   opts.robot_dir = ws.path();
   AutoApi api(opts);
 
-  // 1. 40 cm wall intrusion: 0.80 x 0.80 m bumper at y = 3.00 m overlaps
-  //    west_barrier (y_max = 3.0) by exactly 0.40 m -> wall_collision.
-  const json hit_spec = MakeLineSpec(3.0, 3.0, 6.0, 3.0, 0.0);
+  // 1. 40 cm wall intrusion: 0.80 x 0.80 m bumper at y = -1.10 m overlaps
+  //    west_barrier (y_max = -1.1) by exactly 0.40 m -> wall_collision.
+  const json hit_spec = MakeLineSpec(-5.25, -1.1, -2.25, -1.1, 0.0);
   const json hit_eval =
       json::parse(api.PostEvaluate(json{{"spec", hit_spec},
                                         {"alliance", "blue"},
@@ -327,9 +327,9 @@ TEST(AutoRolloutTest,
   }
   EXPECT_TRUE(saw_wall_collision) << hit_eval["warnings"].dump();
 
-  // 2. Tight clearance < 5 cm: y = 3.43 m with 0.80 m wide bumper ->
-  //    clearance = 3.43 - 0.40 - 3.00 = 0.03 m -> wall_low_clearance.
-  const json tight_spec = MakeLineSpec(3.0, 3.43, 6.0, 3.43, 0.0);
+  // 2. Tight clearance < 5 cm: y = -0.67 m with 0.80 m wide bumper ->
+  //    clearance = -0.67 - 0.40 + 1.10 = 0.03 m -> wall_low_clearance.
+  const json tight_spec = MakeLineSpec(-5.25, -0.67, -2.25, -0.67, 0.0);
   const json tight_eval =
       json::parse(api.PostEvaluate(json{{"spec", tight_spec},
                                         {"alliance", "blue"},
@@ -372,7 +372,7 @@ TEST(AutoRolloutTest,
                    0.02);
 
   // 3. Oriented-rectangle clear pass where AABB would falsely collide:
-  //    angled_diverter sits at (8.0, 5.5) with width 0.4 m tilted +45 deg
+  //    angled_diverter sits at (-0.25, 1.4) with width 0.4 m tilted +45 deg
   //    (normal = (-sin 45, cos 45)). A 1.40 x 0.40 m bumper also at +45 deg
   //    offset by d = 0.50 m along that normal has exact clearance
   //    0.50 - 0.20 - 0.20 = 0.10 m, whereas both AABBs overlap deeply.
@@ -381,8 +381,8 @@ TEST(AutoRolloutTest,
   const double ny = std::cos(kQuarterPi);
   const double tx = std::cos(kQuarterPi);
   const double ty = std::sin(kQuarterPi);
-  const double cx = 8.0 + offset_d * nx;
-  const double cy = 5.5 + offset_d * ny;
+  const double cx = -0.25 + offset_d * nx;
+  const double cy = 1.4 + offset_d * ny;
   const json angled_spec = MakeLineSpec(
       cx - 0.6 * tx, cy - 0.6 * ty, cx + 0.6 * tx, cy + 0.6 * ty, kQuarterPi);
   const json angled_eval =
@@ -398,10 +398,11 @@ TEST(AutoRolloutTest,
   EXPECT_NEAR(angled_eval["wall_clearance"]["min_clearance_m"].get<double>(),
               0.10, 1e-3);
 
-  // 4. Both alliances checked: Blue path at x in [3.0, 5.0], y = 4.2 is clear
+  // 4. Both alliances checked: Blue path at x in [-5.25, -3.25], y = 0.1 is
+  // clear
   //    of all Blue-side structures, but under kRotate lands at
-  //    x in [11.5, 13.5], y = 4.0 and collides with red_only_wall!
-  const json asym_spec = MakeLineSpec(3.0, 4.2, 5.0, 4.2, 0.0);
+  //    x in [3.25, 5.25], y = -0.1 and collides with red_only_wall!
+  const json asym_spec = MakeLineSpec(-5.25, 0.1, -3.25, 0.1, 0.0);
   const json asym_eval =
       json::parse(api.PostEvaluate(json{{"spec", asym_spec},
                                         {"alliance", "blue"},
@@ -426,9 +427,9 @@ TEST(AutoRolloutTest,
   }
   EXPECT_TRUE(saw_opp_warning) << asym_eval["warnings"].dump();
 
-  // 5. Field perimeter check: path at y = 0.25 m with 0.80 m wide bumper
+  // 5. Field perimeter check: path at y = -3.85 m with 0.80 m wide bumper
   //    intrudes 0.15 m past field_perimeter_y_min.
-  const json perim_spec = MakeLineSpec(2.0, 0.25, 3.5, 0.25, 0.0);
+  const json perim_spec = MakeLineSpec(-6.25, -3.85, -4.75, -3.85, 0.0);
   const json perim_eval =
       json::parse(api.PostEvaluate(json{{"spec", perim_spec},
                                         {"alliance", "blue"},
@@ -451,17 +452,17 @@ TEST(AutoRolloutTest, RolloutClosedLoopMpccWithLagWallClearanceAndTickBound) {
                          "[[keepout]]\n"
                          "name = \"center_wall\"\n"
                          "kind = \"box\"\n"
-                         "x_min_m = 4.0\n"
-                         "x_max_m = 5.0\n"
-                         "y_min_m = 2.0\n"
-                         "y_max_m = 3.0\n\n"
+                         "x_min_m = -4.25\n"
+                         "x_max_m = -3.25\n"
+                         "y_min_m = -2.1\n"
+                         "y_max_m = -1.1\n\n"
                          "[[keepout]]\n"
                          "name = \"red_only_box\"\n"
                          "kind = \"box\"\n"
-                         "x_min_m = 12.0\n"
-                         "x_max_m = 13.0\n"
-                         "y_min_m = 3.6\n"
-                         "y_max_m = 4.6\n",
+                         "x_min_m = 3.75\n"
+                         "x_max_m = 4.75\n"
+                         "y_min_m = -0.5\n"
+                         "y_max_m = 0.5\n",
                          "max_linear_mps = 3.0\n"
                          "max_linear_accel_mps2 = 4.0\n");
 
@@ -470,7 +471,7 @@ TEST(AutoRolloutTest, RolloutClosedLoopMpccWithLagWallClearanceAndTickBound) {
   AutoApi api(opts);
 
   // 1. Default rollout (velocity_lag_s = 0.03, delay_s = 0.0) finishes cleanly.
-  const json clear_spec = MakeLineSpec(2.0, 5.5, 6.0, 5.5, 0.0);
+  const json clear_spec = MakeLineSpec(-6.25, 1.4, -2.25, 1.4, 0.0);
   const Response rollout_res = api.PostRollout(json{
       {"spec", clear_spec},
       {"alliance", "blue"},
@@ -504,7 +505,7 @@ TEST(AutoRolloutTest, RolloutClosedLoopMpccWithLagWallClearanceAndTickBound) {
       ro["wall_clearance"]["alliance_checks"]["red"]["collided"].get<bool>());
 
   // 2. Rollout detects active-alliance and opposite-alliance wall collisions.
-  const json hit_spec = MakeLineSpec(3.0, 3.0, 6.0, 3.0, 0.0);
+  const json hit_spec = MakeLineSpec(-5.25, -1.1, -2.25, -1.1, 0.0);
   const json ro_hit =
       json::parse(api.PostRollout(json{{"spec", hit_spec},
                                        {"alliance", "blue"},
@@ -529,7 +530,7 @@ TEST(AutoRolloutTest, RolloutClosedLoopMpccWithLagWallClearanceAndTickBound) {
   EXPECT_TRUE(saw_rollout_collision) << ro_hit["warnings"].dump();
 
   // Opposite-alliance-only rollout collision check.
-  const json opp_spec = MakeLineSpec(3.0, 4.1, 5.0, 4.1, 0.0);
+  const json opp_spec = MakeLineSpec(-5.25, 0.0, -3.25, 0.0, 0.0);
   const json ro_opp =
       json::parse(api.PostRollout(json{{"spec", opp_spec},
                                        {"alliance", "blue"},
@@ -586,7 +587,7 @@ TEST(AutoRolloutTest, RolloutClosedLoopMpccWithLagWallClearanceAndTickBound) {
 
   // 5. Subsampling > 1200 rollout samples caps output to <= 1200 while
   //    preserving worst_sample_index pose alignment and in-bounds spans.
-  const json long_hit_spec = MakeLineSpec(1.5, 3.0, 11.5, 3.0, 0.0);
+  const json long_hit_spec = MakeLineSpec(-6.75, -1.1, 3.25, -1.1, 0.0);
   const json ro_dense =
       json::parse(api.PostRollout(json{{"spec", long_hit_spec},
                                        {"alliance", "blue"},
@@ -620,7 +621,7 @@ TEST(AutoRolloutTest, RolloutClosedLoopMpccWithLagWallClearanceAndTickBound) {
   }
 
   // Subsampling > 1200 path samples in /api/evaluate preserves worst pose too.
-  const json fine_hit_spec = MakeLineSpec(1.5, 3.0, 10.5, 3.0, 0.0, 0.006);
+  const json fine_hit_spec = MakeLineSpec(-6.75, -1.1, 2.25, -1.1, 0.0, 0.006);
   const json eval_dense =
       json::parse(api.PostEvaluate(json{{"spec", fine_hit_spec},
                                         {"alliance", "blue"},
@@ -648,7 +649,7 @@ TEST(AutoRolloutTest, RejectsInvalidRolloutAndEvaluateParametersFailClosed) {
   Options opts;
   opts.robot_dir = ws.path();
   AutoApi api(opts);
-  const json valid_spec = MakeLineSpec(2.0, 4.0, 4.0, 4.0, 0.0);
+  const json valid_spec = MakeLineSpec(-6.25, -0.1, -4.25, -0.1, 0.0);
 
   // Malformed or missing spec on /api/rollout.
   EXPECT_EQ(api.PostRollout("not json").status, 400);
@@ -706,14 +707,14 @@ TEST(AutoRolloutTest, GatesRoundTripThroughSaveAndReload) {
   opts.robot_dir = ws.path();
   AutoApi api(opts);
 
-  json spec = MakeLineSpec(2.0, 4.0, 8.0, 4.0, 0.0);
+  json spec = MakeLineSpec(-6.25, -0.1, -0.25, -0.1, 0.0);
   spec["name"] = "gated_path";
   spec["gates"] = json::array({
       {{"name", "main_gate"},
-       {"entry_x_m", 4.0},
-       {"entry_y_m", 4.0},
-       {"exit_x_m", 5.5},
-       {"exit_y_m", 4.0},
+       {"entry_x_m", -4.25},
+       {"entry_y_m", -0.1},
+       {"exit_x_m", -2.75},
+       {"exit_y_m", -0.1},
        {"corridor_left_m", 0.09},
        {"corridor_right_m", 0.28},
        {"allowed_headings_rad", json::array({0.0, kPi})},
@@ -721,10 +722,10 @@ TEST(AutoRolloutTest, GatesRoundTripThroughSaveAndReload) {
        {"max_linear_mps", 2.1},
        {"pre_entry_align_m", 0.45}},
       {{"name", "secondary_gate"},
-       {"entry_x_m", 6.2},
-       {"entry_y_m", 4.0},
-       {"exit_x_m", 7.2},
-       {"exit_y_m", 4.0},
+       {"entry_x_m", -2.05},
+       {"entry_y_m", -0.1},
+       {"exit_x_m", -1.05},
+       {"exit_y_m", -0.1},
        {"corridor_left_m", 0.15},
        {"corridor_right_m", 0.15},
        {"allowed_headings_rad", json::array({0.0})},
@@ -752,8 +753,8 @@ TEST(AutoRolloutTest, GatesRoundTripThroughSaveAndReload) {
   const json& reloaded_gates = (*found)["spec"]["gates"];
   ASSERT_EQ(reloaded_gates.size(), 2U);
   EXPECT_EQ(reloaded_gates[0]["name"], "main_gate");
-  EXPECT_DOUBLE_EQ(reloaded_gates[0]["entry_x_m"].get<double>(), 4.0);
-  EXPECT_DOUBLE_EQ(reloaded_gates[0]["exit_x_m"].get<double>(), 5.5);
+  EXPECT_DOUBLE_EQ(reloaded_gates[0]["entry_x_m"].get<double>(), -4.25);
+  EXPECT_DOUBLE_EQ(reloaded_gates[0]["exit_x_m"].get<double>(), -2.75);
   EXPECT_DOUBLE_EQ(reloaded_gates[0]["corridor_left_m"].get<double>(), 0.09);
   EXPECT_DOUBLE_EQ(reloaded_gates[0]["corridor_right_m"].get<double>(), 0.28);
   ASSERT_EQ(reloaded_gates[0]["allowed_headings_rad"].size(), 2U);
@@ -770,7 +771,7 @@ TEST(AutoRolloutTest, GatesRoundTripThroughSaveAndReload) {
 
   // Legacy compatibility: saving a path with empty gates omits "gates" on disk
   // while SpecToUiJson returns an empty array [].
-  json plain_spec = MakeLineSpec(2.0, 4.0, 5.0, 4.0, 0.0);
+  json plain_spec = MakeLineSpec(-6.25, -0.1, -3.25, -0.1, 0.0);
   plain_spec["name"] = "plain_path";
   const Response plain_save = reloaded.PostPathSave(json{
       {"file_path", "trajectories/plain_path.path.json"},
@@ -804,7 +805,7 @@ TEST(AutoRolloutTest, LoopbackHttpRolloutRouteAndSecurityGuards) {
   }));
 
   const json rollout_req = {
-      {"spec", MakeLineSpec(2.0, 4.0, 5.0, 4.0, 0.0)},
+      {"spec", MakeLineSpec(-6.25, -0.1, -3.25, -0.1, 0.0)},
       {"alliance", "blue"},
   };
   const LoopbackHttpReply ok_reply =

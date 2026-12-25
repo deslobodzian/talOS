@@ -5,7 +5,8 @@
 // (//frc/perception/world_tracker:camera_model).
 //
 // Coordinate conventions:
-// - Field frame: blue-origin (+X downfield, +Y left, +Z up).
+// - Field frame: origin at the field centre (+X toward the blue
+//   wall, +Y left, +Z up).
 // - Robot frame: +X forward, +Y left, +Z up; intrinsic Z-Y'-X'' (yaw, pitch,
 //   roll) Euler angles.
 // - Camera optical frame: +X forward, +Y left, +Z up.

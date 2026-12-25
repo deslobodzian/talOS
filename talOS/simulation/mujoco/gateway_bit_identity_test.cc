@@ -249,8 +249,8 @@ constexpr std::string_view kShooterModel = R"(<mujoco><compiler angle="radian"/>
 <actuator><motor name="flywheel" joint="flywheel_joint"/></actuator>
 </mujoco>)";
 
-constexpr double kGoalX = 4.6;
-constexpr double kGoalY = 4.0;
+constexpr double kGoalX = 3.4;
+constexpr double kGoalY = 0.0;
 
 std::string FieldXml() {
   std::string error;

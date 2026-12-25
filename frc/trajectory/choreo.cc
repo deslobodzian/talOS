@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <exception>
 #include <filesystem>
+#include <numbers>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -188,7 +189,26 @@ Events ReadEvents(const Json& root) {
   return out;
 }
 
-LoadResult Parse(const Json& root) {
+// Turns samples from Choreo's Blue-corner frame to the field frame. Headings
+// stay unwrapped, so interpolation between samples is unaffected.
+void ToFieldFrame(std::vector<TrajectorySample>& samples,
+                  const FieldDimensions& field) {
+  for (TrajectorySample& s : samples) {
+    s.x_m = 0.5 * field.length_m - s.x_m;
+    s.y_m = 0.5 * field.width_m - s.y_m;
+    s.heading_rad += std::numbers::pi;
+    s.vx_mps = -s.vx_mps;
+    s.vy_mps = -s.vy_mps;
+    s.ax_mps2 = -s.ax_mps2;
+    s.ay_mps2 = -s.ay_mps2;
+  }
+}
+
+LoadResult Parse(const Json& root, const FieldDimensions& field) {
+  if (!IsValidFieldDimensions(field)) {
+    throw FormatError(
+        "field dimensions must be finite and positive to place a Choreo path");
+  }
   CheckIntegerVersion(root, kChoreoMinVersion, kChoreoMaxVersion,
                       "Choreo trajectory");
   const Json& trajectory = Object(root, "trajectory", "file");
@@ -198,6 +218,7 @@ LoadResult Parse(const Json& root) {
                       " is not supported: holonomic (\"Swerve\") only");
   }
   Samples samples = ReadSamples(trajectory);
+  ToFieldFrame(samples.samples, field);
   std::vector<std::size_t> splits =
       ReadSplits(trajectory, samples.samples.size());
   Events events = ReadEvents(root);
@@ -218,10 +239,11 @@ LoadResult Fail(std::string_view source, std::string_view problem) {
 
 }  // namespace
 
-LoadResult ParseChoreo(std::string_view json, std::string_view source) {
+LoadResult ParseChoreo(std::string_view json, std::string_view source,
+                       const FieldDimensions& field) {
   try {
     const Json root = ParseJsonObjectStrict(json);
-    return Parse(root);
+    return Parse(root, field);
   } catch (const std::exception& e) {
     // FormatError, Trajectory's own validation (std::invalid_argument) or
     // an allocation failure; Fail caps whatever the text is.
@@ -229,10 +251,11 @@ LoadResult ParseChoreo(std::string_view json, std::string_view source) {
   }
 }
 
-LoadResult LoadChoreoFile(const std::filesystem::path& path) {
+LoadResult LoadChoreoFile(const std::filesystem::path& path,
+                          const FieldDimensions& field) {
   const std::string source = path.string();
   try {
-    return ParseChoreo(ReadFileText(path), source);
+    return ParseChoreo(ReadFileText(path), source, field);
   } catch (const std::exception& e) {
     return Fail(source, e.what());
   }

@@ -379,7 +379,7 @@ class MujocoGatewayTest(unittest.TestCase):
             config = Path(tmp) / "robot.toml"
             config.write_text(
                 source.read_text(encoding="utf-8")
-                + "\n[simulation.start_pose]\nx_m = 1.907\ny_m = 5.302\n"
+                + "\n[simulation.start_pose]\nx_m = 6.093\ny_m = -1.302\n"
                 "yaw_rad = 2.705\n", encoding="utf-8")
             rc, stdout, stderr, frames = _run_for_ticks(
                 ["--config", str(config), "--physics"],
@@ -390,7 +390,7 @@ class MujocoGatewayTest(unittest.TestCase):
         self.assertGreaterEqual(frames, 10, stdout + stderr)
         backend = _backend_line(stderr)
         self.assertEqual(backend.get("backend"), "mujoco", stderr)
-        self.assertEqual(backend.get("start_pose"), "1.907,5.302,2.705", stderr)
+        self.assertEqual(backend.get("start_pose"), "6.093,-1.302,2.705", stderr)
         self.assertEqual(backend.get("source"), "config", stderr)
         self.assertIn("roller", stderr)  # its binding table row
         self.assertIn("sim_gateway: active_ticks=", stdout)

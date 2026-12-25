@@ -1,7 +1,7 @@
 #pragma once
 
-// Time-indexed holonomic trajectories (README.md). Field frame: x downfield,
-// y left, headings CCW+ in radians, all SI. Storage is sized when a
+// Time-indexed holonomic trajectories (README.md). Field frame: x toward the
+// Blue wall, y left, headings CCW+ in radians, all SI. Storage is sized when a
 // Trajectory is built (from samples or a Choreo file); sample(),
 // EventCursor::advance(), assign() within reserve() and the accessors never
 // allocate, so a node can call them from update().

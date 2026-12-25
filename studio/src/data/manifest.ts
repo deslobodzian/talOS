@@ -95,7 +95,7 @@ export type SessionManifest = {
   output_dir: string;
   simulation: boolean;
   // The config's [field] (REQ-DEV-51): the field's floor in the field frame,
-  // x from 0 to length_m and y from 0 to width_m. Absent when the config sets
+  // length_m along x and width_m along y, centred on the origin. Absent when the config sets
   // no [field] and in manifests written before the launcher recorded it;
   // Studio then draws no field outline.
   field?: FieldSize;

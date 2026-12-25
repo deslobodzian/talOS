@@ -37,11 +37,11 @@ using talos::testing::Sim;
 using talos::testing::SimHardware;
 namespace ds = talos::driver_station;
 
-constexpr double kStartXM = 3.4;
-constexpr double kStartYM = 5.3;
-constexpr double kStartYawRad = 2.705;
-constexpr double kGoalXM = 2.4;
-constexpr double kGoalYM = 5.3;
+constexpr double kStartXM = 4.6;
+constexpr double kStartYM = -1.3;
+constexpr double kStartYawRad = -0.4366;
+constexpr double kGoalXM = 5.6;
+constexpr double kGoalYM = -1.3;
 
 std::string g_progress_object;
 

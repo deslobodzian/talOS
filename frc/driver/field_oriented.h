@@ -3,18 +3,17 @@
 // Safe field-oriented drive frame state machine and 2D velocity rotation.
 //
 // Coordinate conventions:
-// - Blue-origin field frame (WPILib/FRC standard): +X points away from the
-//   Blue Alliance wall toward the Red Alliance wall; +Y points left when
-//   standing behind the Blue Alliance wall facing the field; yaw = 0 faces +X
+// - Field frame (WPILib 2027): origin at the field centre; +X points toward
+//   the Blue Alliance wall; +Y points left when facing +X; yaw = 0 faces +X
 //   and increases CCW+.
 // - Driver-relative stick velocities: +vx_mps is away from the driver's own
 //   alliance wall; +vy_mps is to the driver's left.
 // - By default (gyro-relative mode), boot/re-zero yaw is driver-forward on
-//   either alliance (no alliance flip). When operating with a Blue-origin
-//   field-aligned heading (SyncFieldFrame() or a pose-estimator heading
-//   override before any manual Rezero()), flip_for_red = true rotates driver
-//   (vx, vy) by +pi (-vx, -vy) so pushing forward always drives away from the
-//   Red Alliance wall.
+//   either alliance (no alliance flip). When operating with a field-aligned
+//   heading (SyncFieldFrame() or a pose-estimator heading override before any
+//   manual Rezero()), a Red driver's forward is already +X, and
+//   flip_for_blue = true rotates driver (vx, vy) by +pi (-vx, -vy) so pushing
+//   forward drives away from the Blue Alliance wall.
 //
 // Invariants:
 // - Frame transitions between robot-relative and field-relative require neutral
@@ -90,10 +89,10 @@ class FieldOrientedFrame {
     }
   }
 
-  // Aligns field-oriented driving to a Blue-origin field frame (clearing any
-  // manual Rezero()). When using a field-aligned gyro whose zero is offset
-  // from Blue +X by field_yaw_offset_rad, pass that offset; pass 0.0 when yaw
-  // is already in Blue-origin field coordinates.
+  // Aligns field-oriented driving to the field frame (clearing any manual
+  // Rezero()). When using a field-aligned gyro whose zero is offset from
+  // field +X by field_yaw_offset_rad, pass that offset; pass 0.0 when yaw is
+  // already in field coordinates.
   void SyncFieldFrame(double field_yaw_offset_rad = 0.0) {
     if (std::isfinite(field_yaw_offset_rad)) {
       yaw_offset_rad_ = field_yaw_offset_rad;
@@ -103,13 +102,13 @@ class FieldOrientedFrame {
   }
 
   // Converts shaped translation (vx, vy) into robot-frame translation,
-  // applying neutral-return safety, optional Red-alliance +pi flip (only in
+  // applying neutral-return safety, optional Blue-alliance +pi flip (only in
   // kField), and field-to-robot rotation.
   std::pair<double, double> Resolve(double vx_mps, double vy_mps,
                                     bool translation_neutral,
                                     bool fresh_heading, double yaw_rad,
                                     bool use_field_oriented,
-                                    bool flip_for_red = false) {
+                                    bool flip_for_blue = false) {
     translation_neutral_ = translation_neutral;
     if (!fresh_heading && frame_ == DriveFrame::kField) {
       SetFrame(DriveFrame::kWaitingForNeutral);
@@ -125,8 +124,8 @@ class FieldOrientedFrame {
     }
     if (frame_ == DriveFrame::kField) {
       if (!std::isfinite(yaw_rad)) return {0.0, 0.0};
-      const double field_vx_mps = flip_for_red ? -vx_mps : vx_mps;
-      const double field_vy_mps = flip_for_red ? -vy_mps : vy_mps;
+      const double field_vx_mps = flip_for_blue ? -vx_mps : vx_mps;
+      const double field_vy_mps = flip_for_blue ? -vy_mps : vy_mps;
       return RotateFieldToRobot(field_vx_mps, field_vy_mps,
                                 yaw_rad - yaw_offset_rad_);
     }

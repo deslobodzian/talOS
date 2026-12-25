@@ -130,7 +130,7 @@ TEST(AutoApiWorkspaceTest, ProjectEvaluateSaveAndValidateRoundTrip) {
   ASSERT_TRUE(red["ok"].get<bool>()) << red.dump();
   EXPECT_NEAR(blue["samples"][0]["x_m"].get<double>() +
                   red["samples"][0]["x_m"].get<double>(),
-              16.5, 1e-3);
+              0.0, 1e-3);
   EXPECT_GT(red["duration_s"].get<double>(), blue["duration_s"].get<double>());
 
   // 3. POST /api/path/save canonical round-trip + updated config_sha256
@@ -348,7 +348,7 @@ TEST(AutoApiWorkspaceTest,
   WriteTextFile(
       path_file,
       "{\n"
-      "  \"version\": 1,\n"
+      "  \"version\": 2,\n"
       "  \"name\": \"sample_path\",\n"
       "  \"sample_spacing_m\": 0.1,\n"
       "  \"default_corridor_m\": 0.35,\n"

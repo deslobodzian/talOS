@@ -59,7 +59,7 @@ import {
   followViewport,
   stalenessFade,
   toPx,
-  toPy as toPyIn,
+  toPy,
   uncertaintyEllipse,
   wholeFieldViewport,
   zoomViewport,
@@ -245,7 +245,6 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const {snapshot: autoOverlay} = useAutoOverlay(recorded ? null : bridgeHttpUrl);
   const field = manifest?.field ?? null;
   const fieldSize = fieldPx(field);
-  const toPy = (y: number) => toPyIn(y, field);
   // In LIVE_STREAMING, store.cursor (reflected by snapshot.timestamp_ns)
   // advances at telemetry rate ahead of the 30 Hz playback.cursor_ns.
   // Align pose, trails, and camera observations to the same cursor so the
@@ -630,7 +629,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       <svg ref={svgRef} className="field" viewBox={viewBoxStr}
            onPointerDown={onPointerDown} onPointerMove={onPointerMove}
            onPointerUp={endDrag} onPointerLeave={endDrag}
-           aria-label="Field, blue alliance origin at bottom-left, X right and Y up">
+           aria-label="Field, origin at the centre, X right toward the blue wall and Y up">
       <defs>
         <pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse">
           <path d="M 50 0 H 0 V 50" fill="none" stroke="#273444"
@@ -642,11 +641,13 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
         </marker>
       </defs>
       {fieldSize ? <>
-        <rect className="field-outline" width={fieldSize.width}
+        <rect className="field-outline" x={-fieldSize.width / 2}
+              y={-fieldSize.height / 2} width={fieldSize.width}
               height={fieldSize.height} rx="4" fill="#101c29" stroke="#637386"/>
-        <rect className="field-grid" width={fieldSize.width}
+        <rect className="field-grid" x={-fieldSize.width / 2}
+              y={-fieldSize.height / 2} width={fieldSize.width}
               height={fieldSize.height} fill="url(#grid)"/>
-        <path d={`M ${fieldSize.width / 2} 0 V ${fieldSize.height}`}
+        <path d={`M 0 ${-fieldSize.height / 2} V ${fieldSize.height / 2}`}
               stroke="#7c8998" strokeDasharray="5 9"/>
       </> :
        <rect className="field-grid" x={viewBox.x} y={viewBox.y}
@@ -785,7 +786,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       </svg>
     </div>
     <div className="panel-footer field-footer">
-      BLUE ORIGIN · WPILIB NWU
+      CENTER ORIGIN · +X TO BLUE
       {positionError !== undefined && headingError !== undefined && <span>
         Position error {number(positionError)} m · Heading error {
             number(headingError, 1)}°

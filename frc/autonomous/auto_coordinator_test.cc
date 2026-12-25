@@ -108,7 +108,7 @@ rate = 25.0
 bad_rate = nan
 bad_pos = 0.0
 bad_int = -1
-bad_coord = -16.1
+bad_coord = -24.1
 )"));
   auto& probe = sim.add<ParamProbeNode>("autonomous");
   const talos::Node& node = probe.node;
@@ -138,9 +138,9 @@ bad_coord = -16.1
   EXPECT_THROW(PositiveIntParam(node, "zero_int", 1), std::invalid_argument);
   EXPECT_THROW(PositiveIntParam(node, "neg_int", 1), std::invalid_argument);
 
-  EXPECT_NO_THROW(CheckUsableBox(node, "edge_box_x", 32.0, kFieldLengthM));
-  EXPECT_NO_THROW(CheckUsableBox(node, "edge_box_x", -16.0, kFieldLengthM));
-  EXPECT_THROW(CheckUsableBox(node, "out_box_x", 32.5, kFieldLengthM),
+  EXPECT_NO_THROW(CheckUsableBox(node, "edge_box_x", 24.0, kFieldLengthM));
+  EXPECT_NO_THROW(CheckUsableBox(node, "edge_box_x", -24.0, kFieldLengthM));
+  EXPECT_THROW(CheckUsableBox(node, "out_box_x", 24.5, kFieldLengthM),
                std::invalid_argument);
 
   // Routine helpers validate both common and per-routine keys.
@@ -301,25 +301,25 @@ TEST(DriveControllerTest, SampleFreshDoubleFaultAndUsableBoxBoundaries) {
       now));
 
   // Exercise HasUsableLocalizedPose through Sim (publication freshness,
-  // double-fault sample age, usable box [-L, 2L] x [-W, 2W], finite velocity).
+  // double-fault sample age, usable box +/-1.5 L x +/-1.5 W, finite velocity).
   auto sim = talos::testing::Sim::FromToml(MakeBaseToml());
   auto& probe = sim.add<DriveProbeNode>("autonomous");
   sim.step(kTickPeriod);
   EXPECT_FALSE(probe.last_usable);  // No pose yet.
 
-  // Valid at exact usable box corners (-16, -8) and (32, 16).
-  PublishPose(sim, -kFieldLengthM, -kFieldWidthM, 0.0);
+  // Valid at exact usable box corners (-24, -12) and (24, 12).
+  PublishPose(sim, -1.5 * kFieldLengthM, -1.5 * kFieldWidthM, 0.0);
   sim.step(kTickPeriod);
   EXPECT_TRUE(probe.last_usable);
-  PublishPose(sim, 2.0 * kFieldLengthM, 2.0 * kFieldWidthM, 0.0);
+  PublishPose(sim, 1.5 * kFieldLengthM, 1.5 * kFieldWidthM, 0.0);
   sim.step(kTickPeriod);
   EXPECT_TRUE(probe.last_usable);
 
   // Just outside usable box fails closed.
-  PublishPose(sim, 2.0 * kFieldLengthM + 0.01, 0.0, 0.0);
+  PublishPose(sim, 1.5 * kFieldLengthM + 0.01, 0.0, 0.0);
   sim.step(kTickPeriod);
   EXPECT_FALSE(probe.last_usable);
-  PublishPose(sim, 0.0, -kFieldWidthM - 0.01, 0.0);
+  PublishPose(sim, 0.0, -1.5 * kFieldWidthM - 0.01, 0.0);
   sim.step(kTickPeriod);
   EXPECT_FALSE(probe.last_usable);
 
@@ -514,23 +514,23 @@ TEST(MatchSessionTest, StartPoseToleranceHandlesBlueRedRotateMirrorAndPiWrap) {
   EXPECT_FALSE(rotate_session.PoseWithinStartTolerance(
       check, false, geometry::Pose2d{2.0, 2.0, 0.36}));
 
-  // Red rotated 180 deg -> (14, 6, pi), wrapped near -pi.
+  // Red rotated 180 deg -> (-2, -2, pi), wrapped near -pi.
   EXPECT_TRUE(rotate_session.PoseWithinStartTolerance(
-      check, true, geometry::Pose2d{14.2, 5.8, -std::numbers::pi + 0.2}));
+      check, true, geometry::Pose2d{-1.8, -2.2, -std::numbers::pi + 0.2}));
   EXPECT_FALSE(rotate_session.PoseWithinStartTolerance(
-      check, true, geometry::Pose2d{14.0, 6.0, std::numbers::pi - 0.36}));
+      check, true, geometry::Pose2d{-2.0, -2.0, std::numbers::pi - 0.36}));
 
   // Non-finite pose fails closed.
   EXPECT_FALSE(rotate_session.PoseWithinStartTolerance(
       check, false, geometry::Pose2d{kNaN, 2.0, 0.0}));
 
-  // Mirror symmetry flips X and heading -> (14, 2, pi).
+  // Mirror symmetry flips X and heading -> (-2, 2, pi).
   cfg.alliance_flip = frc::trajectory::AllianceFlip::kMirror;
   MatchSession mirror_session{std::nullopt, cfg, mirror};
   EXPECT_TRUE(mirror_session.PoseWithinStartTolerance(
-      check, true, geometry::Pose2d{14.0, 2.0, std::numbers::pi}));
+      check, true, geometry::Pose2d{-2.0, 2.0, std::numbers::pi}));
   EXPECT_FALSE(mirror_session.PoseWithinStartTolerance(
-      check, true, geometry::Pose2d{14.0, 6.0, std::numbers::pi}));
+      check, true, geometry::Pose2d{-2.0, -2.0, std::numbers::pi}));
 }
 
 // ============================================================================

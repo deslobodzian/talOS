@@ -2,7 +2,7 @@
 // gate/zone creation, gate endpoint & body dragging, and zone arc-length handle
 // dragging (REQ-DEV-51, REQ-DEV-57).
 
-import {clamp, nearestArcLengthForPoint} from '../field_math';
+import {clamp, clampToField, nearestArcLengthForPoint} from '../field_math';
 import {DEFAULT_GATE_HEADING_TOLERANCE_RAD} from '../path_schema';
 import type {
   EvaluateSuccessResponse,
@@ -25,15 +25,17 @@ export function buildPlacedGate(
 ): {gate: SpatialGate; index: number} {
   const existingGates = spec.gates ?? [];
   const index = existingGates.length;
+  // Entered from the Blue side: Blue drives toward -X.
+  const maxX = field.length_m / 2 - GATE_EDGE_MARGIN_M;
   const entryX = clamp(
-    bluePt.x_m - DEFAULT_PLACED_GATE_HALF_LEN_M,
-    GATE_EDGE_MARGIN_M,
-    field.length_m - GATE_EDGE_MARGIN_M - DEFAULT_PLACED_GATE_HALF_LEN_M * 2,
+    bluePt.x_m + DEFAULT_PLACED_GATE_HALF_LEN_M,
+    -maxX + DEFAULT_PLACED_GATE_HALF_LEN_M * 2,
+    maxX,
   );
   const exitX = clamp(
-    entryX + DEFAULT_PLACED_GATE_HALF_LEN_M * 2,
-    GATE_EDGE_MARGIN_M,
-    field.length_m - GATE_EDGE_MARGIN_M,
+    entryX - DEFAULT_PLACED_GATE_HALF_LEN_M * 2,
+    -maxX,
+    maxX,
   );
   return {
     index,
@@ -162,27 +164,27 @@ export function applyGateBodyDrag(
   const nextGates = (prev.gates ?? []).slice();
   const cur = nextGates[index];
   if (!cur) return prev;
-  const nextEntryX = clamp(
+  const nextEntryX = clampToField(
     dragOrigin.origEntryX + dx,
+    field.length_m,
     GATE_EDGE_MARGIN_M,
-    field.length_m - GATE_EDGE_MARGIN_M,
   );
-  const nextEntryY = clamp(
+  const nextEntryY = clampToField(
     dragOrigin.origEntryY + dy,
+    field.width_m,
     GATE_EDGE_MARGIN_M,
-    field.width_m - GATE_EDGE_MARGIN_M,
   );
   const appliedDx = nextEntryX - dragOrigin.origEntryX;
   const appliedDy = nextEntryY - dragOrigin.origEntryY;
-  const nextExitX = clamp(
+  const nextExitX = clampToField(
     dragOrigin.origExitX + appliedDx,
+    field.length_m,
     GATE_EDGE_MARGIN_M,
-    field.length_m - GATE_EDGE_MARGIN_M,
   );
-  const nextExitY = clamp(
+  const nextExitY = clampToField(
     dragOrigin.origExitY + appliedDy,
+    field.width_m,
     GATE_EDGE_MARGIN_M,
-    field.width_m - GATE_EDGE_MARGIN_M,
   );
   if (
     Math.hypot(nextExitX - nextEntryX, nextExitY - nextEntryY) <

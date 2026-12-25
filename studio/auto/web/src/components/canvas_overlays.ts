@@ -14,7 +14,6 @@ import type {
   Alliance,
   AllianceFlip,
   EvaluatedSample,
-  FieldDimensions,
   FieldKeepout,
   GateTraversal,
   RolloutSuccessResponse,
@@ -110,9 +109,9 @@ function sweptShape(
   return shape;
 }
 
-// Draws architectural full-field Blue-origin keep-out structures (boxes and
+// Draws architectural field-frame keep-out structures (boxes and
 // polygons) with crisp diagonal hatching and labels. Keep-outs remain in their
-// native full-field Blue-origin coordinates to align 1:1 with `fieldImage`,
+// native field-frame coordinates to align 1:1 with `fieldImage`,
 // evaluated/rollout samples, and `wall_clearance.worst_pose` on both alliances.
 export function drawFieldKeepouts(params: {
   ctx: CanvasRenderingContext2D;
@@ -526,7 +525,6 @@ export function drawSpatialGates(params: {
   ctx: CanvasRenderingContext2D;
   proj: CanvasProjection;
   pal: CanvasPalette;
-  field: FieldDimensions;
   spec: SpatialPathSpec;
   gateTraversals?: readonly GateTraversal[];
   alliance: Alliance;
@@ -538,7 +536,6 @@ export function drawSpatialGates(params: {
     ctx,
     proj,
     pal,
-    field,
     spec,
     gateTraversals = [],
     alliance,
@@ -550,7 +547,7 @@ export function drawSpatialGates(params: {
   if (gates.length === 0) return;
 
   gates.forEach((gate, i) => {
-    const geom = computeGateLaneGeometry(gate, alliance, field, flip);
+    const geom = computeGateLaneGeometry(gate, alliance, flip);
     if (!geom) return;
     const isSel = selection?.kind === 'gate' && selection.index === i;
     const wallColor = isSel ? pal.gateSelected : pal.gateWall;

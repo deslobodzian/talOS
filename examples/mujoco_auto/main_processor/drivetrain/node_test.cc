@@ -37,11 +37,9 @@ namespace ds = talos::driver_station;
 
 constexpr double kTau = 2.0 * std::numbers::pi;
 constexpr auto kClockConvergeMs = 60ms;
-constexpr double kInitialXM = 3.4;
-constexpr double kInitialYM = 5.3;
-constexpr double kInitialYawRad = 2.705;
-constexpr double kFieldLengthM = 16.0;
-constexpr double kFieldWidthM = 8.0;
+constexpr double kInitialXM = 4.6;
+constexpr double kInitialYM = -1.3;
+constexpr double kInitialYawRad = -0.4366;
 
 std::string ConfigPath() {
   return talos::testing::RunfileFromEnv("TALOS_TEST_CONFIG");
@@ -213,7 +211,7 @@ TEST(DrivetrainParamTest, BadParameterFailsConstruction) {
   } cases[] = {
       {"max_steer_radps = 24.0", "max_steer_radps = 0.0"},
       {"max_steer_radps = 24.0", "max_steer_radps = nan"},
-      {"initial_x_m = 3.4", "initial_x_m = nan"},
+      {"initial_x_m = 4.6", "initial_x_m = nan"},
       {"alliance_flip = \"rotate\"", "alliance_flip = \"diagonal\""},
   };
   for (const auto& row : cases) {
@@ -298,8 +296,8 @@ TEST_F(DrivetrainNodeTest, SeedsPoseForBlueAndRedAndIntegratesWheelOdometry) {
   const geometry::PoseEstimate red_seed = Pose();
   EXPECT_TRUE(red_seed.valid());
   EXPECT_TRUE(red_seed.localized());
-  EXPECT_NEAR(red_seed.pose().x_m(), kFieldLengthM - kInitialXM, 1e-4);
-  EXPECT_NEAR(red_seed.pose().y_m(), kFieldWidthM - kInitialYM, 1e-4);
+  EXPECT_NEAR(red_seed.pose().x_m(), -kInitialXM, 1e-4);
+  EXPECT_NEAR(red_seed.pose().y_m(), -kInitialYM, 1e-4);
   EXPECT_NEAR(
       red_seed.pose().yaw_rad(),
       frc::pose_estimator::WrapAngleRad(kInitialYawRad + std::numbers::pi),
@@ -324,9 +322,9 @@ TEST_F(DrivetrainNodeTest, SeedsPoseForBlueAndRedAndIntegratesWheelOdometry) {
   const double dx = moved.pose().x_m() - blue_seed.pose().x_m();
   const double dy = moved.pose().y_m() - blue_seed.pose().y_m();
   EXPECT_GT(std::hypot(dx, dy), 0.10);
-  // Heading is ~2.705 rad (quadrant II), so forward motion moves -X and +Y.
-  EXPECT_LT(dx, -0.05);
-  EXPECT_GT(dy, 0.02);
+  // Heading is ~-0.437 rad (quadrant IV), so forward motion moves +X and -Y.
+  EXPECT_GT(dx, 0.05);
+  EXPECT_LT(dy, -0.02);
 }
 
 }  // namespace

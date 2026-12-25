@@ -76,7 +76,7 @@ std::string MakeSampleChoreoTrajJson() {
   }
   const json doc = {
       {"name", "choreo_split_path"},
-      {"version", 1},
+      {"version", 2},
       {"trajectory",
        {
            {"sampleType", "Swerve"},
@@ -205,9 +205,9 @@ TEST(AutoApiExtendedTest, EvaluateStopDwellNotDoubleCountedAndTimeAccurate) {
   ASSERT_TRUE(r_mir["ok"].get<bool>());
   const double bx = r_plain["samples"][0]["x_m"].get<double>();
   const double by = r_plain["samples"][0]["y_m"].get<double>();
-  EXPECT_NEAR(bx + r_rot["samples"][0]["x_m"].get<double>(), 16.5, 1e-3);
-  EXPECT_NEAR(by + r_rot["samples"][0]["y_m"].get<double>(), 8.2, 1e-3);
-  EXPECT_NEAR(bx + r_mir["samples"][0]["x_m"].get<double>(), 16.5, 1e-3);
+  EXPECT_NEAR(bx + r_rot["samples"][0]["x_m"].get<double>(), 0.0, 1e-3);
+  EXPECT_NEAR(by + r_rot["samples"][0]["y_m"].get<double>(), 0.0, 1e-3);
+  EXPECT_NEAR(bx + r_mir["samples"][0]["x_m"].get<double>(), 0.0, 1e-3);
   EXPECT_NEAR(by, r_mir["samples"][0]["y_m"].get<double>(), 1e-3);
 
   const json r_bad_flip =
@@ -1392,7 +1392,7 @@ TEST(AutoApiExtendedTest, RectangularFootprintObstacleClearanceAndOverride) {
 
   auto make_line_spec = [](double heading_rad) {
     return json{
-        {"version", 1},
+        {"version", 2},
         {"name", "side_pass"},
         {"sample_spacing_m", 0.05},
         {"default_corridor_m", 0.3},

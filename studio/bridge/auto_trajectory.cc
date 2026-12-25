@@ -732,8 +732,9 @@ AutonomousAssets LoadAutonomousAssets(const talos::config::RobotConfig& robot,
         if (path && !path->empty()) {
           assets.spatial_paths.emplace(tname, *std::move(path));
         }
-      } else {
-        auto loaded = LoadChoreoFile(tpath);
+      } else if (robot.field) {
+        auto loaded = LoadChoreoFile(tpath, {.length_m = robot.field->length_m,
+                                             .width_m = robot.field->width_m});
         if (loaded.ok() && !loaded.trajectory.empty()) {
           assets.choreo_trajs.emplace(tname, std::move(loaded.trajectory));
         }

@@ -596,13 +596,13 @@ TEST(MujocoGatewayExtension, VisionVisibilityUsesFnv1aIdsAndDropsOccludedTags) {
   const std::string field_xml = R"(<mujoco model="vision_field">
   <compiler angle="radian"/>
   <worldbody>
-    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_piece" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="8" conaffinity="0" group="0"/>
-    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_robot" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="16" conaffinity="0" group="3"/>
-    <site name="field_centre" pos="8 4 0" size="0.05" group="4"/>
-    <!-- Pillar blocking line of sight from (2.25, 2.2) to tag 1 at (6.0, 2.0) -->
-    <geom name="pillar" type="box" pos="4.0 2.0 0.75" size="0.15 0.5 0.75"
+    <site name="field_centre" type="box" size="8 4 0.05" group="4"/>
+    <!-- Pillar blocking line of sight from (-5.75, -1.8) to tag 1 at (-2, -2) -->
+    <geom name="pillar" type="box" pos="-4.0 -2.0 0.75" size="0.15 0.5 0.75"
           contype="1" conaffinity="0" rgba="0.4 0.5 0.6 1.0"/>
   </worldbody></mujoco>)";
 
@@ -612,21 +612,21 @@ TEST(MujocoGatewayExtension, VisionVisibilityUsesFnv1aIdsAndDropsOccludedTags) {
     {
       "ID": 1,
       "pose": {
-        "translation": {"x": 6.0, "y": 2.0, "z": 0.75},
+        "translation": {"x": -2.0, "y": -2.0, "z": 0.75},
         "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}
       }
     },
     {
       "ID": 2,
       "pose": {
-        "translation": {"x": 6.0, "y": 4.2, "z": 0.75},
+        "translation": {"x": -2.0, "y": 0.2, "z": 0.75},
         "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}
       }
     },
     {
       "ID": 3,
       "pose": {
-        "translation": {"x": 6.0, "y": 3.0, "z": 0.75},
+        "translation": {"x": -2.0, "y": -1.0, "z": 0.75},
         "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}
       }
     }
@@ -676,14 +676,14 @@ cameras = ["front_left_camera", "side_camera"]
   const config::RobotConfig config =
       config::ParseRobotConfig((dir / "robot.toml").string());
 
-  // Pose 1: at (2.0, 2.0, 0), pillar blocks front_left_camera -> tag 1, while
-  // tag 2 is clear and tag 3 is back-facing; side_camera (y=4.0) sees both
+  // Pose 1: at (-6, -2, 0), pillar blocks front_left_camera -> tag 1, while
+  // tag 2 is clear and tag 3 is back-facing; side_camera (y=0.0) sees both
   // tag 1 and tag 2 clearly.
   {
     MujocoGatewayExtension ext({.tests_only_skip_writes = true});
     hardware::sim::PhysicsOptions options;
-    options.start_x_m = 2.0;
-    options.start_y_m = 2.0;
+    options.start_x_m = -6.0;
+    options.start_y_m = -2.0;
     hardware::sim::PhysicsSimBackend backend(options);
     backend.SetLocalMotorTypes(config.hardware);
     ext.Configure(config, options, backend);
@@ -718,13 +718,13 @@ cameras = ["front_left_camera", "side_camera"]
     EXPECT_EQ(side_mask & (uint64_t{1} << 2), 0u) << "tag 3 is back-facing";
   }
 
-  // Pose 2: robot moved to (2.0, 4.0, 0), clear of the pillar -> tag 1 is
+  // Pose 2: robot moved to (-6, 0, 0), clear of the pillar -> tag 1 is
   // restored in front_left_camera's mask.
   {
     MujocoGatewayExtension ext({.tests_only_skip_writes = true});
     hardware::sim::PhysicsOptions options;
-    options.start_x_m = 2.0;
-    options.start_y_m = 4.0;
+    options.start_x_m = -6.0;
+    options.start_y_m = 0.0;
     hardware::sim::PhysicsSimBackend backend(options);
     backend.SetLocalMotorTypes(config.hardware);
     ext.Configure(config, options, backend);
@@ -783,12 +783,12 @@ TEST(MujocoGatewayExtension, SimSceneJsonMatchesStudioSchemaAndEnforcesCap) {
   std::ofstream(dir / "field.xml") << R"(<mujoco model="scene_field">
   <compiler angle="radian"/>
   <worldbody>
-    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_piece" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="8" conaffinity="0" group="0"/>
-    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_robot" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="16" conaffinity="0" group="3"/>
-    <site name="field_centre" pos="8.2 4.1 0" size="0.05" group="4"/>
-    <geom name="obstacle_box" type="box" pos="5.0 3.0 0.5" size="0.2 0.4 0.5"
+    <site name="field_centre" type="box" size="8 4 0.05" group="4"/>
+    <geom name="obstacle_box" type="box" pos="-3.0 -1.0 0.5" size="0.2 0.4 0.5"
           contype="1" conaffinity="0" rgba="0.3 0.5 0.7 1.0"/>
   </worldbody></mujoco>)";
   std::ofstream(dir / "tags.json") << R"({
@@ -796,7 +796,7 @@ TEST(MujocoGatewayExtension, SimSceneJsonMatchesStudioSchemaAndEnforcesCap) {
     {
       "ID": 7,
       "pose": {
-        "translation": {"x": 6.0, "y": 2.0, "z": 0.9},
+        "translation": {"x": -2.0, "y": -2.0, "z": 0.9},
         "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}
       }
     }
@@ -894,14 +894,14 @@ cameras = ["front_cam"]
     std::ostringstream big_field;
     big_field
         << R"(<mujoco model="huge_field"><compiler angle="radian"/><worldbody>
-      <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1" contype="8" conaffinity="0" group="0"/>
-      <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1" contype="16" conaffinity="0" group="3"/>
+      <geom name="carpet_piece" type="plane" pos="0 0 0" size="11 7 0.1" contype="8" conaffinity="0" group="0"/>
+      <geom name="carpet_robot" type="plane" pos="0 0 0" size="11 7 0.1" contype="16" conaffinity="0" group="3"/>
 )";
     const std::string pad(180, 'x');
     for (int i = 0; i < 1024; ++i) {
       big_field << "      <geom name=\"g_" << i << "_" << pad
-                << "\" type=\"box\" pos=\"" << (1.0 + 0.01 * i)
-                << " 1.0 0.5\" size=\"0.01 0.01 0.01\" contype=\"1\" "
+                << "\" type=\"box\" pos=\"" << (-7.0 + 0.01 * i)
+                << " -3.0 0.5\" size=\"0.01 0.01 0.01\" contype=\"1\" "
                    "conaffinity=\"0\"/>\n";
     }
     big_field << "    </worldbody></mujoco>\n";
@@ -950,51 +950,51 @@ TEST(MujocoGatewayExtension, VisionDecimationAndFrustumCullingMatchUnculled) {
   const std::string field_xml = R"(<mujoco model="cull_field">
   <compiler angle="radian"/>
   <worldbody>
-    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_piece" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="8" conaffinity="0" group="0"/>
-    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_robot" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="16" conaffinity="0" group="3"/>
-    <site name="field_centre" pos="8 4 0" size="0.05" group="4"/>
-    <geom name="blocker" type="box" pos="4.0 2.0 0.75" size="0.15 0.35 0.75"
+    <site name="field_centre" type="box" size="8 4 0.05" group="4"/>
+    <geom name="blocker" type="box" pos="-4.0 -2.0 0.75" size="0.15 0.35 0.75"
           contype="1" conaffinity="0"/>
   </worldbody></mujoco>)";
 
-  // Robot at (2, 2, 0), front_cam at (2.25, 2.0, 0.75) looking +X with
+  // Robot at (-6, -2, 0), front_cam at (-5.75, -2, 0.75) looking +X with
   // hfov = 1.2 rad (half=0.6, tan=0.684), vfov = 0.8 rad (half=0.4, tan=0.423),
   // max_range = 6.0 m; angled_cam rotated +90 deg yaw (+Y) and pitched up -0.15
   // rad with max_range = 6.0 m.
-  // Tag 1: (6.0, 2.0, 0.75), facing -X -> in front_cam frustum, occluded.
-  // Tag 2: (6.0, 3.5, 0.75), facing -X -> in front_cam frustum, clear.
-  // Tag 3: (6.0, 4.55, 0.75), facing -X -> near left HFOV edge of front_cam
+  // Tag 1: (-2, -2, 0.75), facing -X -> in front_cam frustum, occluded.
+  // Tag 2: (-2, -0.5, 0.75), facing -X -> in front_cam frustum, clear.
+  // Tag 3: (-2, 0.55, 0.75), facing -X -> near left HFOV edge of front_cam
   //        (dx=3.75, dy=2.55, tan=0.680 < 0.684), clear.
-  // Tag 4: (6.0, 3.2, 2.30), facing -X -> near top VFOV edge of front_cam
+  // Tag 4: (-2, -0.8, 2.30), facing -X -> near top VFOV edge of front_cam
   //        (dx=3.75, dy=1.2, dz=1.55, tan_v=0.413 < 0.423), clear of blocker.
-  // Tag 5: (0.5, 2.0, 0.75), facing +X -> behind front_cam (culled).
-  // Tag 6: (10.5, 2.0, 0.75), facing -X -> beyond max_range 6.0 m (culled).
-  // Tag 7: (3.5, 6.0, 0.75), facing -X -> outside front_cam HFOV (culled),
+  // Tag 5: (-7.5, -2, 0.75), facing +X -> behind front_cam (culled).
+  // Tag 6: (2.5, -2, 0.75), facing -X -> beyond max_range 6.0 m (culled).
+  // Tag 7: (-4.5, 2, 0.75), facing -X -> outside front_cam HFOV (culled),
   //        facing -X so back/edge for angled_cam; add Tag 8 facing -Y for
-  //        angled_cam at (2.0, 5.5, 1.3).
-  // Tag 9: (4.0, 2.0, 4.5), facing -X -> outside front_cam VFOV (culled).
+  //        angled_cam at (-6, 1.5, 1.3).
+  // Tag 9: (-4, -2, 4.5), facing -X -> outside front_cam VFOV (culled).
   const std::string tags_json = R"({
   "field": {"length": 16.0, "width": 8.0},
   "tags": [
-    {"ID": 1, "pose": {"translation": {"x": 6.0, "y": 2.0, "z": 0.75},
+    {"ID": 1, "pose": {"translation": {"x": -2.0, "y": -2.0, "z": 0.75},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
-    {"ID": 2, "pose": {"translation": {"x": 6.0, "y": 3.5, "z": 0.75},
+    {"ID": 2, "pose": {"translation": {"x": -2.0, "y": -0.5, "z": 0.75},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
-    {"ID": 3, "pose": {"translation": {"x": 6.0, "y": 4.55, "z": 0.75},
+    {"ID": 3, "pose": {"translation": {"x": -2.0, "y": 0.55, "z": 0.75},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
-    {"ID": 4, "pose": {"translation": {"x": 6.0, "y": 3.2, "z": 2.30},
+    {"ID": 4, "pose": {"translation": {"x": -2.0, "y": -0.8, "z": 2.30},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
-    {"ID": 5, "pose": {"translation": {"x": 0.5, "y": 2.0, "z": 0.75},
+    {"ID": 5, "pose": {"translation": {"x": -7.5, "y": -2.0, "z": 0.75},
       "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}},
-    {"ID": 6, "pose": {"translation": {"x": 10.5, "y": 2.0, "z": 0.75},
+    {"ID": 6, "pose": {"translation": {"x": 2.5, "y": -2.0, "z": 0.75},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
-    {"ID": 7, "pose": {"translation": {"x": 3.5, "y": 6.0, "z": 0.75},
+    {"ID": 7, "pose": {"translation": {"x": -4.5, "y": 2.0, "z": 0.75},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
-    {"ID": 8, "pose": {"translation": {"x": 2.0, "y": 5.5, "z": 1.30},
+    {"ID": 8, "pose": {"translation": {"x": -6.0, "y": 1.5, "z": 1.30},
       "rotation": {"quaternion": {"W": 0.7071067811865476, "X": 0.0, "Y": 0.0, "Z": -0.7071067811865476}}}},
-    {"ID": 9, "pose": {"translation": {"x": 4.0, "y": 2.0, "z": 4.50},
+    {"ID": 9, "pose": {"translation": {"x": -4.0, "y": -2.0, "z": 4.50},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
   ]
 })";
@@ -1045,8 +1045,8 @@ cameras = ["front_cam", "angled_cam"]
 
   MujocoGatewayExtension ext({.tests_only_skip_writes = true});
   hardware::sim::PhysicsOptions options;
-  options.start_x_m = 2.0;
-  options.start_y_m = 2.0;
+  options.start_x_m = -6.0;
+  options.start_y_m = -2.0;
   hardware::sim::PhysicsSimBackend backend(options);
   backend.SetLocalMotorTypes(config.hardware);
   ext.Configure(config, options, backend);
@@ -1116,10 +1116,10 @@ cameras = ["front_cam", "angled_cam"]
     std::array<double, 3> center;
   };
   const std::array<InFrustumTag, 4> in_frustum = {{
-      {1, {6.0, 2.0, 0.75}},
-      {2, {6.0, 3.5, 0.75}},
-      {3, {6.0, 4.55, 0.75}},
-      {4, {6.0, 3.2, 2.30}},
+      {1, {-2.0, -2.0, 0.75}},
+      {2, {-2.0, -0.5, 0.75}},
+      {3, {-2.0, 0.55, 0.75}},
+      {4, {-2.0, -0.8, 2.30}},
   }};
   for (const auto& t : in_frustum) {
     bool unculled_clear = true;
@@ -1145,11 +1145,11 @@ cameras = ["front_cam", "angled_cam"]
   const std::filesystem::path cull_only_json = dir / "cull_only_tags.json";
   std::ofstream(cull_only_json) << R"({
   "tags": [
-    {"ID": 1, "pose": {"translation": {"x": 0.5, "y": 2.0, "z": 0.75},
+    {"ID": 1, "pose": {"translation": {"x": -7.5, "y": -2.0, "z": 0.75},
       "rotation": {"quaternion": {"W": 1.0, "X": 0.0, "Y": 0.0, "Z": 0.0}}}},
-    {"ID": 2, "pose": {"translation": {"x": 10.5, "y": 2.0, "z": 0.75},
+    {"ID": 2, "pose": {"translation": {"x": 2.5, "y": -2.0, "z": 0.75},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}},
-    {"ID": 3, "pose": {"translation": {"x": 4.0, "y": 2.0, "z": 4.50},
+    {"ID": 3, "pose": {"translation": {"x": -4.0, "y": -2.0, "z": 4.50},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}
   ]
 })";
@@ -1244,28 +1244,28 @@ TEST(MujocoGatewayExtension,
   const std::string field_xml = R"(<mujoco model="det_field">
   <compiler angle="radian"/>
   <worldbody>
-    <geom name="carpet_piece" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_piece" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="8" conaffinity="0" group="0"/>
-    <geom name="carpet_robot" type="plane" pos="8 4 0" size="11 7 0.1"
+    <geom name="carpet_robot" type="plane" pos="0 0 0" size="11 7 0.1"
           contype="16" conaffinity="0" group="3"/>
-    <site name="field_centre" pos="8 4 0" size="0.05" group="4"/>
-    <geom name="pillar" type="box" pos="4.0 2.0 0.5" size="0.15 0.35 0.5"
+    <site name="field_centre" type="box" size="8 4 0.05" group="4"/>
+    <geom name="pillar" type="box" pos="-4.0 -2.0 0.5" size="0.15 0.35 0.5"
           contype="1" conaffinity="0"/>
-    <site name="goal_clear" pos="5.0 3.0 0.8" size="0.1" group="4"/>
-    <site name="goal_occluded" pos="6.0 2.0 0.5" size="0.1" group="4"/>
-    <body name="piece_vis" pos="4.2 2.8 0.075">
+    <site name="goal_clear" pos="-3.0 -1.0 0.8" size="0.1" group="4"/>
+    <site name="goal_occluded" pos="-2.0 -2.0 0.5" size="0.1" group="4"/>
+    <body name="piece_vis" pos="-3.8 -1.2 0.075">
       <freejoint name="pv_jnt"/><geom type="sphere" size="0.075" mass="0.2"/>
     </body>
-    <body name="piece_occ" pos="5.5 2.0 0.075">
+    <body name="piece_occ" pos="-2.5 -2.0 0.075">
       <freejoint name="po_jnt"/><geom type="sphere" size="0.075" mass="0.2"/>
     </body>
-    <body name="piece_behind" pos="0.5 2.0 0.075">
+    <body name="piece_behind" pos="-7.5 -2.0 0.075">
       <freejoint name="pb_jnt"/><geom type="sphere" size="0.075" mass="0.2"/>
     </body>
-    <body name="opp_red" pos="5.5 1.2 0.25">
+    <body name="opp_red" pos="-2.5 -2.8 0.25">
       <geom type="box" size="0.35 0.35 0.25" mass="20"/>
     </body>
-    <body name="ally_blue" pos="4.8 3.4 0.25">
+    <body name="ally_blue" pos="-3.2 -0.6 0.25">
       <freejoint name="ab_jnt"/>
       <geom type="box" size="0.35 0.35 0.25" mass="20"/>
     </body>
@@ -1277,7 +1277,7 @@ TEST(MujocoGatewayExtension,
   std::ofstream(dir / "swerve.xml") << ExtSwerveRobotXml();
   std::ofstream(dir / "field.xml") << field_xml;
   std::ofstream(dir / "tags.json") << R"({
-    "tags": [{"ID": 1, "pose": {"translation": {"x": 6.0, "y": 3.0, "z": 0.75},
+    "tags": [{"ID": 1, "pose": {"translation": {"x": -2.0, "y": -1.0, "z": 0.75},
       "rotation": {"quaternion": {"W": 0.0, "X": 0.0, "Y": 0.0, "Z": 1.0}}}}]
   })";
   const std::string base_toml =
@@ -1311,7 +1311,7 @@ robot_bodies = [
     const config::RobotConfig off_cfg =
         config::ParseRobotConfig((dir / "off.toml").string());
     MujocoGatewayExtension ext({.tests_only_skip_writes = true});
-    hardware::sim::PhysicsOptions options{.start_x_m = 2.0, .start_y_m = 2.0};
+    hardware::sim::PhysicsOptions options{.start_x_m = -6.0, .start_y_m = -2.0};
     hardware::sim::PhysicsSimBackend backend(options);
     backend.SetLocalMotorTypes(off_cfg.hardware);
     ext.Configure(off_cfg, options, backend);
@@ -1340,7 +1340,7 @@ objective_sites = [
   const config::RobotConfig det_cfg =
       config::ParseRobotConfig((dir / "det.toml").string());
   MujocoGatewayExtension ext({.tests_only_skip_writes = true});
-  hardware::sim::PhysicsOptions options{.start_x_m = 2.0, .start_y_m = 2.0};
+  hardware::sim::PhysicsOptions options{.start_x_m = -6.0, .start_y_m = -2.0};
   hardware::sim::PhysicsSimBackend backend(options);
   backend.SetLocalMotorTypes(det_cfg.hardware);
   ext.Configure(det_cfg, options, backend);
@@ -1391,7 +1391,7 @@ objective_sites = [
     if (d->object_class() == world::ObjectClass::FieldObjective) {
       EXPECT_EQ(d->class_id(), 11u);
       saw_obj = true;
-      // goal_clear at (5, 3, 0.8) from cam (2.25, 2.0, 0.75) -> left (+y) &
+      // goal_clear at (-3, -1, 0.8) from cam (-5.75, -2, 0.75) -> left (+y) &
       // slightly up (+z) => u < 640, v < 360.
       EXPECT_LT(d->u_center_px(), 640.0F);
       EXPECT_LT(d->v_center_px(), 360.0F);

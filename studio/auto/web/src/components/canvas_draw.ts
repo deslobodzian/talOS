@@ -99,7 +99,7 @@ function drawRoutineOverlay(
   isEvalStale: boolean,
   placedLabels: LabelBox[],
 ): void {
-  const {ctx, proj, pal, field, spec, routineEval, routineStartPose, alliance, flip} = params;
+  const {ctx, proj, pal, spec, routineEval, routineStartPose, alliance, flip} = params;
 
   if (routineEval && routineEval.segments.length > 0) {
     ctx.save();
@@ -155,7 +155,6 @@ function drawRoutineOverlay(
       routineStartPose.x_m,
       routineStartPose.y_m,
       alliance,
-      field,
       flip,
     );
     const syaw = transformAngleForAlliance(routineStartPose.yaw_rad, alliance, flip);
@@ -261,10 +260,10 @@ function drawWaypoints(
   halfWidM: number,
   placedLabels: LabelBox[],
 ): void {
-  const {ctx, proj, pal, field, spec, routineStartPose, alliance, flip, selection} = params;
+  const {ctx, proj, pal, spec, routineStartPose, alliance, flip, selection} = params;
 
   spec.waypoints.forEach((wp, i) => {
-    const pt = transformPointForAlliance(wp.x_m, wp.y_m, alliance, field, flip);
+    const pt = transformPointForAlliance(wp.x_m, wp.y_m, alliance, flip);
     const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
     const heading = transformAngleForAlliance(wp.heading_rad, alliance, flip);
     const isSel = selection?.kind === 'waypoint' && selection.index === i;
@@ -452,7 +451,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
 
   // 3. Optional AprilTag overlay
   if (showAprilTags && apriltags.length > 0) {
-    drawAprilTags({ctx, proj, pal, field, apriltags, alliance, flip});
+    drawAprilTags({ctx, proj, pal, apriltags, alliance, flip});
   }
 
   const maxHalfDimM = Math.max(halfLenM, halfWidM);
@@ -499,7 +498,6 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx,
     proj,
     pal,
-    field,
     spec,
     gateTraversals: evaluation?.gate_traversals,
     alliance,
@@ -524,7 +522,6 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx,
     proj,
     pal,
-    field,
     spec,
     evaluation,
     alliance,
@@ -544,7 +541,6 @@ export function drawFieldScene(params: DrawFieldParams): void {
     ctx,
     proj,
     pal,
-    field,
     fp,
     halfLenM,
     halfWidM,

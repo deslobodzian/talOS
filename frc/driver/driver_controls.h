@@ -44,6 +44,7 @@ struct TeleopDriveOverrides {
   std::optional<bool> field_oriented_override;
   std::optional<double> omega_override_radps;
   std::optional<double> heading_override_rad;
+  // False drives from the Blue Alliance station's view on either alliance.
   bool alliance_flip{true};
 };
 

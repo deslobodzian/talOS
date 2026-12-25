@@ -4,8 +4,8 @@ Exports static field geometry (boxes, cylinders, convex-hull meshes) as a
 self-contained glTF 2.0 binary with no external URIs, images, or MuJoCo runtime
 dependency (stdlib-only Python 3.9+).
 
-Frame: input items live in a Z-up field frame (+x downfield, +y across, +z up,
-metres). glTF 2.0 is Y-up, so the root node ("field") carries GLTF_ROOT_ROTATION
+Frame: input items live in a Z-up field frame (+x toward the Blue wall, +y
+across, +z up, metres). glTF 2.0 is Y-up, so the root node ("field") carries GLTF_ROOT_ROTATION
 (-90 deg about +x), mapping field (x, y, z) -> glTF (x, z, -y). A Z-up viewer
 rotates the loaded scene back by +90 deg about +x.
 """

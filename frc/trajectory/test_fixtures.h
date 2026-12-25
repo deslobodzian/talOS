@@ -9,9 +9,15 @@
 #include <stdexcept>
 #include <string>
 
+#include "frc/trajectory/alliance_flip.h"
+#include "frc/trajectory/choreo.h"
 #include "rules_cc/cc/runfiles/runfiles.h"
 
 namespace frc::trajectory::testing {
+
+// The field the fixtures are drawn on.
+inline constexpr FieldDimensions kFixtureField{.length_m = 16.0,
+                                               .width_m = 8.0};
 
 inline std::string FixturePath(const char* env) {
   std::string error;
@@ -24,6 +30,10 @@ inline std::string FixturePath(const char* env) {
                              error);
   }
   return runfiles->Rlocation(location);
+}
+
+inline LoadResult LoadFixture(const char* env) {
+  return LoadChoreoFile(FixturePath(env), kFixtureField);
 }
 
 }  // namespace frc::trajectory::testing

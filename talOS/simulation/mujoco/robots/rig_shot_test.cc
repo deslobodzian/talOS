@@ -22,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <numbers>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -50,7 +51,9 @@ using hardware::MotorRequest;
 // The example's numbers (examples/mujoco_rig/README.md "The shot"): its
 // start pose, its teleop bindings' speeds, its schedule.
 constexpr hardware::sim::PhysicsOptions kStartPose{
-    .start_x_m = 1.907, .start_y_m = 5.302, .start_yaw_rad = 2.705};
+    .start_x_m = 6.093,
+    .start_y_m = -1.302,
+    .start_yaw_rad = 2.705 - std::numbers::pi};
 constexpr double kFlywheelRps = 43.0;
 constexpr double kFeederRps = 30.0;
 constexpr uint64_t kTickUs = 5000;

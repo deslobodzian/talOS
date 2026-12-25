@@ -777,7 +777,8 @@ Response EvaluatePathRequest(const WorkspaceState& state,
   }
 }
 
-Response ImportChoreoRequest(std::string_view body) {
+Response ImportChoreoRequest(const WorkspaceState& state,
+                             std::string_view body) {
   const json req = json::parse(body.begin(), body.end(), nullptr,
                                /*allow_exceptions=*/false);
   if (req.is_discarded() || !req.is_object() || !req.contains("choreo_json")) {
@@ -860,7 +861,7 @@ Response ImportChoreoRequest(std::string_view body) {
   }
 
   const frc::trajectory::LoadResult loaded =
-      ParseChoreo(choreo_text, "import-choreo");
+      ParseChoreo(choreo_text, "import-choreo", state.field);
   if (!loaded.ok()) {
     return JsonResponse(kHttpStatusBadRequest,
                         {{"ok", false}, {"error", loaded.error}});

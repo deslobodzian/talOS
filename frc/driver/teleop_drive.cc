@@ -274,10 +274,10 @@ TeleopDriveCommand TeleopDrive::Step(const TeleopDriveInput& input) {
       input.field_oriented_override.value_or(frame_.enabled());
   const bool field_aligned =
       (has_override && !frame_.rezeroed()) || frame_.field_aligned();
-  const bool flip_for_red = input.alliance_red && field_aligned;
+  const bool flip_for_blue = !input.alliance_red && field_aligned;
   const auto [vx, vy] =
       frame_.Resolve(shaped.vx_mps, shaped.vy_mps, shaped.translation_neutral,
-                     heading_fresh, active_yaw_rad, use_field, flip_for_red);
+                     heading_fresh, active_yaw_rad, use_field, flip_for_blue);
 
   commanding_ = true;
   return {.action = TeleopDriveCommand::Action::kSend,

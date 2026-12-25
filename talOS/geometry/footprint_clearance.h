@@ -1,9 +1,9 @@
 #pragma once
 
 // Exact signed-distance clearance between a rotated rectangular robot bumper
-// footprint and a field's floor perimeter (`[0, length_m] x [0, width_m]`)
-// plus static keep-out structures (oriented/axis-aligned boxes and convex or
-// general simple 2D polygons) (REQ-DEV-57).
+// footprint and a field's floor perimeter (`length_m x width_m`, centred on the
+// origin) plus static keep-out structures (oriented/axis-aligned boxes and
+// convex or general simple 2D polygons) (REQ-DEV-57).
 //
 // Pure, zero-external-dependency geometry (depends only on
 // `//talOS/configuration:field_config` and the C++ standard library). Never
@@ -34,7 +34,7 @@ inline constexpr std::string_view kFieldPerimeterYMinName =
 inline constexpr std::string_view kFieldPerimeterYMaxName =
     "field_perimeter_y_max";
 
-// 2D pose in the full-field Blue-origin frame (+X downfield, +Y left, CCW+
+// 2D pose in the field frame (+X toward the Blue wall, +Y left, CCW+
 // yaw_rad).
 struct FootprintPose2d {
   double x_m{0.0};

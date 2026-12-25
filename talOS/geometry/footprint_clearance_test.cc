@@ -61,7 +61,7 @@ TEST(FootprintClearanceTest,
 
   // Place robot diagonally southwest of the wall corner (4.0287, 1.2786) at
   // 45 degrees so the front face runs parallel to the corner diagonal while
-  // staying well clear of the south perimeter wall y = 0.
+  // staying well clear of the perimeter walls.
   constexpr double kOffsetM = 0.35;
   const FootprintPose2d pose{
       .x_m = kWallXMinM - kOffsetM,
@@ -123,23 +123,26 @@ TEST(FootprintClearanceTest, FortyCentimeterWallPenetrationReportsExactDepth) {
 }
 
 // REQ-DEV-57: Exact clearance of a 0.753 x 0.905 m bumper centered in a narrow
-// corridor Y in [0, 1.2786], X in [4.0287, 5.2225] at 0 deg (~0.1868 m),
-// 90 deg (~0.2628 m), 45 deg (~0.0531 m), and worst-case diagonal (~0.0506 m).
+// corridor 1.2786 m wide along the south wall, X in [4.0287, 5.2225], at 0 deg
+// (~0.1868 m), 90 deg (~0.2628 m), 45 deg (~0.0531 m), and worst-case diagonal
+// (~0.0506 m).
 TEST(FootprintClearanceTest,
      NarrowCorridorExactClearanceAtZeroNinetyFortyFiveAndWorstCase) {
   constexpr double kCorridorXMinM = 4.0287;
   constexpr double kCorridorXMaxM = 5.2225;
   constexpr double kCorridorWidthM = 1.2786;
-  constexpr double kWallTopYM = 3.0;
+  constexpr double kSouthWallYM = -kFieldWidthM / 2.0;
+  constexpr double kWallTopYM = kSouthWallYM + 3.0;
+  constexpr double kHalfCorridorM = kCorridorWidthM / 2.0;
   constexpr double kCenterXM = (kCorridorXMinM + kCorridorXMaxM) / 2.0;
-  constexpr double kCenterYM = kCorridorWidthM / 2.0;
+  constexpr double kCenterYM = kSouthWallYM + kHalfCorridorM;
   constexpr double kHalfLM = kChassisFootprint.length_m / 2.0;
   constexpr double kHalfWM = kChassisFootprint.width_m / 2.0;
 
   FieldConfig field{.length_m = kFieldLengthM, .width_m = kFieldWidthM};
-  field.keepouts.push_back(MakeAxisAlignedBox("north_corridor_wall",
-                                              kCorridorXMinM, kCorridorXMaxM,
-                                              kCorridorWidthM, kWallTopYM));
+  field.keepouts.push_back(
+      MakeAxisAlignedBox("north_corridor_wall", kCorridorXMinM, kCorridorXMaxM,
+                         kSouthWallYM + kCorridorWidthM, kWallTopYM));
 
   // 0 degrees: half-extent in Y is width_m / 2 = 0.4525 m -> 0.1868 m clear.
   {
@@ -148,7 +151,7 @@ TEST(FootprintClearanceTest,
         kChassisFootprint, field);
     EXPECT_FALSE(res.collided);
     EXPECT_FALSE(res.below_margin);
-    EXPECT_NEAR(res.min_clearance_m, kCenterYM - kHalfWM, kTightTolM);
+    EXPECT_NEAR(res.min_clearance_m, kHalfCorridorM - kHalfWM, kTightTolM);
     EXPECT_NEAR(res.min_clearance_m, 0.1868, 1e-4);
   }
 
@@ -161,14 +164,14 @@ TEST(FootprintClearanceTest,
         kChassisFootprint, field);
     EXPECT_FALSE(res.collided);
     EXPECT_FALSE(res.below_margin);
-    EXPECT_NEAR(res.min_clearance_m, kCenterYM - kHalfLM, kTightTolM);
+    EXPECT_NEAR(res.min_clearance_m, kHalfCorridorM - kHalfLM, kTightTolM);
     EXPECT_NEAR(res.min_clearance_m, 0.2628, 1e-4);
   }
 
   // 45 degrees: half-extent in Y is (hl + hw) / sqrt(2) -> ~0.0531 m clear.
   {
     const double expected_45_m =
-        kCenterYM - (kHalfLM + kHalfWM) / std::numbers::sqrt2;
+        kHalfCorridorM - (kHalfLM + kHalfWM) / std::numbers::sqrt2;
     const auto res = ComputeFootprintClearance(
         FootprintPose2d{.x_m = kCenterXM,
                         .y_m = kCenterYM,
@@ -184,7 +187,8 @@ TEST(FootprintClearanceTest,
   // equals diagonal half-length hypot(hl, hw) -> ~0.0506 m (~5.1 cm).
   {
     const double worst_yaw_rad = std::atan2(kHalfLM, kHalfWM);
-    const double expected_worst_m = kCenterYM - std::hypot(kHalfLM, kHalfWM);
+    const double expected_worst_m =
+        kHalfCorridorM - std::hypot(kHalfLM, kHalfWM);
     const auto res = ComputeFootprintClearance(
         FootprintPose2d{
             .x_m = kCenterXM, .y_m = kCenterYM, .yaw_rad = worst_yaw_rad},
@@ -203,7 +207,7 @@ TEST(FootprintClearanceTest,
           .x_m = kCenterXM, .y_m = kCenterYM + kShiftM, .yaw_rad = 0.0},
       kChassisFootprint, field);
   EXPECT_EQ(shifted_north.structure_name, "north_corridor_wall");
-  EXPECT_NEAR(shifted_north.min_clearance_m, kCenterYM - kHalfWM - kShiftM,
+  EXPECT_NEAR(shifted_north.min_clearance_m, kHalfCorridorM - kHalfWM - kShiftM,
               kTightTolM);
 
   const auto shifted_south = ComputeFootprintClearance(
@@ -211,7 +215,7 @@ TEST(FootprintClearanceTest,
           .x_m = kCenterXM, .y_m = kCenterYM - kShiftM, .yaw_rad = 0.0},
       kChassisFootprint, field);
   EXPECT_EQ(shifted_south.structure_name, kFieldPerimeterYMinName);
-  EXPECT_NEAR(shifted_south.min_clearance_m, kCenterYM - kHalfWM - kShiftM,
+  EXPECT_NEAR(shifted_south.min_clearance_m, kHalfCorridorM - kHalfWM - kShiftM,
               kTightTolM);
 }
 
@@ -224,8 +228,8 @@ TEST(FootprintClearanceTest, OrientedBoxKeepoutExactDistancesAndContact) {
   field.keepouts.push_back(FieldKeepout{
       .name = "rotated_block",
       .kind = FieldKeepoutKind::kBox,
-      .x_m = 8.0,
-      .y_m = 4.0,
+      .x_m = 0.0,
+      .y_m = 0.0,
       .length_m = 2.0,
       .width_m = 1.0,
       .yaw_rad = kYawRad,
@@ -238,8 +242,8 @@ TEST(FootprintClearanceTest, OrientedBoxKeepoutExactDistancesAndContact) {
   const double s = std::sin(kYawRad);
   const double center_dist_m = 1.0 + 0.5 + kGapM;
   const auto separated =
-      ComputeFootprintClearance(FootprintPose2d{.x_m = 8.0 + center_dist_m * c,
-                                                .y_m = 4.0 + center_dist_m * s,
+      ComputeFootprintClearance(FootprintPose2d{.x_m = center_dist_m * c,
+                                                .y_m = center_dist_m * s,
                                                 .yaw_rad = kYawRad},
                                 kUnitSquare, field);
   EXPECT_FALSE(separated.collided);
@@ -249,11 +253,10 @@ TEST(FootprintClearanceTest, OrientedBoxKeepoutExactDistancesAndContact) {
   // Exact boundary contact -> 0.0 m clearance, collided == false, below_margin
   // == true.
   const double touch_dist_m = 1.0 + 0.5;
-  const auto touching =
-      ComputeFootprintClearance(FootprintPose2d{.x_m = 8.0 + touch_dist_m * c,
-                                                .y_m = 4.0 + touch_dist_m * s,
-                                                .yaw_rad = kYawRad},
-                                kUnitSquare, field);
+  const auto touching = ComputeFootprintClearance(
+      FootprintPose2d{
+          .x_m = touch_dist_m * c, .y_m = touch_dist_m * s, .yaw_rad = kYawRad},
+      kUnitSquare, field);
   EXPECT_FALSE(touching.collided);
   EXPECT_TRUE(touching.below_margin);
   EXPECT_EQ(touching.structure_name, "rotated_block");
@@ -262,8 +265,8 @@ TEST(FootprintClearanceTest, OrientedBoxKeepoutExactDistancesAndContact) {
   // Penetration by 0.15 m along rotated local +X axis -> -0.15 m.
   constexpr double kDepthM = 0.15;
   const auto penetrating = ComputeFootprintClearance(
-      FootprintPose2d{.x_m = 8.0 + (touch_dist_m - kDepthM) * c,
-                      .y_m = 4.0 + (touch_dist_m - kDepthM) * s,
+      FootprintPose2d{.x_m = (touch_dist_m - kDepthM) * c,
+                      .y_m = (touch_dist_m - kDepthM) * s,
                       .yaw_rad = kYawRad},
       kUnitSquare, field);
   EXPECT_TRUE(penetrating.collided);
@@ -274,10 +277,10 @@ TEST(FootprintClearanceTest, OrientedBoxKeepoutExactDistancesAndContact) {
   // Euclidean vertex-to-vertex distance (sqrt(2) * gap), not SAT axis gap.
   FieldConfig corner_field{.length_m = kFieldLengthM, .width_m = kFieldWidthM};
   corner_field.keepouts.push_back(
-      MakeAxisAlignedBox("corner_box", 4.0, 5.0, 3.0, 4.0));
+      MakeAxisAlignedBox("corner_box", 4.0, 5.0, -1.0, 0.0));
   const auto diagonal = ComputeFootprintClearance(
       FootprintPose2d{
-          .x_m = 5.0 + 0.5 + 0.3, .y_m = 4.0 + 0.5 + 0.4, .yaw_rad = 0.0},
+          .x_m = 5.0 + 0.5 + 0.3, .y_m = 0.0 + 0.5 + 0.4, .yaw_rad = 0.0},
       kUnitSquare, corner_field);
   EXPECT_FALSE(diagonal.collided);
   EXPECT_EQ(diagonal.structure_name, "corner_box");
@@ -287,10 +290,10 @@ TEST(FootprintClearanceTest, OrientedBoxKeepoutExactDistancesAndContact) {
 // REQ-DEV-57: General simple polygons (both convex and concave L-shape, CCW or
 // CW winding) compute exact clearance without convex-hull false collisions.
 TEST(FootprintClearanceTest, ConcaveAndConvexPolygonsHandleBothWindings) {
-  // L-shaped keep-out occupying [4, 6] x [3, 4] union [4, 5] x [4, 5].
-  // Concave pocket occupies [5, 6] x [4, 5] (inside convex hull, outside L!).
+  // L-shaped keep-out occupying [4, 6] x [-1, 0] union [4, 5] x [0, 1].
+  // Concave pocket occupies [5, 6] x [0, 1] (inside convex hull, outside L!).
   const std::vector<FieldPoint2d> ccw_l = {
-      {4.0, 3.0}, {6.0, 3.0}, {6.0, 4.0}, {5.0, 4.0}, {5.0, 5.0}, {4.0, 5.0},
+      {4.0, -1.0}, {6.0, -1.0}, {6.0, 0.0}, {5.0, 0.0}, {5.0, 1.0}, {4.0, 1.0},
   };
   std::vector<FieldPoint2d> cw_l = ccw_l;
   std::reverse(cw_l.begin(), cw_l.end());
@@ -305,29 +308,29 @@ TEST(FootprintClearanceTest, ConcaveAndConvexPolygonsHandleBothWindings) {
         .vertices = vertices,
     });
 
-    // Inside concave pocket at (5.5, 4.5): bumper spans [5.2, 5.8] x
-    // [4.2, 4.8], exactly 0.20 m clear of both arms (convex hull would falsely
+    // Inside concave pocket at (5.5, 0.5): bumper spans [5.2, 5.8] x
+    // [0.2, 0.8], exactly 0.20 m clear of both arms (convex hull would falsely
     // collide!).
     const auto pocket = ComputeFootprintClearance(
-        FootprintPose2d{.x_m = 5.5, .y_m = 4.5, .yaw_rad = 0.0}, kSmallBumper,
+        FootprintPose2d{.x_m = 5.5, .y_m = 0.5, .yaw_rad = 0.0}, kSmallBumper,
         field);
     EXPECT_FALSE(pocket.collided);
     EXPECT_EQ(pocket.structure_name, "l_barrier");
     EXPECT_NEAR(pocket.min_clearance_m, 0.20, kTightTolM);
 
     // Clip 0.10 m into the vertical arm at x = 5.0 (bumper spans [4.9, 5.5] x
-    // [4.2, 4.8]).
+    // [0.2, 0.8]).
     const auto clip_arm = ComputeFootprintClearance(
-        FootprintPose2d{.x_m = 5.2, .y_m = 4.5, .yaw_rad = 0.0}, kSmallBumper,
+        FootprintPose2d{.x_m = 5.2, .y_m = 0.5, .yaw_rad = 0.0}, kSmallBumper,
         field);
     EXPECT_TRUE(clip_arm.collided);
     EXPECT_EQ(clip_arm.structure_name, "l_barrier");
     EXPECT_NEAR(clip_arm.min_clearance_m, -0.10, kTightTolM);
 
-    // Clip 0.08 m into the reflex inner corner (5, 4) (bumper spans
-    // [4.92, 5.52] x [3.92, 4.52]).
+    // Clip 0.08 m into the reflex inner corner (5, 0) (bumper spans
+    // [4.92, 5.52] x [-0.08, 0.52]).
     const auto clip_reflex = ComputeFootprintClearance(
-        FootprintPose2d{.x_m = 5.22, .y_m = 4.22, .yaw_rad = 0.0}, kSmallBumper,
+        FootprintPose2d{.x_m = 5.22, .y_m = 0.22, .yaw_rad = 0.0}, kSmallBumper,
         field);
     EXPECT_TRUE(clip_reflex.collided);
     EXPECT_EQ(clip_reflex.structure_name, "l_barrier");
@@ -336,42 +339,48 @@ TEST(FootprintClearanceTest, ConcaveAndConvexPolygonsHandleBothWindings) {
 }
 
 // REQ-DEV-57: Field perimeter wall checks report exact signed distance for all
-// four walls, including rotated corners overhanging outside [0, L] x [0, W].
+// four walls, including rotated corners overhanging outside [-L/2, L/2] x
+// [-W/2, W/2].
 TEST(FootprintClearanceTest, FieldPerimeterWallClippingOnAllFourWalls) {
   const FieldConfig field{.length_m = kFieldLengthM, .width_m = kFieldWidthM};
   constexpr RectangularFootprint kBox{.length_m = 1.0, .width_m = 0.6};
+  constexpr double kHalfLengthM = kFieldLengthM / 2.0;
+  constexpr double kHalfWidthM = kFieldWidthM / 2.0;
 
-  // West wall (x = 0): rotated 45 deg so center is inside floor at x = 0.50 m
+  // West wall (x = -L/2): rotated 45 deg so center is inside floor by 0.50 m
   // while the rotated corner extends (0.5 + 0.3) / sqrt(2) = 0.565685 m past
-  // center -> clips outside x = 0 by ~0.065685 m.
+  // center -> clips outside the wall by ~0.065685 m.
   const double rotated_reach_m = (0.5 + 0.3) / std::numbers::sqrt2;
   const auto west = ComputeFootprintClearance(
-      FootprintPose2d{
-          .x_m = 0.50, .y_m = 4.0, .yaw_rad = std::numbers::pi / 4.0},
+      FootprintPose2d{.x_m = -kHalfLengthM + 0.50,
+                      .y_m = 0.0,
+                      .yaw_rad = std::numbers::pi / 4.0},
       kBox, field);
   EXPECT_TRUE(west.collided);
   EXPECT_EQ(west.structure_name, kFieldPerimeterXMinName);
   EXPECT_NEAR(west.min_clearance_m, 0.50 - rotated_reach_m, kTightTolM);
 
-  // East wall (x = L): 0.03 m inside -> clear but below default 0.05 m margin.
+  // East wall (x = L/2): 0.03 m inside -> clear but below default 0.05 m
+  // margin.
   const auto east = ComputeFootprintClearance(
-      FootprintPose2d{.x_m = kFieldLengthM - 0.53, .y_m = 4.0, .yaw_rad = 0.0},
+      FootprintPose2d{.x_m = kHalfLengthM - 0.53, .y_m = 0.0, .yaw_rad = 0.0},
       kBox, field);
   EXPECT_FALSE(east.collided);
   EXPECT_TRUE(east.below_margin);
   EXPECT_EQ(east.structure_name, kFieldPerimeterXMaxName);
   EXPECT_NEAR(east.min_clearance_m, 0.03, kTightTolM);
 
-  // South wall (y = 0): clipped by 0.12 m.
+  // South wall (y = -W/2): clipped by 0.12 m.
   const auto south = ComputeFootprintClearance(
-      FootprintPose2d{.x_m = 8.0, .y_m = 0.18, .yaw_rad = 0.0}, kBox, field);
+      FootprintPose2d{.x_m = 0.0, .y_m = -kHalfWidthM + 0.18, .yaw_rad = 0.0},
+      kBox, field);
   EXPECT_TRUE(south.collided);
   EXPECT_EQ(south.structure_name, kFieldPerimeterYMinName);
   EXPECT_NEAR(south.min_clearance_m, -0.12, kTightTolM);
 
-  // North wall (y = W): clipped by 0.25 m.
+  // North wall (y = W/2): clipped by 0.25 m.
   const auto north = ComputeFootprintClearance(
-      FootprintPose2d{.x_m = 8.0, .y_m = kFieldWidthM - 0.05, .yaw_rad = 0.0},
+      FootprintPose2d{.x_m = 0.0, .y_m = kHalfWidthM - 0.05, .yaw_rad = 0.0},
       kBox, field);
   EXPECT_TRUE(north.collided);
   EXPECT_EQ(north.structure_name, kFieldPerimeterYMaxName);
@@ -387,16 +396,16 @@ TEST(FootprintClearanceTest, EvaluateFootprintClearanceTracksWorstAndSpans) {
 [[keepout]]
 name = "north_block"
 kind = "box"
-x_min_m = 4.0
-x_max_m = 5.2
-y_min_m = 1.3
-y_max_m = 3.0
+x_min_m = -4.0
+x_max_m = -2.8
+y_min_m = -2.7
+y_max_m = -1.0
 
 [[keepout]]
 name = "mid_pillar"
 kind = "box"
-x_m = 8.0
-y_m = 4.0
+x_m = 0.0
+y_m = 0.0
 length_m = 1.0
 width_m = 1.0
 )",
@@ -405,13 +414,17 @@ width_m = 1.0
   constexpr RectangularFootprint kBumper{.length_m = 0.8, .width_m = 0.8};
   constexpr double kMarginM = 0.10;
   const std::vector<FootprintPose2d> poses = {
-      {.x_m = 2.0, .y_m = 4.0, .yaw_rad = 0.0},   // 0: well clear (> 1.5 m)
-      {.x_m = 4.6, .y_m = 0.85, .yaw_rad = 0.0},  // 1: 0.05 m from north_block
-      {.x_m = 4.6, .y_m = 0.88, .yaw_rad = 0.0},  // 2: 0.02 m from north_block
-      {.x_m = 6.5, .y_m = 4.0, .yaw_rad = 0.0},   // 3: 0.60 m from mid_pillar
-      {.x_m = 7.15, .y_m = 4.0, .yaw_rad = 0.0},  // 4: -0.05 m into mid_pillar
-      {.x_m = 7.30, .y_m = 4.0, .yaw_rad = 0.0},  // 5: -0.20 m into mid_pillar
-      {.x_m = 10.0, .y_m = 4.0, .yaw_rad = 0.0},  // 6: well clear
+      {.x_m = -6.0, .y_m = 0.0, .yaw_rad = 0.0},  // 0: well clear (> 1.5 m)
+      {.x_m = -3.4,
+       .y_m = -3.15,
+       .yaw_rad = 0.0},  // 1: 0.05 m from north_block
+      {.x_m = -3.4,
+       .y_m = -3.12,
+       .yaw_rad = 0.0},                            // 2: 0.02 m from north_block
+      {.x_m = -1.5, .y_m = 0.0, .yaw_rad = 0.0},   // 3: 0.60 m from mid_pillar
+      {.x_m = -0.85, .y_m = 0.0, .yaw_rad = 0.0},  // 4: -0.05 m into mid_pillar
+      {.x_m = -0.70, .y_m = 0.0, .yaw_rad = 0.0},  // 5: -0.20 m into mid_pillar
+      {.x_m = 2.0, .y_m = 0.0, .yaw_rad = 0.0},    // 6: well clear
   };
 
   const FootprintClearanceEvaluation eval =

@@ -5,6 +5,7 @@
 import {
   type CanvasProjection,
   clamp,
+  clampToField,
   effectiveWaypointTangent,
   fieldToCanvas,
   nearestArcLengthForPoint,
@@ -57,21 +58,20 @@ export function snapBluePoint(
   field: FieldDimensions,
   gridSnapM: GridSnapM,
 ): {x_m: number; y_m: number} {
-  const snappedDisplayX = clamp(
+  const snappedDisplayX = clampToField(
     snapToGrid(displayPt.x_m, gridSnapM),
+    field.length_m,
     FIELD_MARGIN_M,
-    field.length_m - FIELD_MARGIN_M,
   );
-  const snappedDisplayY = clamp(
+  const snappedDisplayY = clampToField(
     snapToGrid(displayPt.y_m, gridSnapM),
+    field.width_m,
     FIELD_MARGIN_M,
-    field.width_m - FIELD_MARGIN_M,
   );
   const blue = transformPointForAlliance(
     snappedDisplayX,
     snappedDisplayY,
     alliance,
-    field,
     flip,
   );
   return {
@@ -89,7 +89,6 @@ export function hitTestFieldCanvas(params: {
   evaluation: EvaluateSuccessResponse | null;
   alliance: Alliance;
   flip: AllianceFlip;
-  field: FieldDimensions;
   selection: Selection;
   isViewerMode: boolean;
 }): CanvasHitResult {
@@ -102,7 +101,6 @@ export function hitTestFieldCanvas(params: {
     evaluation,
     alliance,
     flip,
-    field,
     selection,
     isViewerMode,
   } = params;
@@ -115,7 +113,7 @@ export function hitTestFieldCanvas(params: {
   ) {
     const i = selection.index;
     const wp = spec.waypoints[i];
-    const pt = transformPointForAlliance(wp.x_m, wp.y_m, alliance, field, flip);
+    const pt = transformPointForAlliance(wp.x_m, wp.y_m, alliance, flip);
     const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
     const tang = effectiveWaypointTangent(spec.waypoints, i);
     const tangAngle = transformAngleForAlliance(tang.angleRad, alliance, flip);
@@ -152,7 +150,7 @@ export function hitTestFieldCanvas(params: {
       }
     }
     for (const i of gateOrder) {
-      const geom = computeGateLaneGeometry(gates[i], alliance, field, flip);
+      const geom = computeGateLaneGeometry(gates[i], alliance, flip);
       if (!geom) continue;
       const cEntry = fieldToCanvas(geom.entry.x_m, geom.entry.y_m, proj);
       const cExit = fieldToCanvas(geom.exit.x_m, geom.exit.y_m, proj);
@@ -199,7 +197,7 @@ export function hitTestFieldCanvas(params: {
   // 2. Waypoints.
   for (let i = 0; i < spec.waypoints.length; i++) {
     const wp = spec.waypoints[i];
-    const pt = transformPointForAlliance(wp.x_m, wp.y_m, alliance, field, flip);
+    const pt = transformPointForAlliance(wp.x_m, wp.y_m, alliance, flip);
     const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
     if (Math.hypot(px - c.x, py - c.y) <= WAYPOINT_HIT_RADIUS_PX) {
       return {kind: 'waypoint', index: i};
@@ -218,7 +216,7 @@ export function hitTestFieldCanvas(params: {
   // 4. Obstacles.
   for (let i = 0; i < spec.obstacles.length; i++) {
     const obs = spec.obstacles[i];
-    const pt = transformPointForAlliance(obs.x_m, obs.y_m, alliance, field, flip);
+    const pt = transformPointForAlliance(obs.x_m, obs.y_m, alliance, flip);
     const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
     const rPx = Math.max(12, obs.radius_m * proj.scale);
     if (Math.hypot(px - c.x, py - c.y) <= rPx) {
@@ -228,7 +226,7 @@ export function hitTestFieldCanvas(params: {
 
   // 4b. Gate lane interior (select or drag whole gate).
   for (let i = 0; i < gates.length; i++) {
-    const geom = computeGateLaneGeometry(gates[i], alliance, field, flip);
+    const geom = computeGateLaneGeometry(gates[i], alliance, flip);
     if (!geom) continue;
     const quad = [
       geom.entry_left,

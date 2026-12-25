@@ -142,28 +142,28 @@ TEST(FieldOrientedFrame, WaitsForNeutralOnHeadingDropAndRotatesByOffset) {
   EXPECT_DOUBLE_EQ(vy5, 0.0);
 }
 
-TEST(FieldOrientedFrame, RedAllianceFlipRotatesDriverForwardByPiInFieldFrame) {
+TEST(FieldOrientedFrame, BlueAllianceFlipRotatesDriverForwardByPiInFieldFrame) {
   FieldOrientedFrame frame{true};
   frame.OnUnarmedStep(true, true, true);
   frame.SyncFieldFrame();
   EXPECT_TRUE(frame.field_aligned());
   EXPECT_FALSE(frame.rezeroed());
 
-  // Robot facing away from Red wall (Blue-origin yaw = pi): pushing stick
-  // forward (+2, 0) on Red alliance drives robot forward (+2, 0).
-  const auto [vx_red, vy_red] =
+  // Robot facing away from Blue wall (field yaw = pi): pushing stick
+  // forward (+2, 0) on Blue alliance drives robot forward (+2, 0).
+  const auto [vx_blue, vy_blue] =
       frame.Resolve(2.0, 0.0, false, true, std::numbers::pi, true, true);
-  EXPECT_NEAR(vx_red, 2.0, 1e-12);
-  EXPECT_NEAR(vy_red, 0.0, 1e-12);
+  EXPECT_NEAR(vx_blue, 2.0, 1e-12);
+  EXPECT_NEAR(vy_blue, 0.0, 1e-12);
 
-  // Pushing stick left (0, +2) on Red alliance with yaw = pi drives robot
+  // Pushing stick left (0, +2) on Blue alliance with yaw = pi drives robot
   // left (0, +2).
   const auto [vx_left, vy_left] =
       frame.Resolve(0.0, 2.0, false, true, std::numbers::pi, true, true);
   EXPECT_NEAR(vx_left, 0.0, 1e-12);
   EXPECT_NEAR(vy_left, 2.0, 1e-12);
 
-  // Robot-relative override never flips even with flip_for_red = true.
+  // Robot-relative override never flips even with flip_for_blue = true.
   const auto [vx_robot, vy_robot] =
       frame.Resolve(2.0, 0.0, false, true, 0.0, false, true);
   EXPECT_DOUBLE_EQ(vx_robot, 2.0);

@@ -185,7 +185,7 @@ steps = [
 
 // sample_path.path.json: the waypoints differ by shape.
 constexpr std::string_view kPathHead = R"({
-  "version": 1,
+  "version": 2,
   "name": "sample_path",
   "sample_spacing_m": 0.1,
   "default_corridor_m": 0.35,

@@ -27,8 +27,8 @@ export const MOCK_FIELD_KEEPOUTS: T.FieldKeepout[] = [
   {
     name: 'north_barrier',
     kind: 'box',
-    x_m: 8.25,
-    y_m: 7.45,
+    x_m: 0,
+    y_m: 3.35,
     length_m: 1.6,
     width_m: 0.4,
     yaw_rad: 0,
@@ -37,10 +37,10 @@ export const MOCK_FIELD_KEEPOUTS: T.FieldKeepout[] = [
     name: 'south_divider',
     kind: 'polygon',
     vertices: [
-      [7.6, 0.5],
-      [8.9, 0.5],
-      [8.9, 1.0],
-      [7.6, 1.0],
+      [-0.65, -3.6],
+      [0.65, -3.6],
+      [0.65, -3.1],
+      [-0.65, -3.1],
     ],
   },
 ];
@@ -69,21 +69,21 @@ export const MOCK_DYNAMICS: T.DynamicsSummary = {
 };
 
 const CYCLE_PATH: T.SpatialPathSpec = {
-  version: 1,
+  version: 2,
   name: 'center_cycle',
   sample_spacing_m: 0.1,
   default_corridor_m: 0.42,
   default_max_speed_mps: 3.2,
   default_max_accel_mps2: 3.0,
   waypoints: [
-    {x_m: 1.8, y_m: 4.1, heading_rad: 0, stop: true, stop_dwell_s: 0.35},
-    {x_m: 6.0, y_m: 5.5, heading_rad: 0.15},
-    {x_m: 8.6, y_m: 4.1, heading_rad: Math.PI, stop: true, stop_dwell_s: 0.4},
+    {x_m: -6.45, y_m: 0, heading_rad: 0, stop: true, stop_dwell_s: 0.35},
+    {x_m: -2.25, y_m: 1.4, heading_rad: 0.15},
+    {x_m: 0.35, y_m: 0, heading_rad: Math.PI, stop: true, stop_dwell_s: 0.4},
   ],
   zones: [
     {name: 'pickup_approach', s_start_m: 2.0, s_end_m: 5.0, max_speed_mps: 2.2},
   ],
-  obstacles: [{name: 'center_pillar', x_m: 6.1, y_m: 4.1, radius_m: 0.48}],
+  obstacles: [{name: 'center_pillar', x_m: -2.15, y_m: 0, radius_m: 0.48}],
   events: [
     {name: 'intake_deploy', s_m: 1.5, action: 'intake_on'},
     {name: 'arm_stage', s_m: 4.0, action: 'arm_ready'},
@@ -92,15 +92,15 @@ const CYCLE_PATH: T.SpatialPathSpec = {
 };
 
 const SPRINT_PATH: T.SpatialPathSpec = {
-  version: 1,
+  version: 2,
   name: 'side_sprint',
   sample_spacing_m: 0.1,
   default_corridor_m: 0.4,
   default_max_speed_mps: 4.5,
   default_max_accel_mps2: 5.0,
   waypoints: [
-    {x_m: 1.7, y_m: 6.6, heading_rad: 0, stop: true},
-    {x_m: 5.8, y_m: 6.8, heading_rad: 0, stop: true},
+    {x_m: -6.55, y_m: 2.5, heading_rad: 0, stop: true},
+    {x_m: -2.45, y_m: 2.7, heading_rad: 0, stop: true},
   ],
   zones: [],
   obstacles: [],
@@ -141,7 +141,9 @@ function mockPoseWallClearance(
     if (c.y_m > maxY) maxY = c.y_m;
   }
 
-  let bestClr = minX;
+  const halfLengthM = field.length_m / 2;
+  const halfWidthM = field.width_m / 2;
+  let bestClr = minX + halfLengthM;
   let bestName = 'field_perimeter_x_min';
   const check = (clr: number, name: string) => {
     if (clr < bestClr) {
@@ -149,9 +151,9 @@ function mockPoseWallClearance(
       bestName = name;
     }
   };
-  check(field.length_m - maxX, 'field_perimeter_x_max');
-  check(minY, 'field_perimeter_y_min');
-  check(field.width_m - maxY, 'field_perimeter_y_max');
+  check(halfLengthM - maxX, 'field_perimeter_x_max');
+  check(minY + halfWidthM, 'field_perimeter_y_min');
+  check(halfWidthM - maxY, 'field_perimeter_y_max');
 
   for (const ko of keepouts) {
     let kMinX = Infinity;
@@ -333,7 +335,7 @@ export function createMockProject(): T.ProjectResponse {
     routines: [
       {
         name: 'center_two_cycle',
-        start_pose: {x_m: 1.8, y_m: 4.1, yaw_rad: 0},
+        start_pose: {x_m: -6.45, y_m: 0, yaw_rad: 0},
         steps: [
           'start intake_on',
           'mpcc center_cycle',
@@ -343,13 +345,13 @@ export function createMockProject(): T.ProjectResponse {
       },
       {
         name: 'side_fast_lane',
-        start_pose: {x_m: 1.7, y_m: 6.6, yaw_rad: 0},
+        start_pose: {x_m: -6.55, y_m: 2.5, yaw_rad: 0},
         steps: ['mpcc side_sprint', 'wait 0.25', 'do launch_piece'],
       },
     ],
     poses: [
-      {name: 'start_center', x_m: 1.8, y_m: 4.1, yaw_rad: 0},
-      {name: 'start_north', x_m: 1.7, y_m: 6.6, yaw_rad: 0},
+      {name: 'start_center', x_m: -6.45, y_m: 0, yaw_rad: 0},
+      {name: 'start_north', x_m: -6.55, y_m: 2.5, yaw_rad: 0},
     ],
     actions: [
       {
@@ -449,7 +451,6 @@ export function createMockPathEvaluation(
     const p = transformPoseForAlliance(
       {x_m: wp.x_m, y_m: wp.y_m, yaw_rad: wp.heading_rad},
       alliance,
-      field,
       flip,
     );
     return {...wp, x_m: p.x_m, y_m: p.y_m, heading_rad: p.yaw_rad};
@@ -458,7 +459,7 @@ export function createMockPathEvaluation(
   const transformedGates = (spec.gates ?? []).map((g, gi) => ({
     index: gi,
     name: g.name,
-    ...transformGateForAlliance(g, alliance, field, flip),
+    ...transformGateForAlliance(g, alliance, flip),
   }));
 
   const corridorAt = (sM: number, xM: number, yM: number): [number, number] => {

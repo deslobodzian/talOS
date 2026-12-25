@@ -1106,10 +1106,10 @@ steps = ["drive_to far"]
 // DS reconnects with Alliance::kUnknown (and holds on conflicting alliance).
 TEST(AutoCoordinatorLifecycleTest,
      UnknownAllianceFailsClosedAtStartPoseAndRestorePreservesRedAlliance) {
-  constexpr double kRedStartXM = 14.0;
-  constexpr double kRedStartYM = 6.0;
-  constexpr double kMidfieldXM = 8.0;
-  constexpr double kMidfieldYM = 4.0;
+  constexpr double kRedStartXM = -kStartXM;
+  constexpr double kRedStartYM = -kStartYM;
+  constexpr double kMidfieldXM = 0.0;
+  constexpr double kMidfieldYM = 0.0;
   constexpr std::uint16_t kMatchNumber = 15;
 
   const std::string toml = MakeBaseToml(R"(
@@ -1155,7 +1155,7 @@ steps = ["drive_to goal"]
     EXPECT_TRUE(node.last_result.start_pose_mismatch);
     EXPECT_FALSE(node.last_result.active);
 
-    // Once Red alliance is reported at the Red-rotated start pose (14, 6, pi),
+    // Once Red alliance is reported at the Red-rotated start pose (-2, -2, pi),
     // the routine arms and persists Alliance::kRed.
     pkt.fms.alliance = ds::Alliance::kRed;
     hw.set_driver_station(pkt);
@@ -1171,8 +1171,8 @@ steps = ["drive_to goal"]
   }
 
   // Restart in same match with DS reporting Alliance::kUnknown: restored Red
-  // alliance drives from midfield (8, 4) toward Red goal (10, 4) -> +X, not
-  // Blue goal (6, 4) -> -X.
+  // alliance drives from midfield (0, 0) toward Red goal (-6, -4) -> -X, not
+  // Blue goal (6, 4) -> +X.
   {
     auto sim2 = talos::testing::Sim::FromToml(toml);
     sim2.set_session_dir(SubDir(sessions, "red2"));
@@ -1190,10 +1190,10 @@ steps = ["drive_to goal"]
     sim2.step(kTickPeriod);  // Tick 0 replans from rest.
     ASSERT_EQ(n2.last_result.phase, ::autonomous::Phase::DRIVE);
     PublishPose(sim2, kMidfieldXM, kMidfieldYM, 0.0);
-    sim2.step(kTickPeriod);  // Tick 1 drives toward Red goal (+X).
+    sim2.step(kTickPeriod);  // Tick 1 drives toward Red goal (-X).
     EXPECT_EQ(n2.last_result.phase, ::autonomous::Phase::DRIVE);
     EXPECT_TRUE(n2.last_result.drive.active);
-    EXPECT_GT(n2.last_result.drive.vx_mps, 0.0);
+    EXPECT_LT(n2.last_result.drive.vx_mps, 0.0);
   }
 
   // Restart in same match with conflicting DS alliance (Blue vs persisted Red)
@@ -1220,18 +1220,17 @@ steps = ["drive_to goal"]
 
 // REQ-CONTRACT-18: AutoCoordinator falls back to top-level [field] dimensions
 // when field_length_m / field_width_m are omitted from [subsystems.autonomous],
-// and respects explicit subsystem overrides.
+// and respects explicit subsystem overrides. Red flips about the origin
+// whatever those dimensions are.
 TEST(AutoCoordinatorLifecycleTest,
-     FieldSectionFallbackDrivesMirroringAndAllowsSubsystemOverride) {
+     FieldSectionFallbackAppliesAndAllowsSubsystemOverride) {
   constexpr double kFieldLengthM = 17.5;
   constexpr double kFieldWidthM = 8.5;
   constexpr double kFallbackLengthM = 12.0;
   constexpr double kFallbackWidthM = 6.0;
   constexpr double kOverrideLengthM = 15.0;
-  constexpr double kRedPoseXM = kFieldLengthM - kStartXM;
-  constexpr double kRedPoseYM = kFieldWidthM - kStartYM;
-  constexpr double kOldFieldRedXM = 14.0;
-  constexpr double kOldFieldRedYM = 6.0;
+  constexpr double kRedPoseXM = -kStartXM;
+  constexpr double kRedPoseYM = -kStartYM;
 
   const std::string field_only_toml = R"(
 [robot]
@@ -1276,12 +1275,11 @@ steps = ["do wait_ready"]
     hw.set_driver_station(pkt);
     sim.step(kTickPeriod);
 
-    // 16x8 Red pose (14.0, 6.0) is > 0.2 m away from 17.5x8.5 Red pose
-    // (15.5, 6.5), so arming is refused until positioned at (15.5, 6.5).
+    // The Blue start pose is refused on Red until the robot is at its flip.
     pkt = talos::testing::DsPacket(ds::kEnabled | ds::kAutonomous);
     pkt.fms.alliance = ds::Alliance::kRed;
     hw.set_driver_station(pkt);
-    PublishPose(sim, kOldFieldRedXM, kOldFieldRedYM, std::numbers::pi);
+    PublishPose(sim, kStartXM, kStartYM, 0.0);
     sim.step(kTickPeriod);
     EXPECT_EQ(node.last_result.phase, ::autonomous::Phase::IDLE);
     EXPECT_TRUE(node.last_result.start_pose_mismatch);

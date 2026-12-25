@@ -123,7 +123,8 @@ class EstimatorTest(EstimatorTestCase):
 
     def test_unlocalized_measurements_still_require_usable_field_observations(self):
         for backend in BACKENDS:
-            for fields in (dict(x=-0.01), dict(y=FIELD_WIDTH_M + 0.01),
+            for fields in (dict(x=-FIELD_LENGTH_M / 2 - 0.01),
+                           dict(y=FIELD_WIDTH_M / 2 + 0.01),
                            dict(yaw=math.nan), dict(std=(0.0, 0.05, 0.05))):
                 with self.subTest(backend=backend, fields=fields):
                     chassis = self.start(backend, enabled=True)
@@ -188,13 +189,12 @@ class EstimatorTest(EstimatorTestCase):
                 self.assertTrue(self.estimate().localized)
 
     def test_seed_follows_the_alliance_until_enabled(self):
-        """The configured seed is the blue-origin pose: untrusted until a
+        """The configured seed is the blue alliance's pose: untrusted until a
         disabled Driver Station names an alliance, field-flipped on red (as
         autonomous flips its targets), re-decided by an alliance change while
         disabled, and fixed from the first enabled view."""
         seed = (2.0, 3.0, 0.5)
-        red = (FIELD_LENGTH_M - seed[0], FIELD_WIDTH_M - seed[1],
-               seed[2] + math.pi)
+        red = (-seed[0], -seed[1], seed[2] + math.pi)
         push = 0.2  # metres pushed forward while disabled, robot frame
         for backend in BACKENDS:
             with self.subTest(backend=backend):
@@ -255,10 +255,10 @@ class EstimatorTest(EstimatorTestCase):
 
     def test_tag_bounds_and_innovation_gates(self):
         for backend in BACKENDS:
-            for observation in (dict(x=-0.01),
-                                dict(x=FIELD_LENGTH_M + 0.01),
-                                dict(y=-0.01),
-                                dict(y=FIELD_WIDTH_M + 0.01),
+            for observation in (dict(x=-FIELD_LENGTH_M / 2 - 0.01),
+                                dict(x=FIELD_LENGTH_M / 2 + 0.01),
+                                dict(y=-FIELD_WIDTH_M / 2 - 0.01),
+                                dict(y=FIELD_WIDTH_M / 2 + 0.01),
                                 dict(x=4.0, tag_count=1),
                                 dict(x=4.0, tag_count=2)):
                 with self.subTest(backend=backend, observation=observation):
@@ -1225,10 +1225,10 @@ class EstimatorTest(EstimatorTestCase):
     # REQ-CONTRACT-26
     # REQ-DEV-14
     def test_mirror_alliance_flip_reflects_red_seed_and_preserves_push(self):
-        """With alliance_flip = 'mirror', Red reflects (L - x, y, pi - yaw)
-        across x = L / 2 while keeping subsequent robot-frame motion/gyro."""
+        """With alliance_flip = 'mirror', Red reflects (-x, y, pi - yaw)
+        across x = 0 while keeping subsequent robot-frame motion/gyro."""
         seed = (2.0, 3.0, 0.5)
-        red = (FIELD_LENGTH_M - seed[0], seed[1], math.pi - seed[2])
+        red = (-seed[0], seed[1], math.pi - seed[2])
         push = 0.2
         for backend in BACKENDS:
             with self.subTest(backend=backend):
@@ -1268,12 +1268,11 @@ class EstimatorTest(EstimatorTestCase):
                     chassis.drive(1.0, 0.0, 0.0, 0.4)
 
                     # 1. Disabled runtime seed with alliance_flip=True on Red.
-                    s1 = (2.5, 6.0, 0.4)
+                    s1 = (2.5, 3.5, 0.4)
                     expected_s1 = (
-                        (FIELD_LENGTH_M - s1[0], s1[1], math.pi - s1[2])
+                        (-s1[0], s1[1], math.pi - s1[2])
                         if flip_mode == "mirror"
-                        else (FIELD_LENGTH_M - s1[0], FIELD_WIDTH_M - s1[1],
-                              s1[2] + math.pi))
+                        else (-s1[0], -s1[1], s1[2] + math.pi))
                     self.send_seed(*s1, alliance_flip=True)
                     chassis.hold(2 * DT)
                     self.assertTrue(self.estimate().localized)
@@ -1281,7 +1280,7 @@ class EstimatorTest(EstimatorTestCase):
 
                     # 2. Disabled runtime seed with alliance_flip=False applies
                     # exact coordinates even on Red.
-                    s2 = (11.5, 2.25, -0.75)
+                    s2 = (-3.5, 2.25, -0.75)
                     self.send_seed(*s2, alliance_flip=False)
                     chassis.hold(2 * DT)
                     self.assertPose(s2)

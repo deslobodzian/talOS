@@ -32,7 +32,7 @@ double PositiveParam(const talos::Node& node, std::string_view key,
                      double fallback);
 
 // Reads a field dimension (length_m / width_m) and requires finite, > 0, and
-// finite `2.0 * value` so the usable-pose box [-span, 2 * span] never
+// finite `2.0 * value` so the usable-pose box [-1.5 * span, 1.5 * span] never
 // overflows.
 double PositiveFieldDimension(const talos::Node& node, std::string_view key,
                               double fallback);
@@ -60,7 +60,8 @@ int RoutinePositiveIntParam(const talos::Node& node,
                             int fallback);
 
 // Validates both common `<key>` and `routine.<routine_name>.<key>` against the
-// field usable-pose box [-span_m, 2 * span_m] and returns the effective value.
+// field usable-pose box [-1.5 * span_m, 1.5 * span_m] and returns the effective
+// value.
 double RoutineUsableCoordinate(const talos::Node& node,
                                std::string_view routine_name,
                                std::string_view key, double fallback,

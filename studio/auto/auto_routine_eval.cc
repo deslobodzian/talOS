@@ -309,7 +309,7 @@ LeafEvalOutcome EvaluateLeafStep(const RoutineEvalContext& ctx,
         if (const auto it = ctx.state.config_trajectory_files.find(step.target);
             it != ctx.state.config_trajectory_files.end()) {
           const std::string text = ReadWholeFile(it->second);
-          const auto loaded = ParseChoreo(text, step.target);
+          const auto loaded = ParseChoreo(text, step.target, ctx.state.field);
           if (loaded.ok()) {
             Trajectory traj = loaded.trajectory;
             if (step.split_index) {

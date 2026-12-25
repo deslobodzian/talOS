@@ -101,12 +101,13 @@ are most of a cold probe's time.
 - Both backends seed the first integrated sample with `initial_x_m`,
   `initial_y_m`, and `initial_yaw_rad` (finite, default zero), independently
   of the gyro's initial reading; subsequent gyro deltas change that heading.
-  That seed is the blue-origin pose. The Driver Station decides whether it is
+  That seed is the blue alliance's pose in the field frame (WPILib 2027:
+  origin at the field centre, +X toward the blue wall). The Driver Station decides whether it is
   trusted: a fresh, attached, disabled view naming the blue or red alliance
   trusts that alliance's seed, and a disabled view with no known alliance
   decides nothing. On red the seed is field-flipped the way autonomous flips
-  its blue-origin targets, a rotation by π about the field centre:
-  (`[field]` `length_m` − x, `width_m` − y, yaw + π). Trusting a seed
+  its blue targets, a rotation by π about the field centre:
+  (−x, −y, yaw + π). Trusting a seed
   restarts the backend at it, moved by all odometry integrated since startup
   (so a robot pushed while disabled keeps that motion, mirrored on red);
   observations fused before it are discarded with the old estimate. Until the

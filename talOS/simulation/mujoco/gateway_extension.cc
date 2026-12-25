@@ -236,27 +236,22 @@ void MujocoGatewayExtension::Configure(
                 motors);
 
   const mjModel& compiled = *new_plant->model();
-  if (config.simulation.start_pose) {
-    const int centre = mj_name2id(&compiled, mjOBJ_SITE, "field_centre");
-    if (centre >= 0 && compiled.site_bodyid[centre] == 0) {
-      const mjtNum* pos =
-          compiled.site_pos + static_cast<std::ptrdiff_t>(3) * centre;
-      if (std::isfinite(pos[0]) && pos[0] > 0.0 && std::isfinite(pos[1]) &&
-          pos[1] > 0.0) {
-        const auto check_extent = [&](const char* key, double value,
-                                      double extent_m) {
-          if (!(value >= 0.0 && value <= extent_m)) {
-            std::ostringstream message;
-            message << "[simulation.start_pose] " << key << " = " << value
-                    << " is off the field, whose floor spans " << key
-                    << " 0 to " << extent_m;
-            throw std::invalid_argument(message.str());
-          }
-        };
-        check_extent("x_m", config.simulation.start_pose->x_m, 2.0 * pos[0]);
-        check_extent("y_m", config.simulation.start_pose->y_m, 2.0 * pos[1]);
+  // Read even without a start pose: it refuses a model in another frame.
+  const std::optional<FieldFloor> floor = new_plant->field_floor();
+  if (floor && config.simulation.start_pose) {
+    const auto check_extent = [](const char* key, double value,
+                                 double extent_m) {
+      const double half_extent_m = 0.5 * extent_m;
+      if (!(std::abs(value) <= half_extent_m)) {
+        std::ostringstream message;
+        message << "[simulation.start_pose] " << key << " = " << value
+                << " is off the field, whose floor spans " << key << " "
+                << -half_extent_m << " to " << half_extent_m;
+        throw std::invalid_argument(message.str());
       }
-    }
+    };
+    check_extent("x_m", config.simulation.start_pose->x_m, floor->length_m);
+    check_extent("y_m", config.simulation.start_pose->y_m, floor->width_m);
   }
 
   if (new_plant->chassis()) {

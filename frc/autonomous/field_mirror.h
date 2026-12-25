@@ -12,10 +12,10 @@ namespace frc::autonomous {
 
 // Year-agnostic FRC field symmetry transforms and pose coordinate guards.
 //
-// Field frame: origin at the blue-alliance corner, +X downfield [0, length_m],
-// +Y left [0, width_m], CCW+ heading in radians. Every method validates
-// std::isfinite on field dimensions, inputs, and outputs, failing closed with
-// std::nullopt or false on non-finite or invalid inputs.
+// Field frame (WPILib 2027): origin at the field centre, +X toward the Blue
+// alliance wall, +Y left when facing +X, CCW+ heading in radians. Every method
+// validates std::isfinite on field dimensions, inputs, and outputs, failing
+// closed with std::nullopt or false on non-finite or invalid inputs.
 class FieldMirror {
  public:
   using Point2d = talos::geometry::SE2<double>::Vector2;
@@ -32,14 +32,17 @@ class FieldMirror {
         {.length_m = field.length_m, .width_m = field.width_m});
   }
 
-  // Returns true iff `span_m` is finite and positive, `2 * span_m` is finite,
-  // and `value_m` is finite within [-span_m, 2 * span_m] (at most one field
-  // span beyond either boundary).
+  // Largest usable |coordinate|, in field spans from the centre: half a span
+  // reaches the boundary, and one more span is allowed beyond it.
+  static constexpr double kUsableHalfSpans = 1.5;
+
+  // Returns true iff `span_m` is finite and positive, the box is finite, and
+  // `value_m` is finite within +/- kUsableHalfSpans * span_m.
   static constexpr bool IsUsableCoordinate(double value_m,
                                            double span_m) noexcept {
-    const double upper_m = 2.0 * span_m;
-    return std::isfinite(span_m) && span_m > 0.0 && std::isfinite(upper_m) &&
-           std::isfinite(value_m) && value_m >= -span_m && value_m <= upper_m;
+    const double limit_m = kUsableHalfSpans * span_m;
+    return std::isfinite(span_m) && span_m > 0.0 && std::isfinite(limit_m) &&
+           std::isfinite(value_m) && value_m >= -limit_m && value_m <= limit_m;
   }
 
   // Wraps a finite angle in radians into (-pi, pi].
@@ -66,7 +69,7 @@ class FieldMirror {
   }
 
   // Rotational symmetry (180 degrees about field center):
-  //   (x, y) -> (length_m - x, width_m - y).
+  //   (x, y) -> (-x, -y).
   std::optional<Point2d> FlipPoint(double x_m, double y_m) const noexcept {
     return frc::trajectory::TryFlipPoint(
         x_m, y_m, frc::trajectory::AllianceFlip::kRotate, dimensions());
@@ -77,7 +80,7 @@ class FieldMirror {
   }
 
   // Rotational symmetry for poses:
-  //   (x, y, yaw) -> (length_m - x, width_m - y, WrapAngle(yaw + pi)).
+  //   (x, y, yaw) -> (-x, -y, WrapAngle(yaw + pi)).
   std::optional<Pose2d> FlipPose(double x_m, double y_m,
                                  double yaw_rad) const noexcept {
     return frc::trajectory::TryFlipPose(x_m, y_m, yaw_rad,
@@ -90,8 +93,8 @@ class FieldMirror {
                     pose.angle());
   }
 
-  // Reflection symmetry across midline x = length_m / 2:
-  //   (x, y) -> (length_m - x, y).
+  // Reflection symmetry across midline x = 0:
+  //   (x, y) -> (-x, y).
   std::optional<Point2d> MirrorPoint(double x_m, double y_m) const noexcept {
     return frc::trajectory::TryFlipPoint(
         x_m, y_m, frc::trajectory::AllianceFlip::kMirror, dimensions());
@@ -102,7 +105,7 @@ class FieldMirror {
   }
 
   // Reflection symmetry for poses:
-  //   (x, y, yaw) -> (length_m - x, y, WrapAngle(pi - yaw)).
+  //   (x, y, yaw) -> (-x, y, WrapAngle(pi - yaw)).
   std::optional<Pose2d> MirrorPose(double x_m, double y_m,
                                    double yaw_rad) const noexcept {
     return frc::trajectory::TryFlipPose(x_m, y_m, yaw_rad,

@@ -443,7 +443,9 @@ AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
       }
       out.runner_assets.paths.emplace(tname, std::move(loaded_path.path));
     } else {
-      auto loaded_traj = frc::trajectory::LoadChoreoFile(tpath);
+      auto loaded_traj = frc::trajectory::LoadChoreoFile(
+          tpath, {.length_m = out.drive_config.field_length_m,
+                  .width_m = out.drive_config.field_width_m});
       if (!loaded_traj.ok()) {
         BadParameter(node, "trajectories." + tname, loaded_traj.error);
       }

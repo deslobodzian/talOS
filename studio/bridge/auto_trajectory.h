@@ -6,7 +6,7 @@
 // Parses field geometry, start-pose tolerances, named poses, routine steps,
 // spatial paths (.path.json), and Choreo trajectories (.traj) from RobotConfig
 // once during DisabledWritesManager::Configure() so GET /api/auto serves
-// precomputed Blue-origin trajectories without disk I/O or planning work.
+// precomputed Blue-alliance trajectories without disk I/O or planning work.
 
 #include <cstddef>
 #include <optional>
@@ -94,7 +94,7 @@ struct AutoDiscoveryMetadata {
 };
 
 // Extracts enriched autonomous metadata, steps, waypoints, and bounded
-// Blue-origin planned trajectories from `robot`. Never throws; malformed
+// Blue-alliance planned trajectories from `robot`. Never throws; malformed
 // trajectory files or unrecognized step strings degrade cleanly so GET
 // /api/auto remains available.
 AutoDiscoveryMetadata DiscoverAutoMetadata(

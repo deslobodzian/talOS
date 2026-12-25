@@ -66,6 +66,15 @@ cc_binary(
 )
 
 py_test(
+    name = "convert_path_to_field_centre_test",
+    size = "small",
+    srcs = [
+        "convert_path_to_field_centre.py",
+        "convert_path_to_field_centre_test.py",
+    ],
+)
+
+py_test(
     name = "new_subsystem_test",
     size = "small",
     srcs = [

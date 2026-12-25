@@ -162,6 +162,8 @@ std::string FormatFixed6Trimmed(double v, const char* what) {
 
 std::string QuoteJsonString(const std::string& s) { return Json(s).dump(); }
 
+// The last schema drawn from the Blue corner (kSpatialPathSchemaVersion).
+constexpr int kBlueCornerSchemaVersion = 1;
 constexpr std::size_t kInitialJsonReserveBytes = 512;
 constexpr std::size_t kBytesPerWaypointEstimate = 128;
 
@@ -225,6 +227,13 @@ SpatialPathSpecLoadResult ParseSpatialPathSpec(std::string_view json,
          "default_max_speed_mps", "default_max_accel_mps2", "waypoints",
          "zones", "obstacles", "markers", "events", "gates"},
         "file");
+    if (const auto it = root.find("version"); it != root.end() &&
+                                              it->is_number_integer() &&
+                                              *it == kBlueCornerSchemaVersion) {
+      throw FormatError(
+          "version 1 paths use the pre-2027 Blue-corner field frame; convert "
+          "the file with tools/convert_path_to_field_centre.py");
+    }
     CheckIntegerVersion(root, kSpatialPathSchemaVersion,
                         kSpatialPathSchemaVersion, "spatial path");
 

@@ -45,7 +45,7 @@ struct ChassisAltitude {
   valid:bool;
 }
 
-// Decoupled 3D ego pose and twist in the blue-origin field frame (+X downfield,
+// Decoupled 3D ego pose and twist in the field frame (origin at the field centre, +X toward the blue wall,
 // +Y left, +Z up; intrinsic Z-Y'-X'' yaw/pitch/roll in radians). Top-level
 // x_m/y_m/z_m/roll_rad/pitch_rad/yaw_rad/valid match SetupPoseExtraction so
 // [studio] pose_topic may also point at /ego_pose3d/state.
@@ -103,7 +103,7 @@ struct ObjectDetectionFrame {
   valid:bool;
 }
 
-// Single 3D tracked object in the blue-origin field frame (64 B, align 8).
+// Single 3D tracked object in the field frame (64 B, align 8).
 struct WorldObject {
   last_seen_ns:ulong;
   track_id:uint;

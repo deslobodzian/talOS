@@ -564,11 +564,14 @@ void CheckStartPoseOnFloor(const toml::table& tbl, const std::string& where) {
   const auto check = [&](const char* key, const char* extent_key,
                          double extent_m) {
     const double value = (*pose)[key].value<double>().value_or(0.0);
-    if (!(value >= 0.0 && value <= extent_m)) {
+    const double half_extent_m = 0.5 * extent_m;
+    if (!(std::abs(value) <= half_extent_m)) {
       std::ostringstream message;
       message << where << ": [simulation.start_pose] " << key << " = " << value
-              << " is off the [field] floor, which spans " << key << " 0 to "
-              << extent_m << " ([field] " << extent_key << ")";
+              << " is off the [field] floor, which spans " << key << " "
+              << -half_extent_m << " to " << half_extent_m
+              << " (half of [field] " << extent_key
+              << " either side of the field centre)";
       throw std::invalid_argument(message.str());
     }
   };

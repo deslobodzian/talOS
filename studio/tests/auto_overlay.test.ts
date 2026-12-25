@@ -272,29 +272,29 @@ test('alliance flip transforms poses, trajectories, and waypoints for rotate and
   const bluePose = flipPoseForAlliance({x_m: 2.0, y_m: 1.5, yaw_rad: 0.25}, false, rotateField);
   assert.deepEqual(bluePose, {x_m: 2.0, y_m: 1.5, yaw_rad: 0.25});
 
-  // Red rotate: (L - x, W - y, wrap(yaw + pi)).
+  // Red rotate: (-x, -y, wrap(yaw + pi)), about the field centre.
   const rotPose = flipPoseForAlliance({x_m: 2.0, y_m: 1.5, yaw_rad: Math.PI / 4}, true, rotateField);
-  assert.ok(Math.abs(rotPose.x_m - 14.0) < 1e-12);
-  assert.ok(Math.abs(rotPose.y_m - 6.5) < 1e-12);
+  assert.ok(Math.abs(rotPose.x_m + 2.0) < 1e-12);
+  assert.ok(Math.abs(rotPose.y_m + 1.5) < 1e-12);
   assert.ok(Math.abs(rotPose.yaw_rad - (-3 * Math.PI / 4)) < 1e-12);
 
-  // Red mirror: (L - x, y, wrap(pi - yaw)).
+  // Red mirror: (-x, y, wrap(pi - yaw)).
   const mirPose = flipPoseForAlliance({x_m: 2.0, y_m: 1.5, yaw_rad: Math.PI / 4}, true, mirrorField);
-  assert.ok(Math.abs(mirPose.x_m - 14.0) < 1e-12);
+  assert.ok(Math.abs(mirPose.x_m + 2.0) < 1e-12);
   assert.ok(Math.abs(mirPose.y_m - 1.5) < 1e-12);
   assert.ok(Math.abs(mirPose.yaw_rad - (3 * Math.PI / 4)) < 1e-12);
 
   // Trajectory & waypoints preserve timestamps/labels while flipping coordinates.
   const traj = flipTrajectoryForAlliance(
       [{x_m: 2.0, y_m: 1.0, yaw_rad: 0.0, t_s: 0.5}], true, rotateField);
-  assert.equal(traj[0].x_m, 14.0);
-  assert.equal(traj[0].y_m, 7.0);
+  assert.equal(traj[0].x_m, -2.0);
+  assert.equal(traj[0].y_m, -1.0);
   assert.equal(traj[0].t_s, 0.5);
 
   const wps = flipWaypointsForAlliance(
       [{x_m: 2.0, y_m: 1.0, yaw_rad: 0.0, label: 'wp1', kind: 'event', step_index: 2}],
       true, mirrorField);
-  assert.equal(wps[0].x_m, 14.0);
+  assert.equal(wps[0].x_m, -2.0);
   assert.equal(wps[0].y_m, 1.0);
   assert.equal(wps[0].label, 'wp1');
   assert.equal(wps[0].kind, 'event');
@@ -401,7 +401,7 @@ test('AutoOverlayStore stageAtStartPose teleports (alliance-flipped), waits for 
   const routine = activeRoutineFromOverlay(store.getSnapshot()) as EnrichedAutoRoutine;
   assert.equal(routine.name, 'center_score');
 
-  // Stage on Red alliance (rotate flip: 16.25 - 2.0 = 14.25, 8.25 - 3.0 = 5.25, yaw = pi).
+  // Stage on Red alliance (rotate flip: (2.0, 3.0, 0) -> (-2.0, -3.0, pi)).
   const ok = await store.stageAtStartPose(routine, 'Red');
   assert.equal(ok, true);
 
@@ -411,8 +411,8 @@ test('AutoOverlayStore stageAtStartPose teleports (alliance-flipped), waits for 
   assert.ok(sleepCalls >= 2, 'must wait for HOLD -> IDLE transition before auto/select');
 
   const resetBody = calls[resetIdx].body as {x_m: number; y_m: number; yaw_rad: number};
-  assert.ok(Math.abs(resetBody.x_m - 14.25) < 1e-9);
-  assert.ok(Math.abs(resetBody.y_m - 5.25) < 1e-9);
+  assert.ok(Math.abs(resetBody.x_m + 2.0) < 1e-9);
+  assert.ok(Math.abs(resetBody.y_m + 3.0) < 1e-9);
   assert.ok(Math.abs(resetBody.yaw_rad - Math.PI) < 1e-9);
 
   assert.deepEqual(calls[selectIdx].body, {routine_index: 0, seed_pose: true});

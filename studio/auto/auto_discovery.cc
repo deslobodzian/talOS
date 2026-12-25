@@ -22,6 +22,7 @@ extern char** environ;
 #include <exception>
 #include <filesystem>
 #include <map>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -53,9 +54,10 @@ constexpr double kStarterSampleSpacing_m = 0.05;
 constexpr double kStarterCorridor_m = 0.35;
 constexpr double kStarterMaxSpeed_mps = 3.5;
 constexpr double kStarterMaxAccel_mps2 = 3.5;
-constexpr double kStarterStartX_m = 2.0;
-constexpr double kStarterMidX_m = 5.5;
-constexpr double kStarterEndX_m = 7.5;
+// Distances from the Blue wall, which is at +length_m / 2.
+constexpr double kStarterStartFromWall_m = 2.0;
+constexpr double kStarterMidFromWall_m = 5.5;
+constexpr double kStarterEndFromWall_m = 7.5;
 constexpr double kStarterMidYOffset_m = 1.2;
 constexpr double kStarterEdgeMarginY_m = 1.5;
 constexpr double kStarterMidYaw_rad = 0.25;
@@ -379,18 +381,25 @@ void LoadDiskWorkspace(WorkspaceState& state) {
     starter.default_corridor_m = kStarterCorridor_m;
     starter.default_max_speed_mps = kStarterMaxSpeed_mps;
     starter.default_max_accel_mps2 = kStarterMaxAccel_mps2;
-    const double mid_y = state.field.width_m * 0.5;
+    // Blue drives toward -X. A short field stops the path at the same distance
+    // from the Red wall as it starts from the Blue one.
+    const double half_length_m = 0.5 * state.field.length_m;
+    const auto x_from_blue_wall = [&](double from_wall_m) {
+      return half_length_m -
+             std::min(state.field.length_m - kStarterStartFromWall_m,
+                      from_wall_m);
+    };
     starter.waypoints = {
-        {kStarterStartX_m, mid_y, 0.0, std::nullopt, 0.0,
-         kStarterStartTangentStrength, true, 0.0, std::nullopt},
-        {std::min(state.field.length_m - kStarterStartX_m, kStarterMidX_m),
-         std::min(state.field.width_m - kStarterEdgeMarginY_m,
-                  mid_y + kStarterMidYOffset_m),
-         kStarterMidYaw_rad, std::nullopt, std::nullopt, std::nullopt, false,
-         std::nullopt, std::nullopt},
-        {std::min(state.field.length_m - kStarterStartX_m, kStarterEndX_m),
-         mid_y, 0.0, std::nullopt, std::nullopt, std::nullopt, true, 0.0,
-         std::nullopt},
+        {half_length_m - kStarterStartFromWall_m, 0.0, std::numbers::pi,
+         std::nullopt, std::numbers::pi, kStarterStartTangentStrength, true,
+         0.0, std::nullopt},
+        {x_from_blue_wall(kStarterMidFromWall_m),
+         -std::min(0.5 * state.field.width_m - kStarterEdgeMarginY_m,
+                   kStarterMidYOffset_m),
+         kStarterMidYaw_rad - std::numbers::pi, std::nullopt, std::nullopt,
+         std::nullopt, false, std::nullopt, std::nullopt},
+        {x_from_blue_wall(kStarterEndFromWall_m), 0.0, std::numbers::pi,
+         std::nullopt, std::nullopt, std::nullopt, true, 0.0, std::nullopt},
     };
     const std::string canon = SerializeSpatialPathSpec(starter);
     state.paths.push_back({starter.name, "trajectories/auto_path.path.json",

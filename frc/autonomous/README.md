@@ -81,6 +81,17 @@ actions.RegisterInstant(
 const std::string manifest_json = actions.ExportManifestJson();
 ```
 
+## Field frame
+
+Poses, paths and gates use WPILib's centre-origin field frame: origin at the field
+centre, +X toward the Blue alliance wall, +Y left when facing +X, yaw
+counter-clockwise. A robot facing away from the Blue wall has yaw π.
+
+`.path.json` files in this frame are `"version": 2`. Version 1 files measured
+from the Blue corner and are refused; convert each one once with
+`python3 tools/convert_path_to_field_centre.py --help`. Choreo `.traj` files
+still measure from the Blue corner, and the loader converts them.
+
 ## Calling your actions from Studio Auto (`autonomous.toml` & `.path.json`)
 
 Every registered action name is directly callable from routine steps

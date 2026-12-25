@@ -13,9 +13,9 @@ sim_gateway = "//talOS/simulation/mujoco/arena:sim_gateway"
 # The rig's place on the arena, where the shot scores (README.md "The shot"):
 # 3.0 m from the blue target bin, its shooter toward it.
 [simulation.start_pose]
-x_m = 1.907
-y_m = 5.302
-yaw_rad = 2.705
+x_m = 6.093
+y_m = -1.302
+yaw_rad = -0.4366
 
 # The MuJoCo world: the rig's model on the test arena, whose rules referee
 # the match and place the eight preloads in the hopper.

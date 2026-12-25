@@ -331,11 +331,11 @@ void PoseEstimatorNode::ApplySeed() {
   double yaw_rad = seed_pose_.angle();
   if (seed_flip_ && seed_alliance_ == talos::driver_station::Alliance::kRed) {
     if (alliance_flip_ == AllianceFlip::kMirror) {
-      x_m = field_length_m_ - x_m;
+      x_m = -x_m;
       yaw_rad = std::numbers::pi - yaw_rad;
     } else {
-      x_m = field_length_m_ - x_m;
-      y_m = field_width_m_ - y_m;
+      x_m = -x_m;
+      y_m = -y_m;
       yaw_rad = yaw_rad + std::numbers::pi;
     }
   }
@@ -482,8 +482,9 @@ bool PoseEstimatorNode::StaticCheck(const geometry::PoseObservation& obs,
   if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(x_std_m) ||
       !std::isfinite(y_std_m) || std::isnan(yaw_std_rad) ||
       std::min(x_std_m, y_std_m) < kMinObservationStdM ||
-      yaw_std_rad < kMinObservationStdRad || !has_first_ || x_m < 0.0 ||
-      x_m > field_length_m_ || y_m < 0.0 || y_m > field_width_m_ ||
+      yaw_std_rad < kMinObservationStdRad || !has_first_ ||
+      std::abs(x_m) > 0.5 * field_length_m_ ||
+      std::abs(y_m) > 0.5 * field_width_m_ ||
       obs.sample_time_ns() < first_ns_) {
     return false;
   }

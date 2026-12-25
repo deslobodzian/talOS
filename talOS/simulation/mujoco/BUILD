@@ -43,7 +43,10 @@ cc_library(
         "plant_spec.cc",
         "plant_step.cc",
     ],
-    hdrs = ["plant.h"],
+    hdrs = [
+        "plant.h",
+        "static_scene.h",
+    ],
     visibility = ["//talOS/simulation/mujoco:__subpackages__"],
     deps = [
         ":world_rules",

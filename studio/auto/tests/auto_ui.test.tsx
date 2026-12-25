@@ -181,7 +181,7 @@ const makeInspectorProps = (
 });
 
 const validSpec = (): SpatialPathSpec => ({
-  version: 1,
+  version: 2,
   name: 'test_path',
   sample_spacing_m: 0.1,
   default_corridor_m: 0.4,
@@ -257,7 +257,8 @@ test('parsePathJson preserves corridor_m & stop_dwell_s losslessly and uses serv
 
   assert.throws(() => parsePathJson('{broken'), PathSchemaError);
   assert.throws(
-    () => parsePathJson(JSON.stringify({...spec, version: 2})),
+    // Version 1 was drawn from the Blue corner; it is refused, not misplaced.
+    () => parsePathJson(JSON.stringify({...spec, version: 1})),
     PathSchemaError,
   );
   assert.throws(
@@ -295,8 +296,8 @@ test('alliance rotate & mirror transforms, snapping, path reversal, and projecti
   ];
   for (const flip of ['rotate', 'mirror'] as const) {
     for (const p of poses) {
-      const red = transformPoseForAlliance(p, 'red', MOCK_FIELD, flip);
-      const back = transformPoseForAlliance(red, 'red', MOCK_FIELD, flip);
+      const red = transformPoseForAlliance(p, 'red', flip);
+      const back = transformPoseForAlliance(red, 'red', flip);
       assert.ok(Math.abs(back.x_m - p.x_m) < 1e-9);
       assert.ok(Math.abs(back.y_m - p.y_m) < 1e-9);
       assert.ok(Math.abs(wrapAngleRad(back.yaw_rad - p.yaw_rad)) < 1e-9);
@@ -305,10 +306,16 @@ test('alliance rotate & mirror transforms, snapping, path reversal, and projecti
   const mirrored = transformPoseForAlliance(
     {x_m: 2.0, y_m: 6.0, yaw_rad: 0.4},
     'red',
-    MOCK_FIELD,
     'mirror',
   );
-  assert.equal(mirrored.x_m, MOCK_FIELD.length_m - 2.0);
+  assert.equal(mirrored.x_m, -2.0);
+  const rotated = transformPoseForAlliance(
+    {x_m: 2.0, y_m: 6.0, yaw_rad: 0.4},
+    'red',
+    'rotate',
+  );
+  assert.equal(rotated.x_m, -2.0);
+  assert.equal(rotated.y_m, -6.0);
   assert.equal(mirrored.y_m, 6.0);
   assert.ok(Math.abs(mirrored.yaw_rad - wrapAngleRad(Math.PI - 0.4)) < 1e-9);
 
@@ -330,6 +337,8 @@ test('alliance rotate & mirror transforms, snapping, path reversal, and projecti
   const fieldBack = canvasToField(px.x, px.y, proj);
   assert.ok(Math.abs(fieldBack.x_m - 6.35) < 1e-9);
   assert.ok(Math.abs(fieldBack.y_m - 3.85) < 1e-9);
+  // The field centre is the origin and sits at the (panned) canvas centre.
+  assert.deepEqual(fieldToCanvas(0, 0, proj), {x: 920 / 2 + 24, y: 500 / 2 - 18});
 });
 
 // REQ-DEV-13
@@ -915,7 +924,7 @@ test('event markers remain stably sorted and hit-test to exact spec.events indic
     px: earlyPx.x, py: earlyPx.y,
     displayPt: {x_m: resolved[1].x_m, y_m: resolved[1].y_m},
     proj, spec: hitSpec, evaluation, alliance: 'blue', flip: 'rotate',
-    field: MOCK_FIELD, selection: null, isViewerMode: false,
+    selection: null, isViewerMode: false,
   });
   assert.equal(hit.kind, 'event');
   if (hit.kind === 'event') assert.equal(hit.index, 1);

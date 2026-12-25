@@ -2,9 +2,9 @@
 name = "drivetrain"
 period_us = 5000
 max_steer_radps = 24.0
-initial_x_m = 3.4
-initial_y_m = 5.3
-initial_yaw_rad = 2.705
+initial_x_m = 4.6
+initial_y_m = -1.3
+initial_yaw_rad = -0.4366
 alliance_flip = "rotate"
 seed_alliance_flip = true
 

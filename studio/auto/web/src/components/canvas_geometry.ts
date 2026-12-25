@@ -11,7 +11,6 @@ import type {
   Alliance,
   AllianceFlip,
   EvaluatedSample,
-  FieldDimensions,
   FieldKeepout,
   Pose2D,
   RolloutSample,
@@ -102,8 +101,8 @@ function worstStatus(
   return statusSeverity(a) >= statusSeverity(b) ? a : b;
 }
 
-// Converts a Blue-origin `FieldKeepout` (oriented box or polygon) into an
-// ordered 2D polygon in full-field Blue-origin metres.
+// Converts a field-frame `FieldKeepout` (oriented box or polygon) into an
+// ordered 2D polygon in field-frame metres.
 export function keepoutToPolygonPoints(keepout: FieldKeepout): Point2D[] {
   if (keepout.kind === 'box') {
     const corners = computeFootprintCorners2D(
@@ -513,10 +512,9 @@ export function computeEnvelopeOutline(
 export function computeGateLaneGeometry(
   gate: SpatialGate,
   alliance: Alliance,
-  field: FieldDimensions,
   flip: AllianceFlip = 'rotate',
 ): GateLaneGeometry | null {
-  const transformed = transformGateForAlliance(gate, alliance, field, flip);
+  const transformed = transformGateForAlliance(gate, alliance, flip);
   const dx = transformed.exit.x_m - transformed.entry.x_m;
   const dy = transformed.exit.y_m - transformed.entry.y_m;
   const lengthM = Math.hypot(dx, dy);

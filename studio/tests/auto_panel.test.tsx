@@ -561,7 +561,7 @@ test('FieldPanel renders alliance-flipped Auto path overlay and respects layer t
       labels: {'hw/state/driver_station/alliance': ['Blue', 'Red']}
     });
 
-    // Blue alliance, robot staged at (2, 2): start pose OK, polyline starts at (100, 300).
+    // Blue alliance, robot staged at (2, 2): start pose OK, polyline starts at (100, -100).
     const blueHtml = renderToStaticMarkup(
         <StudioProvider studio={createStaticStudio({
           frames: [makeFrame(0, 2.0, 2.0)],
@@ -579,10 +579,10 @@ test('FieldPanel renders alliance-flipped Auto path overlay and respects layer t
     assert.match(blueHtml, /Auto: center_score/);
     assert.match(blueHtml, /deploy_item/);
     assert.ok(
-        blueHtml.includes(`${2.0 * PX_PER_M},${(FIELD.width_m - 2.0) * PX_PER_M}`),
-        'Blue start coordinate must map to (100, 300) px');
+        blueHtml.includes(`${2.0 * PX_PER_M},${-2.0 * PX_PER_M}`),
+        'Blue start coordinate must map to (100, -100) px');
 
-    // Red alliance (rotate flip: (2, 2) -> (14, 6) => (700, 100) px); robot still at (2, 2) => off mark.
+    // Red alliance (rotate flip: (2, 2) -> (-2, -2) => (-100, 100) px); robot still at (2, 2) => off mark.
     const redHtml = renderToStaticMarkup(
         <StudioProvider studio={createStaticStudio({
           frames: [makeFrame(1, 2.0, 2.0)],
@@ -594,8 +594,8 @@ test('FieldPanel renders alliance-flipped Auto path overlay and respects layer t
         </StudioProvider>);
     assert.match(redHtml, /data-start-ok="false"/);
     assert.ok(
-        redHtml.includes(`${14.0 * PX_PER_M},${(FIELD.width_m - 6.0) * PX_PER_M}`),
-        'Red start coordinate must rotate-flip to (700, 100) px');
+        redHtml.includes(`${-2.0 * PX_PER_M},${2.0 * PX_PER_M}`),
+        'Red start coordinate must rotate-flip to (-100, 100) px');
 
     // Disabling autoPath layer suppresses the overlay completely.
     const hiddenHtml = renderToStaticMarkup(

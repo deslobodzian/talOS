@@ -40,7 +40,8 @@ TEST(NoAllocationTest, ControlTickDoesNotAllocate) {
     GTEST_SKIP() << why;
   }
   const LoadResult loaded =
-      LoadChoreoFile(testing::FixturePath("TALOS_TRAJECTORY_SPLITS_EVENTS"));
+      LoadChoreoFile(testing::FixturePath("TALOS_TRAJECTORY_SPLITS_EVENTS"),
+                     testing::kFixtureField);
   ASSERT_TRUE(loaded) << loaded.error;
   const Trajectory& trajectory = loaded.trajectory;
   FollowerConfig config;

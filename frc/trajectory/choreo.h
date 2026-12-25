@@ -4,6 +4,11 @@
 // Supported: `version` kChoreoMinVersion to kChoreoMaxVersion (Choreo
 // v2025.0.x to v2026.0.x), swerve samples only; README.md lists the exact
 // fields read. Every other version is refused.
+//
+// Those versions draw paths from the Blue alliance's corner with +X toward
+// Red. Loading converts to the field frame (WPILib 2027: origin at the field
+// centre, +X toward Blue), a half turn, so a loaded trajectory never carries
+// file coordinates.
 
 #include <cstddef>
 #include <filesystem>
@@ -43,11 +48,14 @@ struct LoadResult {
   explicit operator bool() const { return ok(); }
 };
 
-// Parses `json`; `source` names it in errors (normally the file path). Never
+// Parses `json`, drawn on `field`; `source` names it in errors (normally the
+// file path). Dimensions that are not finite and positive are an error. Never
 // throws; how long an error can be: README "Choreo files".
-LoadResult ParseChoreo(std::string_view json, std::string_view source);
+LoadResult ParseChoreo(std::string_view json, std::string_view source,
+                       const FieldDimensions& field);
 
 // Reads and parses the file at `path`. Never throws.
-LoadResult LoadChoreoFile(const std::filesystem::path& path);
+LoadResult LoadChoreoFile(const std::filesystem::path& path,
+                          const FieldDimensions& field);
 
 }  // namespace frc::trajectory

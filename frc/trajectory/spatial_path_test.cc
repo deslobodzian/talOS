@@ -28,14 +28,14 @@
 namespace frc::trajectory {
 namespace {
 
-using testing::FixturePath;
+using testing::LoadFixture;
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr std::string_view kTwoWps =
     R"("waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}])";
 
 std::string DocWith(std::string_view extra = "") {
-  std::string out = R"({"version":1,)";
+  std::string out = R"({"version":2,)";
   out += kTwoWps;
   if (!extra.empty()) {
     out += ',';
@@ -176,8 +176,7 @@ TEST(SpatialPathTest, SplineSmoothnessArcLengthAndSpeedHints) {
 TEST(SpatialPathTest, ConvertsChoreoTrajectoryAndMarkersToArcLength) {
   // Half circle fixture: continuous heading past pi, constant radius curvature.
   {
-    const LoadResult loaded =
-        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CURVE"));
+    const LoadResult loaded = LoadFixture("TALOS_TRAJECTORY_CURVE");
     ASSERT_TRUE(loaded) << loaded.error;
     const SpatialPath sp = SpatialPath::FromTrajectory(loaded.trajectory, 0.20);
     ASSERT_FALSE(sp.empty());
@@ -197,8 +196,7 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoryAndMarkersToArcLength) {
 
   // Splits + events fixture: timed markers map monotonically to arc lengths.
   {
-    const LoadResult loaded =
-        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_SPLITS_EVENTS"));
+    const LoadResult loaded = LoadFixture("TALOS_TRAJECTORY_SPLITS_EVENTS");
     ASSERT_TRUE(loaded) << loaded.error;
     const SpatialPath sp = SpatialPath::FromTrajectory(loaded.trajectory, 0.25);
     ASSERT_EQ(sp.events().size(), loaded.trajectory.events().size());
@@ -226,7 +224,7 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoryAndMarkersToArcLength) {
   }
 }
 
-// Guards: version-1 .path.json parses waypoints, zones (both m and frac),
+// Guards: version-2 .path.json parses waypoints, zones (both m and frac),
 // obstacles, and markers (at_s_m, at_frac, at_distance_before_end_m), and
 // refuses bad versions, unknown keys, missing/duplicate position keys,
 // out-of-range coordinates, non-finite values, and invalid JSON without
@@ -234,7 +232,7 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoryAndMarkersToArcLength) {
 // REQ-DEV-13
 TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
   constexpr std::string_view kValid = R"({
-    "version": 1,
+    "version": 2,
     "name": "straight_with_features",
     "waypoints": [
       {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "corridor_m": 0.30, "tangent_rad": 0.0},
@@ -272,31 +270,31 @@ TEST(SpatialPathTest, JsonLoaderValidAndFailClosedErrors) {
   const std::vector<std::pair<std::string_view, std::string>> bad_cases{
       {"bad json", "{not json"},
       {"missing version", "{" + std::string{kTwoWps} + "}"},
-      {"wrong version 2", R"({"version":2,)" + std::string{kTwoWps} + "}"},
+      {"wrong version 3", R"({"version":3,)" + std::string{kTwoWps} + "}"},
       {"fractional version", R"({"version":1.5,)" + std::string{kTwoWps} + "}"},
       {"one waypoint",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0}]})"},
+       R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0}]})"},
       {"coord out of range",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":150,"y_m":0,"yaw_rad":0}]})"},
+       R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":150,"y_m":0,"yaw_rad":0}]})"},
       {"negative corridor",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"corridor_m":-0.1},{"x_m":1,"y_m":0,"yaw_rad":0}]})"},
+       R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"corridor_m":-0.1},{"x_m":1,"y_m":0,"yaw_rad":0}]})"},
       {"multiple marker position keys",
        DocWith(R"("markers":[{"name":"dup","at_s_m":0.5,"at_frac":0.5}])")},
       {"no marker position key", DocWith(R"("markers":[{"name":"none"}])")},
       {"duplicate zone start keys",
        DocWith(R"("zones":[{"s_start_m":0,"s_start_frac":0,"s_end_m":1}])")},
       {"unknown waypoint key",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"bogus":1},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+       R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"bogus":1},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"non-positive obstacle radius",
        DocWith(R"("obstacles":[{"x_m":1,"y_m":0,"radius_m":0}])")},
-      {"duplicate top-level key", DocWith(R"("version":1)")},
+      {"duplicate top-level key", DocWith(R"("version":2)")},
       {"duplicate nested waypoint key",
-       R"({"version":1,"waypoints":[{"x_m":0,"x_m":1,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+       R"({"version":2,"waypoints":[{"x_m":0,"x_m":1,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"corridor below minimum bound",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"corridor_m":1e-6},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+       R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"corridor_m":1e-6},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"speed above maximum bound", DocWith(R"("default_max_speed_mps":1e7)")},
       {"angle above maximum bound",
-       R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":1e7},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
+       R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":1e7},{"x_m":2,"y_m":0,"yaw_rad":0}]})"},
       {"radius below minimum bound",
        DocWith(R"("obstacles":[{"x_m":1,"y_m":0,"radius_m":1e-6}])")},
       {"sample_spacing_m below 5 mm floor",
@@ -370,9 +368,9 @@ TEST(SpatialPathTest, AllianceFlipSymmetryAndDoubleFlipIdentity) {
     ASSERT_EQ(once.events().size(), 1U);
     EXPECT_DOUBLE_EQ(once.events()[0].s_m, 1.5);
     ASSERT_EQ(once.obstacles().size(), 1U);
-    EXPECT_NEAR(once.obstacles()[0].x_m, field.length_m - 2.5, 1e-12);
+    EXPECT_NEAR(once.obstacles()[0].x_m, -2.5, 1e-12);
     if (flip == AllianceFlip::kRotate) {
-      EXPECT_NEAR(once.obstacles()[0].y_m, field.width_m - 2.0, 1e-12);
+      EXPECT_NEAR(once.obstacles()[0].y_m, -2.0, 1e-12);
     } else {
       EXPECT_NEAR(once.obstacles()[0].y_m, 2.0, 1e-12);
     }
@@ -597,7 +595,7 @@ TEST(SpatialPathTest, CanonicalJsonSerializationRoundTripsByteForByte) {
 
   // Studio-style alias keys parse cleanly into the same canonical structure.
   const std::string studio_json = R"({
-    "version": 1,
+    "version": 2,
     "name": "studio_alias",
     "waypoints": [
       {"x_m": 0.0, "y_m": 0.0, "heading_rad": 0.0},
@@ -620,7 +618,7 @@ TEST(SpatialPathTest, CanonicalJsonSerializationRoundTripsByteForByte) {
 
   // Conflicting aliases on the same object are rejected.
   const std::string conflict_yaw = R"({
-    "version": 1,
+    "version": 2,
     "waypoints": [
       {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "heading_rad": 0.0},
       {"x_m": 2.0, "y_m": 0.0, "yaw_rad": 0.0}
@@ -632,7 +630,7 @@ TEST(SpatialPathTest, CanonicalJsonSerializationRoundTripsByteForByte) {
   // on non-exact diagonal waypoint coordinates) survive Parse -> Serialize ->
   // Parse -> Serialize byte-for-byte with %.6f formatting.
   const std::string edge_json = R"({
-    "version": 1,
+    "version": 2,
     "name": "edge_roundtrip",
     "sample_spacing_m": 0.01,
     "default_corridor_m": 0.00001,
@@ -767,8 +765,7 @@ TEST(SpatialPathTest, MonotonicGenerationIdAcrossAllConstructors) {
   const SpatialPath p3 = SpatialPath::FromSpec(spec);
   EXPECT_GT(p3.id(), p2.id());
 
-  const LoadResult loaded =
-      LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CURVE"));
+  const LoadResult loaded = LoadFixture("TALOS_TRAJECTORY_CURVE");
   ASSERT_TRUE(loaded) << loaded.error;
   const SpatialPath p4 = SpatialPath::FromTrajectory(loaded.trajectory, 0.25);
   EXPECT_GT(p4.id(), p3.id());
@@ -791,7 +788,7 @@ TEST(SpatialPathTest,
   constexpr std::string_view kSource = "fuzz.path.json";
   constexpr std::size_t kMaxErrorBytes = 256U;
   const std::string valid_seed = R"({
-    "version": 1,
+    "version": 2,
     "name": "seed_path",
     "sample_spacing_m": 0.05,
     "default_corridor_m": 0.25,
@@ -865,14 +862,14 @@ TEST(SpatialPathTest,
   // 2. Duplicate keys across all object levels (including Unicode-escaped
   // keys).
   const std::vector<std::string> duplicate_key_docs{
-      DocWith(R"("version":1)"),
+      DocWith(R"("version":2)"),
       DocWith(R"("ver\u0073ion":1)"),
-      R"({"version":1,"waypoints":[{"x_m":0,"x\u005fm":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"x\u005fm":0,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
       DocWith(R"("zones":[{"s_start_m":0,"s_start_m":0.1,"s_end_m":1}])"),
       DocWith(
           R"("obstacles":[{"x_m":1,"y_m":0,"radius_m":0.3,"radius_m":0.4}])"),
       DocWith(R"("events":[{"name":"a","name":"b","s_m":0.5}])"),
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"a","source":"b","timestamp_iso":"","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"a","source":"b","timestamp_iso":"","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
   };
   for (const std::string& doc : duplicate_key_docs) {
     check_input(doc, /*must_reject=*/true, "duplicate_key");
@@ -908,7 +905,7 @@ TEST(SpatialPathTest,
   for (const std::string& num : extreme_nums) {
     check_input(DocWith(R"("default_max_speed_mps":)" + num),
                 /*must_reject=*/true, "extreme_speed_" + num);
-    check_input(R"({"version":1,"waypoints":[{"x_m":)" + num +
+    check_input(R"({"version":2,"waypoints":[{"x_m":)" + num +
                     R"(,"y_m":0,"yaw_rad":0},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
                 // Note: 1e-324 and 9.99e-6 are valid coordinates near 0.
                 /*must_reject=*/(num != "1e-324" && num != "9.99e-6"),
@@ -921,21 +918,21 @@ TEST(SpatialPathTest,
   const std::string long_key(500U, 'k');
   const std::vector<std::string> unicode_and_schema_docs{
       std::string("\0", 1),
-      std::string("{\"version\":1,\0\"waypoints\":[]}", 29),
+      std::string("{\"version\":2,\0\"waypoints\":[]}", 29),
       DocWith(std::string("\"name\":\"\x01\x02\x1f\"")),
       DocWith(R"("name":"\uD800")"),
       DocWith(std::string("\"name\":\"\xff\xfe\xfd\"")),
       DocWith("\"" + long_key + "\":1"),
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":0,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0},{"x_m":0,"y_m":0,"yaw_rad":0}]})",
       DocWith(R"("markers":[],"events":[])"),
       DocWith(R"("zones":[{"s_start_m":1.0,"s_end_m":1.0}])"),
       DocWith(R"("zones":[{"s_start_m":0.5,"s_end_m":5.0}])"),
       DocWith(R"("events":[{"name":"","s_m":0.5}])"),
       DocWith(R"("events":[{"name":"bad","s_m":5.0}])"),
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":"true"},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"","timestamp_iso":"t","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"s","timestamp_iso":123,"pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"s","timestamp_iso":"t","pose_std_m":-0.1}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":"true"},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"","timestamp_iso":"t","pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"s","timestamp_iso":123,"pose_std_m":0}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"provenance":{"source":"s","timestamp_iso":"t","pose_std_m":-0.1}},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
       R"([1, 2, 3])",
       R"("just a string")",
       R"(42)",
@@ -1023,7 +1020,7 @@ TEST(SpatialPathTest,
 // REQ-DEV-13, REQ-DEV-14
 TEST(SpatialPathTest, PreservesEventActionsAndStopDwellsAcrossFlipAndCursor) {
   constexpr std::string_view kDoc = R"({
-    "version": 1,
+    "version": 2,
     "name": "actions_and_dwells",
     "waypoints": [
       {"x_m": 0.0, "y_m": 0.0, "yaw_rad": 0.0, "stop": false, "stop_dwell_s": 0.0},
@@ -1101,8 +1098,8 @@ TEST(SpatialPathTest, PreservesEventActionsAndStopDwellsAcrossFlipAndCursor) {
 
   // Fail closed on stop_dwell_s > 0 without stop=true and on invalid actions.
   const std::vector<std::string> bad_docs{
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop_dwell_s":0.2},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
-      R"({"version":1,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":false,"stop_dwell_s":0.1},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop_dwell_s":0.2},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
+      R"({"version":2,"waypoints":[{"x_m":0,"y_m":0,"yaw_rad":0,"stop":false,"stop_dwell_s":0.1},{"x_m":2,"y_m":0,"yaw_rad":0}]})",
       DocWith(R"("events":[{"name":"e","s_m":0.5,"action":"mpcc other"}])"),
       DocWith(R"("events":[{"name":"e","s_m":0.5,"action":"wait 0.5"}])"),
       DocWith(
@@ -1236,8 +1233,7 @@ TEST(SpatialPathTest, EvaluateSpatialPathTimeParameterizationDwellsAndMarkers) {
 TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
   // 1. Half-circle curve (~6.28 m): editable waypoint count & tight tracking.
   {
-    const LoadResult loaded =
-        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CURVE"));
+    const LoadResult loaded = LoadFixture("TALOS_TRAJECTORY_CURVE");
     ASSERT_TRUE(loaded) << loaded.error;
     const SpatialPathSpec spec = SpatialPathSpecFromTrajectory(
         loaded.trajectory, "curve_edit", 1.0, 0.25);
@@ -1261,8 +1257,7 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
   // 2. Multi-split L-path with events: preserves split as stop=true, zero
   // corner overshoot, and maps EventMarkers with action = name.
   {
-    const LoadResult loaded =
-        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_SPLITS_EVENTS"));
+    const LoadResult loaded = LoadFixture("TALOS_TRAJECTORY_SPLITS_EVENTS");
     ASSERT_TRUE(loaded) << loaded.error;
     const SpatialPathSpec spec = SpatialPathSpecFromTrajectory(
         loaded.trajectory, "splits_edit", 1.0, 0.20);
@@ -1292,8 +1287,7 @@ TEST(SpatialPathTest, ConvertsChoreoTrajectoriesToEditableSpatialPathSpec) {
 
   // 3. Choreo v3 swerve fixture (3 samples + 2 markers + ~pi heading turn).
   {
-    const LoadResult loaded =
-        LoadChoreoFile(FixturePath("TALOS_TRAJECTORY_CHOREO_V3_SWERVE"));
+    const LoadResult loaded = LoadFixture("TALOS_TRAJECTORY_CHOREO_V3_SWERVE");
     ASSERT_TRUE(loaded) << loaded.error;
     const SpatialPathSpec spec =
         SpatialPathSpecFromTrajectory(loaded.trajectory, "v3_edit");

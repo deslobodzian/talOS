@@ -673,7 +673,7 @@ TEST(MujocoPlant,
 // swerve robot frame/bumper/wheel/module anchors including scaled wheel radius.
 TEST(MujocoPlant, ExtractStaticSceneCapturesFieldGeomsAndRobotAnchors) {
   const std::string field_xml = FieldXml(
-      R"(<site name="field_centre" pos="8.25 4.10 0" size="0.05" group="4"/>
+      R"(<site name="field_centre" type="box" size="8.25 4.10 0.05" group="4"/>
     <geom name="wall_box" type="box" pos="4.0 2.0 0.5" size="0.1 0.5 0.5" contype="1" conaffinity="0" rgba="0.2 0.4 0.6 1.0"/>
     <geom name="post_cyl" type="cylinder" pos="6.0 3.0 0.4" size="0.08 0.4" contype="1" conaffinity="0"/>
     <geom name="visual_marker" type="box" pos="1.0 1.0 0.5" size="0.1 0.1 0.1" contype="0" conaffinity="0"/>)",
@@ -711,6 +711,35 @@ TEST(MujocoPlant, ExtractStaticSceneCapturesFieldGeomsAndRobotAnchors) {
   EXPECT_NEAR(scene.robot->modules[0].pos_m[0], 0.273, 1e-6);
   EXPECT_NEAR(scene.robot->modules[0].pos_m[1], 0.273, 1e-6);
   EXPECT_NEAR(scene.robot->modules[0].pos_m[2], 0.0508 * 1.2, 1e-6);
+}
+
+// REQ-DEV-40: `field_centre` states the field's floor in the field frame, whose
+// origin is the field centre. A model still drawn from the Blue corner, or a
+// site that gives no half-extents, is refused rather than read as some floor.
+TEST(MujocoPlant, FieldFloorRefusesACornerOriginOrSizelessFieldCentre) {
+  const std::vector<PlantMotor> motors = SwerveTestMotors();
+  const auto floor_of = [&](const char* name, const std::string& site) {
+    auto plant = Make(name, SwerveTestRobotXml(), motors,
+                      PlantModel{.start_x_m = 2.0, .start_y_m = 2.0},
+                      FieldXml(site, R"(<compiler angle="radian"/>)",
+                               /*dual_carpet=*/true));
+    return plant->field_floor();
+  };
+  const auto floor = floor_of(
+      "floor_ok",
+      R"(<site name="field_centre" type="box" size="8.25 4.10 0.05"/>)");
+  ASSERT_TRUE(floor.has_value());
+  EXPECT_NEAR(floor->length_m, 16.5, 1e-9);
+  EXPECT_NEAR(floor->width_m, 8.2, 1e-9);
+  EXPECT_FALSE(floor_of("floor_none", "").has_value());
+  EXPECT_THROW(
+      floor_of(
+          "floor_corner",
+          R"(<site name="field_centre" type="box" pos="8.25 4.10 0" size="8.25 4.10 0.05"/>)"),
+      std::invalid_argument);
+  EXPECT_THROW(
+      floor_of("floor_sphere", R"(<site name="field_centre" size="0.05"/>)"),
+      std::invalid_argument);
 }
 
 TEST(MujocoPlant, CarriedPiecesExcludedFromEgoRayOcclusion) {

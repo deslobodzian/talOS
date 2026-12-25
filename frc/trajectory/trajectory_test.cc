@@ -368,22 +368,22 @@ TEST(FlipTest, MapsPosesForEachSymmetry) {
   s.omega_radps = 0.25;
 
   const TrajectorySample rotated = Flip(s, AllianceFlip::kRotate, kField);
-  EXPECT_NEAR(rotated.x_m, 14.0, 1e-12);
-  EXPECT_NEAR(rotated.y_m, 7.0, 1e-12);
+  EXPECT_NEAR(rotated.x_m, -2.0, 1e-12);
+  EXPECT_NEAR(rotated.y_m, -1.0, 1e-12);
   EXPECT_NEAR(rotated.heading_rad, kPi + kPi / 2, 1e-12);  // not wrapped
   EXPECT_EQ(rotated.vx_mps, -1.0);
   EXPECT_EQ(rotated.vy_mps, -0.5);
   EXPECT_EQ(rotated.omega_radps, 0.25);  // rotation keeps handedness
 
   const TrajectorySample mirrored = Flip(s, AllianceFlip::kMirror, kField);
-  EXPECT_NEAR(mirrored.x_m, 14.0, 1e-12);
+  EXPECT_NEAR(mirrored.x_m, -2.0, 1e-12);
   EXPECT_EQ(mirrored.y_m, 1.0);
   EXPECT_NEAR(mirrored.heading_rad, kPi / 2, 1e-12);
   EXPECT_EQ(mirrored.vx_mps, -1.0);
   EXPECT_EQ(mirrored.vy_mps, 0.5);
   EXPECT_EQ(mirrored.omega_radps, -0.25);  // a mirror reverses turning
 
-  // Facing downfield (heading 0) faces back toward blue after either flip.
+  // Facing the Blue wall (heading 0) faces the Red wall after either flip.
   s.heading_rad = 0;
   EXPECT_LT(
       AngleDistance(Flip(s, AllianceFlip::kRotate, kField).heading_rad, kPi),
@@ -394,8 +394,8 @@ TEST(FlipTest, MapsPosesForEachSymmetry) {
 
   const talos::geometry::SE2<double> pose =
       Flip(s.pose(), AllianceFlip::kRotate, kField);
-  EXPECT_NEAR(pose.translation().x(), 14.0, 1e-12);
-  EXPECT_NEAR(pose.translation().y(), 7.0, 1e-12);
+  EXPECT_NEAR(pose.translation().x(), -2.0, 1e-12);
+  EXPECT_NEAR(pose.translation().y(), -1.0, 1e-12);
 }
 
 // Guards: flipping twice is the identity, and flipping a trajectory commutes

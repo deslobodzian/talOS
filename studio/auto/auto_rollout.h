@@ -69,7 +69,7 @@ bool ParseRolloutParams(const WorkspaceState& state, const nlohmann::json& obj,
                         RolloutRequestParams& out, std::string& error_out);
 
 // Evaluates exact oriented-bumper wall/perimeter clearance across BOTH Blue
-// and Red full-field Blue-origin paths against `field_config`.
+// and Red field-frame paths against `field_config`.
 DualAllianceClearance EvaluatePathWallClearance(
     const frc::trajectory::SpatialPath& blue_path,
     const frc::trajectory::SpatialPath& red_path, bool active_is_red,

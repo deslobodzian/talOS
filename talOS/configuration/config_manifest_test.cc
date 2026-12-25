@@ -394,7 +394,12 @@ INSTANTIATE_TEST_SUITE_P(
         FieldParseCase{"a pose on the far corner",
                        "[field]\nlength_m = 10.0\nwidth_m = 5.0\n"
                        "[simulation.start_pose]\n"
-                       "x_m = 10.0\ny_m = 5.0\nyaw_rad = 0.0\n",
+                       "x_m = 5.0\ny_m = 2.5\nyaw_rad = 0.0\n",
+                       nullptr, FieldConfig{10.0, 5.0}},
+        FieldParseCase{"a pose on the near corner",
+                       "[field]\nlength_m = 10.0\nwidth_m = 5.0\n"
+                       "[simulation.start_pose]\n"
+                       "x_m = -5.0\ny_m = -2.5\nyaw_rad = 0.0\n",
                        nullptr, FieldConfig{10.0, 5.0}},
         FieldParseCase{"a pose on the origin",
                        "[field]\nlength_m = 10.0\nwidth_m = 5.0\n"
@@ -440,15 +445,15 @@ TEST_F(ManifestTest, FieldRefusalsNameTheKeyAndFile) {
        "[field]\nlength_m = 10.0\nwidth_m = 0\n",
        {"width_m", "base.toml"}},
       // Off the floor, just past either axis's edges.
-      {field + pose + "x_m = -0.01\ny_m = 1.0\nyaw_rad = 0.0\n",
+      {field + pose + "x_m = -5.01\ny_m = 1.0\nyaw_rad = 0.0\n",
        nullptr,
-       {"x_m", "-0.01", "[field]", "10", "robot.toml"}},
-      {field + pose + "x_m = 10.01\ny_m = 1.0\nyaw_rad = 0.0\n",
+       {"x_m", "-5.01", "[field]", "-5 to 5", "robot.toml"}},
+      {field + pose + "x_m = 5.01\ny_m = 1.0\nyaw_rad = 0.0\n",
        nullptr,
-       {"x_m", "10.01", "[field]", "10", "robot.toml"}},
-      {field + pose + "x_m = 1.0\ny_m = 5.01\nyaw_rad = 0.0\n",
+       {"x_m", "5.01", "[field]", "-5 to 5", "robot.toml"}},
+      {field + pose + "x_m = 1.0\ny_m = 2.51\nyaw_rad = 0.0\n",
        nullptr,
-       {"y_m", "5.01", "[field]", "5", "robot.toml"}},
+       {"y_m", "2.51", "[field]", "-2.5 to 2.5", "robot.toml"}},
       // The include's field and robot.toml's pose: the pose's file.
       {"include = \"base.toml\"\n" + pose + "x_m = 1.0\ny_m = 6.0\n" +
            "yaw_rad = 0.0\n",

@@ -54,13 +54,14 @@ struct TeleopDriveInput {
   // Optional per-packet angular velocity override (e.g., snap-to-angle or
   // vision aim-assist). Re-arms heading hold settling while active.
   std::optional<double> omega_override_radps;
-  // True when driving from the Red Alliance station. Applied only in field
-  // frame with a Blue-origin field-aligned heading (heading_override_rad
-  // before any manual rezero, or after SyncFieldFrame()), rotating driver
-  // forward/left by +pi (-vx, -vy) so pushing away from the Red wall drives
-  // toward field -X. Ignored in gyro-relative and robot-relative modes.
+  // True when driving from the Red Alliance station, false for Blue (also the
+  // default for an unknown alliance). Applied only in field frame with a
+  // field-aligned heading (heading_override_rad before any manual rezero, or
+  // after SyncFieldFrame()): Red forward is field +X, and Blue forward/left is
+  // rotated by +pi (-vx, -vy) so pushing away from the Blue wall drives toward
+  // field -X. Ignored in gyro-relative and robot-relative modes.
   bool alliance_red{false};
-  // Optional Blue-origin field heading override in radians (e.g., from
+  // Optional field-frame heading override in radians (e.g., from
   // /pose_estimator/state). Non-finite values fail closed and release.
   std::optional<double> heading_override_rad;
 };
@@ -95,9 +96,9 @@ class TeleopDrive {
   // Disarms the operator and emits one falling-edge lane release if active.
   TeleopDriveCommand Stop();
 
-  // Marks field-oriented driving as aligned to the Blue-origin field frame
-  // (clearing any manual rezero) so alliance_red rotates driver forward/left
-  // by +pi even when using /drivetrain/state gyro heading.
+  // Marks field-oriented driving as aligned to the field frame (clearing any
+  // manual rezero) so alliance_red picks the driver's forward even when using
+  // /drivetrain/state gyro heading.
   void SyncFieldFrame(double field_yaw_offset_rad = 0.0);
 
   // Exposes OperatorArming so the robot node can construct TargetLanes after

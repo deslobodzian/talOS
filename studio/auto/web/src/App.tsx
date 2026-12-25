@@ -332,7 +332,6 @@ export const App: React.FC<AppProps> = ({
       const redPose = transformPoseForAlliance(
         bluePose,
         'red',
-        project.field,
         flip,
       );
       setPendingRedStamp({

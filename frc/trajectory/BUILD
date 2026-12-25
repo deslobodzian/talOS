@@ -79,7 +79,10 @@ cc_library(
     # target that depends on the runfiles library directly, so every test
     # including this header also lists @rules_cc//cc/runfiles.
     visibility = ["//visibility:private"],
-    deps = ["@rules_cc//cc/runfiles"],
+    deps = [
+        ":trajectory",
+        "@rules_cc//cc/runfiles",
+    ],
 )
 
 cc_test(
@@ -154,6 +157,16 @@ cc_test(
         ":trajectory",
         "@googletest//:gtest_main",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+cc_test(
+    name = "spatial_path_version_test",
+    size = "small",
+    srcs = ["spatial_path_version_test.cc"],
+    deps = [
+        ":trajectory",
+        "@googletest//:gtest_main",
     ],
 )
 

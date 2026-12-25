@@ -33,18 +33,18 @@ from talOS.build import sim_check
 FIELD_LENGTH_M = 16.0
 FIELD_WIDTH_M = 8.0
 
-BLUE_START_X_M = 3.4
-BLUE_START_Y_M = 5.3
-BLUE_START_YAW_RAD = 2.705
+BLUE_START_X_M = 4.6
+BLUE_START_Y_M = -1.3
+BLUE_START_YAW_RAD = -0.4366
 
-BLUE_SCORE_X_M = 1.907
-BLUE_SCORE_Y_M = 5.302
-BLUE_SCORE_YAW_RAD = 2.705
+BLUE_SCORE_X_M = 6.093
+BLUE_SCORE_Y_M = -1.302
+BLUE_SCORE_YAW_RAD = -0.4366
 
 POSE_TOLERANCE_M = 0.30
 YAW_TOLERANCE_RAD = 0.25
-SLOW_ZONE_X_MIN_M = 2.25
-SLOW_ZONE_X_MAX_M = 2.85
+SLOW_ZONE_X_MIN_M = 5.15
+SLOW_ZONE_X_MAX_M = 5.75
 SLOW_ZONE_LIMIT_MPS = 1.0
 SLOW_ZONE_MEASURED_CAP_MPS = 1.65
 
@@ -610,7 +610,7 @@ class AutoBuilderMujocoE2eTest(unittest.TestCase):
 
                 # Author and save a brand-new path with slow zone + event marker.
                 authored_spec = {
-                    "version": 1,
+                    "version": 2,
                     "name": "authored_score",
                     "sample_spacing_m": 0.05,
                     "default_corridor_m": 0.25,
@@ -624,8 +624,8 @@ class AutoBuilderMujocoE2eTest(unittest.TestCase):
                             "stop": True,
                         },
                         {
-                            "x_m": 2.65,
-                            "y_m": 5.45,
+                            "x_m": 5.35,
+                            "y_m": -1.45,
                             "yaw_rad": BLUE_START_YAW_RAD,
                         },
                         {
@@ -914,13 +914,14 @@ class AutoBuilderMujocoE2eTest(unittest.TestCase):
             with AutoBuilderClient(self.auto_builder, ws_root) as client:
                 # Import a Choreo trajectory covering the second leg, save, and
                 # rename it via Auto Builder APIs.
+                # Choreo writes the Blue-corner frame; the import turns it.
                 choreo_json = make_choreo_segment_json(
                     "choreo_leg_two",
                     x0_m=2.4,
                     y0_m=5.3,
                     x1_m=2.15,
                     y1_m=5.3,
-                    yaw_rad=BLUE_SCORE_YAW_RAD,
+                    yaw_rad=BLUE_SCORE_YAW_RAD + math.pi,
                     duration_s=0.8,
                 )
                 status, imported = client.request_json(
@@ -1037,12 +1038,12 @@ class AutoBuilderMujocoE2eTest(unittest.TestCase):
 
     # REQ-DEV-13, REQ-DEV-37, REQ-DEV-40, REQ-DEV-46
     def test_scenario_3_red_alliance_flip_parity_in_mujoco(self):
-        red_start_x_m = FIELD_LENGTH_M - BLUE_START_X_M
-        red_start_y_m = FIELD_WIDTH_M - BLUE_START_Y_M
+        red_start_x_m = -BLUE_START_X_M
+        red_start_y_m = -BLUE_START_Y_M
         red_start_yaw_rad = wrap_angle_rad(BLUE_START_YAW_RAD + math.pi)
 
-        red_goal_x_m = FIELD_LENGTH_M - BLUE_SCORE_X_M
-        red_goal_y_m = FIELD_WIDTH_M - BLUE_SCORE_Y_M
+        red_goal_x_m = -BLUE_SCORE_X_M
+        red_goal_y_m = -BLUE_SCORE_Y_M
         red_goal_yaw_rad = wrap_angle_rad(BLUE_SCORE_YAW_RAD + math.pi)
 
         with tempfile.TemporaryDirectory(
@@ -1054,7 +1055,7 @@ class AutoBuilderMujocoE2eTest(unittest.TestCase):
 
             with AutoBuilderClient(self.auto_builder, ws_root) as client:
                 blue_spec = {
-                    "version": 1,
+                    "version": 2,
                     "name": "flip_parity_path",
                     "sample_spacing_m": 0.05,
                     "default_corridor_m": 0.25,
@@ -1107,13 +1108,13 @@ class AutoBuilderMujocoE2eTest(unittest.TestCase):
                 self.assertAlmostEqual(
                     blue_eval["samples"][-1]["x_m"]
                     + red_eval["samples"][-1]["x_m"],
-                    FIELD_LENGTH_M,
+                    0.0,
                     places=2,
                 )
                 self.assertAlmostEqual(
                     blue_eval["samples"][-1]["y_m"]
                     + red_eval["samples"][-1]["y_m"],
-                    FIELD_WIDTH_M,
+                    0.0,
                     places=2,
                 )
 

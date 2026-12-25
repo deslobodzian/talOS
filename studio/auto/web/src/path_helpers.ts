@@ -1,7 +1,7 @@
 // Pure workspace path & routine helpers shared by App and inspector controls.
 
 import {clamp, lerpAngleRad, sampleAtArcLength} from './field_math';
-import {canonicalizePathSpec, sha256Hex} from './path_schema';
+import {PATH_SCHEMA_VERSION, canonicalizePathSpec, sha256Hex} from './path_schema';
 import {formatRoutineTomlSnippet} from './routine_grammar';
 import type {
   DynamicsOverride,
@@ -262,7 +262,7 @@ export function formatDemoBannerCopy(
 
 export function createStarterPathSpec(name: string): SpatialPathSpec {
   return {
-    version: 1,
+    version: PATH_SCHEMA_VERSION,
     name,
     sample_spacing_m: 0.1,
     default_corridor_m: 0.4,

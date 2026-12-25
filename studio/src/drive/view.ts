@@ -262,7 +262,6 @@ function gridStep(span: number): number {
 // and its trail (the Field panel's whole view, in metres).
 function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
   const field = model.field;
-  const top = field ? field.width_m : 0;
   const shown: PointM[] = [];
   const s = model.latest;
   const x = read(s, w.channels.x), y = read(s, w.channels.y), yaw = read(s, w.channels.yaw);
@@ -275,7 +274,7 @@ function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
   const have = x && y && yaw && [x.value, y.value, yaw.value].every(Number.isFinite);
   if (have) {
     const deg = -yaw!.value * 180 / Math.PI;
-    robot = `<g transform="translate(${x!.value.toFixed(3)} ${(top - y!.value).toFixed(3)}) rotate(${deg.toFixed(1)})">` +
+    robot = `<g transform="translate(${x!.value.toFixed(3)} ${(0 - y!.value).toFixed(3)}) rotate(${deg.toFixed(1)})">` +
         '<rect class="robot" x="-0.45" y="-0.45" width="0.9" height="0.9"/>' +
         '<path class="heading" d="M0 0 L0.6 0"/></g>';
     shown.push({x: x!.value, y: y!.value});
@@ -295,7 +294,7 @@ function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
       const xp = xs[ix++], yp = ys[iy++];
       if (newest - xp.t_s > w.trail_s) continue;
       if (!Number.isFinite(xp.v) || !Number.isFinite(yp.v)) continue;
-      points.push(`${xp.v.toFixed(2)},${(top - yp.v).toFixed(2)}`);
+      points.push(`${xp.v.toFixed(2)},${(0 - yp.v).toFixed(2)}`);
       shown.push({x: xp.v, y: yp.v});
     }
     if (points.length > 1) trail = `<polyline class="trail" points="${points.join(' ')}"/>`;
@@ -305,9 +304,10 @@ function fieldWidget(model: DriveModel, w: Widget&{kind: 'field'}): string {
   let view: string, floor: string;
   if (field) {
     const {length_m: length, width_m: width} = field;
-    view = `0 0 ${length} ${width}`;
-    floor = `<rect class="carpet" x="0" y="0" width="${length}" height="${width}"/>` +
-        `<line class="mid" x1="${length / 2}" y1="0" x2="${length / 2}" y2="${width}"/>`;
+    const left = -length / 2, top = -width / 2;
+    view = `${left} ${top} ${length} ${width}`;
+    floor = `<rect class="carpet" x="${left}" y="${top}" width="${length}" height="${width}"/>` +
+        `<line class="mid" x1="0" y1="${top}" x2="0" y2="${width / 2}"/>`;
   } else {
     const px = wholeFieldViewport(null, shown);
     const [vx, vy, vw, vh] = [px.x, px.y, px.width, px.height].map(v => v / PX_PER_M);

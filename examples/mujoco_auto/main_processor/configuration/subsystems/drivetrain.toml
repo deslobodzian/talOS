@@ -4,10 +4,10 @@ name = "drivetrain"
 node = "//examples/mujoco_auto/main_processor/drivetrain:node"
 period_us = 5000
 max_steer_radps = 24.0
-# Initial Blue-origin start pose for wheel-odometry + IMU yaw seeding.
-initial_x_m = 3.4
-initial_y_m = 5.3
-initial_yaw_rad = 2.705
+# Initial Blue-alliance start pose (field-centre origin) for wheel-odometry + IMU yaw seeding.
+initial_x_m = 4.6
+initial_y_m = -1.3
+initial_yaw_rad = -0.4366
 alliance_flip = "rotate"
 seed_alliance_flip = true
 

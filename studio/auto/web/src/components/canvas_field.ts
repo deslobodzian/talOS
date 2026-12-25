@@ -289,7 +289,9 @@ export function drawFieldBackground(params: {
   ctx.fillStyle = pal.bg;
   ctx.fillRect(0, 0, width, height);
 
-  const topLeft = fieldToCanvas(0, field.width_m, proj);
+  const halfLengthM = field.length_m / 2;
+  const halfWidthM = field.width_m / 2;
+  const topLeft = fieldToCanvas(-halfLengthM, halfWidthM, proj);
   const fieldW = field.length_m * proj.scale;
   const fieldH = field.width_m * proj.scale;
 
@@ -298,25 +300,22 @@ export function drawFieldBackground(params: {
 
   // 1b. Official FRC season year (or custom) field image aligned by `margin_m`
   if (fieldImage && fieldImage.complete && fieldImage.naturalWidth > 0) {
-    const imgTL = fieldToCanvas(
-      -fieldImageMarginM,
-      field.width_m + fieldImageMarginM,
-      proj,
-    );
-    const imgBR = fieldToCanvas(
-      field.length_m + fieldImageMarginM,
-      -fieldImageMarginM,
-      proj,
-    );
+    // The images show Blue on the left; the field frame has it at +X, on the
+    // right, so they are drawn turned half way round the field centre.
+    const centre = fieldToCanvas(0, 0, proj);
+    const imageW = (field.length_m + 2 * fieldImageMarginM) * proj.scale;
+    const imageH = (field.width_m + 2 * fieldImageMarginM) * proj.scale;
     ctx.save();
+    ctx.translate(centre.x, centre.y);
+    ctx.rotate(Math.PI);
     ctx.globalAlpha =
       theme === 'dark' ? FIELD_IMAGE_ALPHA_DARK : FIELD_IMAGE_ALPHA_LIGHT;
     ctx.drawImage(
       fieldImage,
-      imgTL.x,
-      imgTL.y,
-      imgBR.x - imgTL.x,
-      imgBR.y - imgTL.y,
+      -imageW / 2,
+      -imageH / 2,
+      imageW,
+      imageH,
     );
     ctx.restore();
   }
@@ -325,7 +324,7 @@ export function drawFieldBackground(params: {
   ctx.save();
   if (fieldImage) ctx.globalAlpha = GRID_OVERLAY_ALPHA;
   ctx.lineWidth = 1;
-  for (let x = 0; x <= Math.floor(field.length_m); x++) {
+  for (let x = -Math.floor(halfLengthM); x <= halfLengthM; x++) {
     const p = fieldToCanvas(x, 0, proj);
     ctx.strokeStyle = x % 2 === 0 ? pal.gridMajor : pal.grid;
     ctx.beginPath();
@@ -333,7 +332,7 @@ export function drawFieldBackground(params: {
     ctx.lineTo(p.x, topLeft.y + fieldH);
     ctx.stroke();
   }
-  for (let y = 0; y <= Math.floor(field.width_m); y++) {
+  for (let y = -Math.floor(halfWidthM); y <= halfWidthM; y++) {
     const p = fieldToCanvas(0, y, proj);
     ctx.strokeStyle = y % 2 === 0 ? pal.gridMajor : pal.grid;
     ctx.beginPath();
@@ -346,16 +345,18 @@ export function drawFieldBackground(params: {
   if (gridSnapM > 0 && gridSnapM * proj.scale >= SNAP_DOT_MIN_SPACING_PX) {
     ctx.fillStyle = pal.snapDot;
     const step = gridSnapM;
-    for (let x = step; x < field.length_m; x += step) {
-      for (let y = step; y < field.width_m; y += step) {
-        const p = fieldToCanvas(x, y, proj);
+    const stepsX = Math.floor(halfLengthM / step);
+    const stepsY = Math.floor(halfWidthM / step);
+    for (let ix = -stepsX; ix <= stepsX; ix++) {
+      for (let iy = -stepsY; iy <= stepsY; iy++) {
+        const p = fieldToCanvas(ix * step, iy * step, proj);
         ctx.fillRect(p.x - 1, p.y - 1, 2, 2);
       }
     }
   }
 
   // Center line
-  const midX = fieldToCanvas(field.length_m / 2, 0, proj).x;
+  const midX = fieldToCanvas(0, 0, proj).x;
   ctx.save();
   ctx.strokeStyle = pal.border;
   ctx.setLineDash([5, 5]);
@@ -365,17 +366,16 @@ export function drawFieldBackground(params: {
   ctx.stroke();
   ctx.restore();
 
-  // Alliance end-wall strips
-  const leftWallColor = alliance === 'blue' ? pal.allianceBlue : pal.allianceRed;
-  const rightWallColor = alliance === 'blue' ? pal.allianceRed : pal.allianceBlue;
-  ctx.fillStyle = leftWallColor;
+  // Alliance end-wall strips. The canvas shows the field frame whichever
+  // alliance is selected (a Red path is drawn flipped), so Blue is always at +X.
+  ctx.fillStyle = pal.allianceRed;
   ctx.fillRect(
     topLeft.x - ALLIANCE_WALL_WIDTH_PX,
     topLeft.y,
     ALLIANCE_WALL_WIDTH_PX,
     fieldH,
   );
-  ctx.fillStyle = rightWallColor;
+  ctx.fillStyle = pal.allianceBlue;
   ctx.fillRect(topLeft.x + fieldW, topLeft.y, ALLIANCE_WALL_WIDTH_PX, fieldH);
 
   ctx.strokeStyle = pal.border;
@@ -388,8 +388,8 @@ export function drawFieldBackground(params: {
   ctx.textAlign = 'left';
   ctx.fillText(
     alliance === 'blue'
-      ? 'BLUE WALL (0, 0)'
-      : `RED WALL (${flip === 'mirror' ? 'mirror' : 'rotate 180°'})`,
+      ? 'BLUE PATH · BLUE WALL +X'
+      : `RED PATH (${flip === 'mirror' ? 'mirror' : 'rotate 180°'}) · BLUE WALL +X`,
     topLeft.x,
     topLeft.y - AXIS_LABEL_OFFSET_PX,
   );
@@ -408,14 +408,13 @@ export function drawAprilTags(params: {
   ctx: CanvasRenderingContext2D;
   proj: CanvasProjection;
   pal: CanvasPalette;
-  field: FieldDimensions;
   apriltags: readonly AprilTagMarker[];
   alliance: Alliance;
   flip: AllianceFlip;
 }): void {
-  const {ctx, proj, pal, field, apriltags, alliance, flip} = params;
+  const {ctx, proj, pal, apriltags, alliance, flip} = params;
   for (const tag of apriltags) {
-    const pt = transformPointForAlliance(tag.x_m, tag.y_m, alliance, field, flip);
+    const pt = transformPointForAlliance(tag.x_m, tag.y_m, alliance, flip);
     const yaw = transformAngleForAlliance(tag.yaw_rad, alliance, flip);
     const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
     ctx.save();
@@ -489,7 +488,6 @@ export function drawObstacles(params: {
   ctx: CanvasRenderingContext2D;
   proj: CanvasProjection;
   pal: CanvasPalette;
-  field: FieldDimensions;
   spec: SpatialPathSpec;
   evaluation: EvaluateSuccessResponse | null;
   alliance: Alliance;
@@ -501,7 +499,6 @@ export function drawObstacles(params: {
     ctx,
     proj,
     pal,
-    field,
     spec,
     evaluation,
     alliance,
@@ -510,7 +507,7 @@ export function drawObstacles(params: {
     placedLabels,
   } = params;
   spec.obstacles.forEach((obs, i) => {
-    const pt = transformPointForAlliance(obs.x_m, obs.y_m, alliance, field, flip);
+    const pt = transformPointForAlliance(obs.x_m, obs.y_m, alliance, flip);
     const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
     const rPx = Math.max(MIN_OBSTACLE_RADIUS_PX, obs.radius_m * proj.scale);
     const evalObs = evaluation?.obstacles[i];

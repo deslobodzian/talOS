@@ -51,7 +51,7 @@ constexpr const char* kRobot = R"(<mujoco><compiler angle="radian"/>
 // carpet outside the field at y = -2.0 m, from x = 1.0 m, 0.2 m apart.
 constexpr int kFirstReserve = 8;
 constexpr int kPieces = 16;
-constexpr int kStruck = 15;  // at x = 2.4 m
+constexpr int kStruck = 15;  // at x = 5.6 m
 
 int PieceBody(const mjModel* m, int k) {
   std::array<char, 16> name{};
@@ -84,9 +84,9 @@ TEST(MujocoSleeping, RestingPiecesSleepTheRobotNeverAndAStruckPieceWakes) {
   model.field_xml = FieldXml();
   model.robot_xml = ::testing::TempDir() + "/sleeping_robot.xml";
   WriteXml(model.robot_xml, kRobot);
-  // 0.6 m short of the struck piece's centre, in -y, facing nothing else.
-  model.start_x_m = 2.4;
-  model.start_y_m = -1.4;
+  // 0.6 m short of the struck piece's centre, in +y, facing nothing else.
+  model.start_x_m = 5.6;
+  model.start_y_m = 5.4;
   model.sleeping = true;
   auto plant = MakePlant(model, {});
   const mjModel* m = plant->model();
@@ -109,12 +109,12 @@ TEST(MujocoSleeping, RestingPiecesSleepTheRobotNeverAndAStruckPieceWakes) {
   const mjtNum* position = d->xpos + 3 * static_cast<std::ptrdiff_t>(struck);
   const std::array<double, 2> before = {position[0], position[1]};
   const int dof = m->jnt_dofadr[m->body_jntadr[plant->robot_root_body()]];
-  // 0.4 s at 2 m/s in -y: the box's front edge travels 0.8 m, past the
+  // 0.4 s at 2 m/s in +y: the box's front edge travels 0.8 m, past the
   // piece's centre 0.3 m beyond it.
   bool struck_woke = false;
   for (int step = 0; step < 80; ++step) {
     d->qvel[dof + 0] = 0.0;
-    d->qvel[dof + 1] = -2.0;
+    d->qvel[dof + 1] = 2.0;
     ASSERT_TRUE(plant->Step(1, {})) << plant->failure();
     if (!Asleep(m, d, struck)) struck_woke = true;
   }
@@ -122,7 +122,7 @@ TEST(MujocoSleeping, RestingPiecesSleepTheRobotNeverAndAStruckPieceWakes) {
   const double moved =
       std::hypot(position[0] - before[0], position[1] - before[1]);
   EXPECT_GT(moved, 0.1) << "the struck piece stayed where it slept";
-  // Waking is local: the row's far end (x = 1.0 m), untouched, still sleeps.
+  // Waking is local: the row's far end (x = 7.0 m), untouched, still sleeps.
   EXPECT_TRUE(Asleep(m, d, PieceBody(m, kFirstReserve)));
 }
 
@@ -150,8 +150,8 @@ TEST(MujocoSleeping, AWeldedRobotsPassiveTreeNeverSleeps) {
   model.field_xml = FieldXml();
   model.robot_xml = ::testing::TempDir() + "/sleeping_welded_robot.xml";
   WriteXml(model.robot_xml, kWeldedRobot);
-  model.start_x_m = 2.4;  // 0.6 m from the reserve row's piece at x = 2.4 m
-  model.start_y_m = -1.4;
+  model.start_x_m = 5.6;  // 0.6 m from the reserve row's piece at x = 5.6 m
+  model.start_y_m = 5.4;
   model.sleeping = true;
   auto plant = MakePlant(model, {});
   const mjModel* m = plant->model();
@@ -182,8 +182,8 @@ TEST(MujocoSleeping, DefaultSleepingOffKeepsPiecesAwake) {
   model.field_xml = FieldXml();
   model.robot_xml = ::testing::TempDir() + "/sleeping_off_robot.xml";
   WriteXml(model.robot_xml, kRobot);
-  model.start_x_m = 2.4;
-  model.start_y_m = -1.4;
+  model.start_x_m = 5.6;
+  model.start_y_m = 5.4;
   auto plant = MakePlant(model, {});
   const mjModel* m = plant->model();
   const mjData* d = plant->data();

@@ -271,7 +271,7 @@ Response AutoApi::PostRollout(std::string_view body) {
 }
 
 Response AutoApi::PostPathImportChoreo(std::string_view body) {
-  return internal::ImportChoreoRequest(body);
+  return internal::ImportChoreoRequest(*state_, body);
 }
 
 Response AutoApi::PostRoutineEvaluate(std::string_view body) {
