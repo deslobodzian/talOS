@@ -9,7 +9,7 @@ import math
 import os
 import threading
 
-_EXPECTED_ABI_VERSION = 47
+_EXPECTED_ABI_VERSION = 48
 _LIBRARIES = ("libtalos_node_testing.so", "libtalos_node.so")
 
 c_int8, c_uint8, c_int16 = (ctypes.c_int8, ctypes.c_uint8, ctypes.c_int16)
@@ -195,7 +195,8 @@ class PositionMechanismState(ctypes.Structure):
                 ("connected", c_int32), ("position_rot", c_double),
                 ("position_units", c_double), ("velocity_rps", c_double),
                 ("goal_rot", c_double), ("gravity_v", c_double),
-                ("tolerance_rot", c_double)]
+                ("tolerance_rot", c_double),
+                ("travel_per_rot_m", c_double)]
 
 
 class VelocityMechanismState(ctypes.Structure):

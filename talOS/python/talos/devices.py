@@ -36,6 +36,9 @@ from talos._abi import TalosError, lib
 from talos._dynamic_actions import (DynamicActionSpec, DynamicActions,
                                     DynamicCompareOp, DynamicUntilSpec)
 from talos._messages import message_type
+from talos.units import (Angle, AngleLike, AngularVelocity, Current,
+                         CurrentLike, VelocityLike, Voltage, VoltageLike,
+                         base_value)
 
 if TYPE_CHECKING:
     from talos import Message, Node
@@ -320,50 +323,50 @@ class Motor(_Rezeroable, _PositionTimedInput):
     def set_duty_cycle(self, fraction: float) -> None:  # [-1, 1]
         self._set(Mode.DUTY_CYCLE, fraction)
 
-    def set_voltage(self, volts: float) -> None:
-        self._set(Mode.VOLTAGE, volts)
+    def set_voltage(self, volts: VoltageLike) -> None:
+        self._set(Mode.VOLTAGE, base_value(volts, Voltage))
 
     def set_velocity(
-        self, rps: float, ff_volts: float = 0.0, slot: int = 0
+        self, rps: VelocityLike, ff_volts: VoltageLike = 0.0, slot: int = 0
     ) -> None:  # onboard PID
-        self._set(Mode.VELOCITY, rps, ff_volts, slot)
+        self._loop(Mode.VELOCITY, rps, AngularVelocity, ff_volts, Voltage, slot)
 
     def set_position(
-        self, rot: float, ff_volts: float = 0.0, slot: int = 0
+        self, rot: AngleLike, ff_volts: VoltageLike = 0.0, slot: int = 0
     ) -> None:  # onboard PID
-        self._set(Mode.POSITION, rot, ff_volts, slot)
+        self._loop(Mode.POSITION, rot, Angle, ff_volts, Voltage, slot)
 
     def set_motion_magic(
-        self, rot: float, ff_volts: float = 0.0, slot: int = 0
+        self, rot: AngleLike, ff_volts: VoltageLike = 0.0, slot: int = 0
     ) -> None:  # onboard profile
-        self._set(Mode.MOTION_MAGIC, rot, ff_volts, slot)
+        self._loop(Mode.MOTION_MAGIC, rot, Angle, ff_volts, Voltage, slot)
 
     def set_velocity_torque_current(
-        self, rps: float, ff_amps: float = 0.0, slot: int = 0
+        self, rps: VelocityLike, ff_amps: CurrentLike = 0.0, slot: int = 0
     ) -> None:
-        self._set(Mode.VELOCITY_TORQUE_CURRENT, rps, ff_amps, slot)
+        self._loop(Mode.VELOCITY_TORQUE_CURRENT, rps, AngularVelocity, ff_amps, Current, slot)
 
     def set_position_torque_current(
-        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+        self, rot: AngleLike, ff_amps: CurrentLike = 0.0, slot: int = 0
     ) -> None:
-        self._set(Mode.POSITION_TORQUE_CURRENT, rot, ff_amps, slot)
+        self._loop(Mode.POSITION_TORQUE_CURRENT, rot, Angle, ff_amps, Current, slot)
 
     def set_motion_magic_torque_current(
-        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+        self, rot: AngleLike, ff_amps: CurrentLike = 0.0, slot: int = 0
     ) -> None:
-        self._set(Mode.MOTION_MAGIC_TORQUE_CURRENT, rot, ff_amps, slot)
+        self._loop(Mode.MOTION_MAGIC_TORQUE_CURRENT, rot, Angle, ff_amps, Current, slot)
 
     def set_motion_magic_expo(
-        self, rot: float, ff_volts: float = 0.0, slot: int = 0
+        self, rot: AngleLike, ff_volts: VoltageLike = 0.0, slot: int = 0
     ) -> None:
-        self._set(Mode.MOTION_MAGIC_EXPO, rot, ff_volts, slot)
+        self._loop(Mode.MOTION_MAGIC_EXPO, rot, Angle, ff_volts, Voltage, slot)
 
     def set_motion_magic_expo_torque_current(
-        self, rot: float, ff_amps: float = 0.0, slot: int = 0
+        self, rot: AngleLike, ff_amps: CurrentLike = 0.0, slot: int = 0
     ) -> None:
-        self._set(Mode.MOTION_MAGIC_EXPO_TORQUE_CURRENT, rot, ff_amps, slot)
+        self._loop(Mode.MOTION_MAGIC_EXPO_TORQUE_CURRENT, rot, Angle, ff_amps, Current, slot)
 
-    def set_torque_current(self, amperes: float) -> None:
+    def set_torque_current(self, amperes: CurrentLike) -> None:
         """Stator current, amperes, through Phoenix TorqueCurrentFOC
         (Motor::set_torque_current). Raises TalosError naming the motor and
         the key unless its config sets foc = true and
@@ -371,7 +374,7 @@ class Motor(_Rezeroable, _PositionTimedInput):
         (clamped_count counts it); non-finite is neutral. 0.0 is a driving
         request, not neutral; stop() is neutral. What the motor does at
         exactly 0 A: talOS/hardware/README.md, Supported Hardware Requests."""
-        self._set(Mode.TORQUE_CURRENT, amperes)
+        self._set(Mode.TORQUE_CURRENT, base_value(amperes, Current))
 
     def stop(self) -> None:
         self._set(Mode.NEUTRAL, 0.0)
@@ -407,6 +410,10 @@ class Motor(_Rezeroable, _PositionTimedInput):
         (Motor::reverse_limit): False unless connected; otherwise read from a
         FaultField signal under 50 ms old (cleared once it is staler)."""
         return bool(self._sample().reverse_limit)
+
+    def _loop(self, mode, demand, kind, ff, ff_kind, slot):
+        self._set(mode, base_value(demand, kind),
+                  base_value(ff, ff_kind), slot)
 
     def _set(self, mode, demand, ff_volts=0.0, slot=0):
         slot = _abi.check_int(slot, _abi.INT32_MIN, _abi.INT32_MAX, "slot")

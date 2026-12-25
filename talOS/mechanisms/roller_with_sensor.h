@@ -96,6 +96,7 @@ class RollerWithSensor {
 
  private:
   Node* node_;
+  ForgottenUpdateCheck forgotten_update_;
   std::string label_;  // "RollerWithSensor '<name>'", for errors
   Motor motor_;
   DigitalInput sensor_;

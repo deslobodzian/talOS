@@ -71,6 +71,10 @@ PositionMechanism::PositionMechanism(Node& node, std::string_view name)
   max_rot_ = params.limit("max_rot", kInfiniteRot);
   if (!(min_rot_ < max_rot_)) params.fail("max_rot", "must be > min_rot");
   units_per_rot_ = params.positive("units_per_rot", 1.0);
+  travel_per_rot_m_ = params.optional_number("travel_per_rot_m");
+  if (travel_per_rot_m_ && !(*travel_per_rot_m_ > 0)) {
+    params.fail("travel_per_rot_m", "must be > 0");
+  }
   wrap_rot_ = params.number("wrap_rot", 0.0);
   if (wrap_rot_ < 0) params.fail("wrap_rot", "must be >= 0");
 
@@ -246,6 +250,9 @@ bool PositionMechanism::homed() const {
 void PositionMechanism::request(Request kind, double position_rot,
                                 double feedforward_v) {
   RequireInUpdate(*node_, label_);
+  if (kind != Request::kStop) {
+    forgotten_update_.requested(node_->tick(), label_);
+  }
   request_ = kind;
   request_rot_ = position_rot;
   request_ff_v_ = feedforward_v;
@@ -259,6 +266,25 @@ void PositionMechanism::set_goal(double position_rot, double feedforward_v) {
 void PositionMechanism::set_goal_units(double position_units,
                                        double feedforward_v) {
   request(Request::kGoal, position_units / units_per_rot_, feedforward_v);
+}
+
+double PositionMechanism::require_travel_per_rot_m() const {
+  if (!travel_per_rot_m_) {
+    throw std::logic_error(
+        label_ +
+        " needs travel_per_rot_m (meters moved per mechanism rotation) in its "
+        "parameter table to use a distance");
+  }
+  return *travel_per_rot_m_;
+}
+
+void PositionMechanism::set_goal(units::meter_t travel,
+                                 units::volt_t feedforward) {
+  set_goal(travel.value() / require_travel_per_rot_m(), feedforward.value());
+}
+
+units::meter_t PositionMechanism::travel() const {
+  return units::meter_t{position_rot_ * require_travel_per_rot_m()};
 }
 
 void PositionMechanism::hold(double feedforward_v) {
@@ -280,6 +306,7 @@ void PositionMechanism::reset_fault() {
 
 void PositionMechanism::update() {
   RequireInUpdate(*node_, label_);
+  forgotten_update_.updated();
   // A request lasts the update() it was made in: one left from a tick whose
   // update() did not reach this call is dropped, so it never drives late.
   const Request request =

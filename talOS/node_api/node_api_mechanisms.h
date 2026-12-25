@@ -119,6 +119,7 @@ typedef struct TalosPositionMechanismState {
   double goal_rot;
   double gravity_v;
   double tolerance_rot;
+  double travel_per_rot_m;  // 0 when the config sets none
 } TalosPositionMechanismState;
 int64_t talos_position_mechanism_open(TalosNode* node, const char* name);
 int32_t talos_position_mechanism_set_goal(TalosNode* node, int64_t index,

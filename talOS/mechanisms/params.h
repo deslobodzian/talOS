@@ -108,6 +108,32 @@ class Params {
   std::string name_;
 };
 
+// Catches a node that asks a mechanism to move but never calls its update():
+// the mechanism would sit neutral with nothing saying why. Only a mechanism
+// whose update() has never run is refused; one that skips ticks is not.
+class ForgottenUpdateCheck {
+ public:
+  // Call from each goal request. Throws std::logic_error once requests came
+  // in kMaxRequestTicks different ticks and update() never ran.
+  void requested(std::uint64_t tick, const std::string& label) {
+    if (updated_ || tick == last_tick_) return;
+    last_tick_ = tick;
+    if (++request_ticks_ < kMaxRequestTicks) return;
+    throw std::logic_error(
+        label +
+        " was given a goal but its update() was never called, so it cannot "
+        "move; call the mechanism's update() once at the end of the node's "
+        "update()");
+  }
+  void updated() { updated_ = true; }
+
+ private:
+  static constexpr int kMaxRequestTicks = 3;
+  bool updated_{false};
+  int request_ticks_{0};
+  std::optional<std::uint64_t> last_tick_;
+};
+
 // The [motors.<name>] config of this node's motor (what the devices layer
 // clamps to and how its position frame behaves). Throws
 // std::invalid_argument when the node owns no motor of that name.

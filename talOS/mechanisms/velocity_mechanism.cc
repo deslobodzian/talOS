@@ -119,6 +119,7 @@ VelocityMechanism::VelocityMechanism(Node& node, std::string_view name)
 
 void VelocityMechanism::set_goal(double velocity_rps, double feedforward_v) {
   RequireInUpdate(*node_, label_);
+  forgotten_update_.requested(node_->tick(), label_);
   requested_ = true;
   request_rps_ = velocity_rps;
   request_ff_v_ = feedforward_v;
@@ -132,6 +133,7 @@ void VelocityMechanism::stop() {
 
 void VelocityMechanism::update() {
   RequireInUpdate(*node_, label_);
+  forgotten_update_.updated();
   // A request lasts the update() it was made in (see set_goal()).
   const bool requested = requested_ && request_tick_ == node_->tick();
   requested_ = false;

@@ -16,6 +16,7 @@ from talos.mechanisms import (PositionFault, PositionMechanism, PositionPhase,
                               RollerCommand, RollerPhase, RollerWithSensor,
                               VelocityMechanism, VelocityPhase)
 from talos.testing import Sim, SimHardware
+from talos.units import deg, inch, meter, rpm, volt
 
 ROBOT_TOML = """
 [robot]
@@ -34,6 +35,7 @@ can_id = 2
 tolerance_rot = 0.01
 gravity_v = 0.5
 units_per_rot = 360.0
+travel_per_rot_m = 0.1
 
 [subsystems.shooter.motors.flywheel]
 can_id = 3
@@ -59,6 +61,7 @@ class Arm:
         self.arm = PositionMechanism(node, "arm")
         self.target = talos.Target(node, PositionTarget)
         self.in_units = False
+        self.goal = None  # a talos.units goal, set by the test
         self.clear = False  # clear_fault() this tick, set by the test
         self.fault_after_clear = None
 
@@ -70,6 +73,8 @@ class Arm:
         t = self.target.get()
         if t is None:
             self.arm.stop()
+        elif self.goal is not None:
+            self.arm.set_goal(self.goal, 0.25 * volt)
         elif self.in_units:
             self.arm.set_goal_units(t.position_rot * 360.0, t.feedforward_v)
         else:
@@ -87,7 +92,8 @@ class Shooter:
         if t is None:
             self.flywheel.stop()
         else:
-            self.flywheel.set_goal(t.velocity_rps, t.feedforward_v)
+            self.flywheel.set_goal(t.velocity_rps * 60.0 * rpm,
+                                   t.feedforward_v * volt)
         self.flywheel.update()
 
 
@@ -121,6 +127,22 @@ class MechanismsTest(unittest.TestCase):
         for _ in range(round(seconds / 0.005)):
             self.sim.publish_target(msg, subsystem, "teleop", **fields)
             self.sim.step(0.005)
+
+    # REQ-DEV-58: units reach the motor converted, and the wrong kind never does.
+    def test_position_goal_with_units(self):
+        arm = self.arm.arm
+        for goal, rot in ((90 * deg, 0.25), (0.05 * meter, 0.5),
+                          (10 * inch, 2.54)):
+            self.arm.goal = goal
+            self.hold(PositionTarget, "arm", 0.02, position_rot=0.0,
+                      feedforward_v=0.0)
+            applied = self.hw.applied_motor("arm", "arm")
+            self.assertAlmostEqual(applied.demand, rot)
+            self.assertAlmostEqual(applied.ff_volts, 0.75)  # + gravity_v
+        self.assertAlmostEqual(arm.position.to(deg), 2.54 * 360.0)
+        self.assertAlmostEqual(arm.travel.to(inch), 10.0)
+        with self.assertRaisesRegex(TypeError, "expected an Angle"):
+            arm.set_goal(3 * volt)
 
     # REQ-SAFE-36: from Python, a PositionMechanism drives on a goal and
     # nothing once its lane is stale.

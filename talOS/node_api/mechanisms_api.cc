@@ -232,6 +232,7 @@ int32_t talos_position_mechanism_state(TalosNode* node, int64_t index,
     o.goal_rot = m.goal_rot();
     o.gravity_v = m.gravity_v();
     o.tolerance_rot = m.tolerance_rot();
+    o.travel_per_rot_m = m.travel_per_rot_m().value_or(0);
     CopyMessage(m.state(), message, message_size);
   });
 }

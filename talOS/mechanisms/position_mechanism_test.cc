@@ -983,5 +983,71 @@ TEST(PositionMechanism, ArmGravityAndWrapDeadZoneHandleExtremeFinitePositions) {
   }
 }
 
+// Drives the arm to a goal written with units, chosen by the test.
+struct UnitGoalNode {
+  explicit UnitGoalNode(Node& node) : mech{node, node.name()}, target{node} {}
+  void update() {
+    using namespace talos::units::literals;
+    if (target.get() == nullptr) {
+      mech.stop();
+    } else if (use_travel) {
+      mech.set_goal(25_cm);
+    } else {
+      mech.set_goal(45_deg, 500_mV);
+    }
+    mech.update();
+  }
+  PositionMechanism mech;
+  Target<control::PositionTarget> target;
+  bool use_travel = false;
+};
+
+// Goals and readings with units match the plain mechanism rotations, a
+// distance through travel_per_rot_m. REQ-DEV-58
+TEST(PositionMechanism, TakesGoalsWithUnits) {
+  const auto toml = [](std::string_view params) {
+    return MechRobotToml(AbsoluteMechSub(
+        "arm", 1, 2, "tolerance_rot = 0.01\n" + std::string{params}));
+  };
+  Rig<UnitGoalNode> arm{"arm", toml("travel_per_rot_m = 0.1\n")};
+  arm.hw.ideal_motors();
+  arm.Start();
+  arm.Drive(0.0, 20ms);
+  EXPECT_NEAR(arm.Applied().demand, 0.125, 1e-12);
+  EXPECT_NEAR(arm.Applied().feedforward_v, 0.5, 1e-12);
+  EXPECT_NEAR(units::degree_t{arm.mech().position()}.value(), 45.0, 1e-9);
+  arm.node.use_travel = true;
+  arm.Drive(0.0, 20ms);
+  EXPECT_NEAR(arm.Applied().demand, 2.5, 1e-12);
+  EXPECT_NEAR(arm.mech().travel().value(), 0.25, 1e-12);
+
+  Rig<UnitGoalNode> unset{"arm", toml("")};
+  EXPECT_THROW(static_cast<void>(unset.mech().travel()), std::logic_error);
+  EXPECT_THROW((Rig<UnitGoalNode>{"arm", toml("travel_per_rot_m = 0.0\n")}),
+               std::invalid_argument);
+}
+
+// A node that never calls a mechanism's update() is told so; one that called
+// it once may skip ticks. REQ-SAFE-36
+TEST(ForgottenUpdate, IsReportedOnlyWhenUpdateNeverRan) {
+  ForgottenUpdateCheck never;
+  never.requested(1, "PositionMechanism 'arm'");
+  never.requested(1, "PositionMechanism 'arm'");  // the same tick, once
+  never.requested(2, "PositionMechanism 'arm'");
+  try {
+    never.requested(3, "PositionMechanism 'arm'");
+    ADD_FAILURE() << "a mechanism whose update() never ran was not reported";
+  } catch (const std::logic_error& e) {
+    EXPECT_NE(std::string{e.what()}.find("PositionMechanism 'arm'"),
+              std::string::npos);
+    EXPECT_NE(std::string{e.what()}.find("update()"), std::string::npos);
+  }
+  ForgottenUpdateCheck skips;
+  skips.updated();
+  for (std::uint64_t tick = 1; tick <= 100; ++tick) {
+    EXPECT_NO_THROW(skips.requested(tick, "arm"));
+  }
+}
+
 }  // namespace
 }  // namespace talos::mechanisms

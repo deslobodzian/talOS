@@ -48,6 +48,7 @@
 #include "talOS/devices/tuning.h"
 #include "talOS/mechanisms/params.h"
 #include "talOS/node/node.h"
+#include "talOS/units/units.h"
 
 namespace talos::mechanisms {
 
@@ -69,6 +70,11 @@ class VelocityMechanism {
   // This tick's request (the last call before update() wins). A non-finite
   // value drives nothing.
   void set_goal(double velocity_rps, double feedforward_v = 0);
+  // The same goal with units: set_goal(3000_rpm).
+  void set_goal(units::turns_per_second_t velocity,
+                units::volt_t feedforward = units::volt_t{0}) {
+    set_goal(velocity.value(), feedforward.value());
+  }
   void stop();
 
   // Applies this tick's request. Call once from the owning node's update().
@@ -92,6 +98,9 @@ class VelocityMechanism {
   bool at_speed() const { return phase_ == VelocityPhase::kAtSpeed; }
   bool driving() const { return driving_; }
   bool connected() const { return connected_; }
+  units::turns_per_second_t velocity() const {
+    return units::turns_per_second_t{velocity_rps_};
+  }
   double velocity_rps() const { return velocity_rps_; }
   // The goal this tick after the max_velocity_rps clamp (0 when stopped),
   // and what went to the motor after the spin-down limit.
@@ -107,6 +116,7 @@ class VelocityMechanism {
   bool velocity_recent() const;
 
   Node* node_;
+  ForgottenUpdateCheck forgotten_update_;
   std::string label_;  // "VelocityMechanism '<name>'", for errors
   Motor motor_;
   const HardwareLink* link_;

@@ -47,6 +47,8 @@ from talos import _abi
 from talos._abi import lib
 from talos._messages import message_type
 from talos.devices import _OnNode
+from talos.units import (Angle, AngularVelocity, Length, Quantity, Voltage,
+                         base_value)
 
 if TYPE_CHECKING:
     from talos import Message, Node
@@ -149,17 +151,35 @@ class PositionMechanism(_Mechanism):
     _MESSAGE = message_type(PositionState)
 
     def set_goal(
-        self, position_rot: float, feedforward_v: float = 0.0
+        self, position_rot: float | Angle | Length,
+        feedforward_v: float | Voltage = 0.0
     ) -> None:
-        self._call("set_goal", position_rot, feedforward_v)
+        """Mechanism rotations, or a talos.units quantity: 45 * deg, or
+        24 * inch when the config sets travel_per_rot_m."""
+        if type(position_rot) is Length:
+            position_rot = position_rot.to(self._travel_per_rot())
+        self._call("set_goal", base_value(position_rot, Angle),
+                   base_value(feedforward_v, Voltage))
 
     def set_goal_units(
-        self, position_units: float, feedforward_v: float = 0.0
+        self, position_units: float, feedforward_v: float | Voltage = 0.0
     ) -> None:
-        self._call("set_goal_units", position_units, feedforward_v)
+        if isinstance(position_units, Quantity):
+            raise TypeError("set_goal_units takes a plain number in the "
+                            "config's units; pass a quantity to set_goal")
+        self._call("set_goal_units", position_units,
+                   base_value(feedforward_v, Voltage))
 
-    def hold(self, feedforward_v: float = 0.0) -> None:
-        self._call("hold", feedforward_v)
+    def hold(self, feedforward_v: float | Voltage = 0.0) -> None:
+        self._call("hold", base_value(feedforward_v, Voltage))
+
+    def _travel_per_rot(self) -> Length:
+        travel_per_rot_m = self._live_snapshot.travel_per_rot_m
+        if travel_per_rot_m <= 0:
+            raise ValueError(
+                "needs travel_per_rot_m (meters moved per mechanism rotation) "
+                "in its parameter table to use a distance")
+        return Length(travel_per_rot_m)
 
     def clear_fault(self) -> None:
         self._call("clear_fault")
@@ -187,12 +207,25 @@ class PositionMechanism(_Mechanism):
         return bool(self._live_snapshot.connected)
 
     @property
+    def position(self) -> Angle:
+        return Angle(self.position_rot)
+
+    @property
+    def travel(self) -> Length:
+        """The position as a distance; needs travel_per_rot_m."""
+        return self.position_rot * self._travel_per_rot()
+
+    @property
     def position_rot(self) -> float:
         return self._live_snapshot.position_rot
 
     @property
     def position_units(self) -> float:
         return self._live_snapshot.position_units
+
+    @property
+    def velocity(self) -> AngularVelocity:
+        return AngularVelocity(self.velocity_rps)
 
     @property
     def velocity_rps(self) -> float:
@@ -223,9 +256,12 @@ class VelocityMechanism(_Mechanism):
     _MESSAGE = message_type(VelocityState)
 
     def set_goal(
-        self, velocity_rps: float, feedforward_v: float = 0.0
+        self, velocity_rps: float | AngularVelocity,
+        feedforward_v: float | Voltage = 0.0
     ) -> None:
-        self._call("set_goal", velocity_rps, feedforward_v)
+        """Rotations per second, or a talos.units quantity: 3000 * rpm."""
+        self._call("set_goal", base_value(velocity_rps, AngularVelocity),
+                   base_value(feedforward_v, Voltage))
 
     @property
     def phase(self) -> VelocityPhase:
@@ -238,6 +274,10 @@ class VelocityMechanism(_Mechanism):
     @property
     def connected(self) -> bool:
         return bool(self._live_snapshot.connected)
+
+    @property
+    def velocity(self) -> AngularVelocity:
+        return AngularVelocity(self.velocity_rps)
 
     @property
     def velocity_rps(self) -> float:

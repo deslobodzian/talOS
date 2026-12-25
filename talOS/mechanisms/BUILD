@@ -28,6 +28,7 @@ cc_library(
         "//talOS/hardware:config",
         "//talOS/msgs:control",
         "//talOS/node",
+        "//talOS/units",
     ],
 )
 

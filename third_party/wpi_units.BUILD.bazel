@@ -1,0 +1,17 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# Only the header-only units library and gcem, its constexpr math. The rest of
+# wpimath needs WPILib's shared libraries. tunable.hpp needs wpilib tunables.
+cc_library(
+    name = "units",
+    hdrs = glob(
+        [
+            "gcem.hpp",
+            "gcem_incl/**/*.hpp",
+            "wpi/units/*.hpp",
+        ],
+        exclude = ["wpi/units/tunable.hpp"],
+    ),
+    includes = ["."],
+    visibility = ["//visibility:public"],
+)

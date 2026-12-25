@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define TALOS_NODE_ABI_VERSION 47u
+#define TALOS_NODE_ABI_VERSION 48u
 
 enum {
   TALOS_OK = 0,

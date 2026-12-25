@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "talOS/node/node.h"
+#include "talOS/units/units.h"
 
 namespace talos {
 
@@ -52,6 +53,49 @@ class Motor {
   // does at exactly 0 A: talOS/hardware/README.md, Supported Hardware
   // Requests.
   void set_torque_current(double amperes);
+  // The same requests in any unit of the right kind, converted at compile
+  // time: set_position(45_deg), set_velocity(3000_rpm), set_voltage(6_V).
+  void set_voltage(units::volt_t voltage) { set_voltage(voltage.value()); }
+  void set_velocity(units::turns_per_second_t velocity,
+                    units::volt_t ff = units::volt_t{0}, int slot = 0) {
+    set_velocity(velocity.value(), ff.value(), slot);
+  }
+  void set_position(units::turn_t position, units::volt_t ff = units::volt_t{0},
+                    int slot = 0) {
+    set_position(position.value(), ff.value(), slot);
+  }
+  void set_motion_magic(units::turn_t position,
+                        units::volt_t ff = units::volt_t{0}, int slot = 0) {
+    set_motion_magic(position.value(), ff.value(), slot);
+  }
+  void set_motion_magic_expo(units::turn_t position,
+                             units::volt_t ff = units::volt_t{0},
+                             int slot = 0) {
+    set_motion_magic_expo(position.value(), ff.value(), slot);
+  }
+  void set_velocity_torque_current(units::turns_per_second_t velocity,
+                                   units::ampere_t ff = units::ampere_t{0},
+                                   int slot = 0) {
+    set_velocity_torque_current(velocity.value(), ff.value(), slot);
+  }
+  void set_position_torque_current(units::turn_t position,
+                                   units::ampere_t ff = units::ampere_t{0},
+                                   int slot = 0) {
+    set_position_torque_current(position.value(), ff.value(), slot);
+  }
+  void set_motion_magic_torque_current(units::turn_t position,
+                                       units::ampere_t ff = units::ampere_t{0},
+                                       int slot = 0) {
+    set_motion_magic_torque_current(position.value(), ff.value(), slot);
+  }
+  void set_motion_magic_expo_torque_current(
+      units::turn_t position, units::ampere_t ff = units::ampere_t{0},
+      int slot = 0) {
+    set_motion_magic_expo_torque_current(position.value(), ff.value(), slot);
+  }
+  void set_torque_current(units::ampere_t current) {
+    set_torque_current(current.value());
+  }
   void stop();  // neutral
   // Commands adjusted to configured limits or neutralized for non-finite
   // values, counted once per setter call over this handle's device lifetime.

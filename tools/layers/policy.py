@@ -58,6 +58,7 @@ BESIDE_THE_STACK = (
     "talOS/process",
     "talOS/protocol",
     "talOS/schema",
+    "talOS/units",
 )
 
 # Robot code, reusable FRC libraries/nodes, and what sits beside talOS; talOS

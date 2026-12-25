@@ -75,6 +75,7 @@ cc_library(
         "//talOS/driver_station",
         "//talOS/node",
         "//talOS/schema:identity",
+        "//talOS/units",
     ],
 )
 

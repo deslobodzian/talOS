@@ -66,6 +66,7 @@ RollerWithSensor::RollerWithSensor(Node& node, std::string_view name)
 
 void RollerWithSensor::set_goal(RollerCommand command) {
   RequireInUpdate(*node_, label_);
+  forgotten_update_.requested(node_->tick(), label_);
   requested_ = true;
   request_ = command;
   request_tick_ = node_->tick();
@@ -78,6 +79,7 @@ void RollerWithSensor::stop() {
 
 void RollerWithSensor::update() {
   RequireInUpdate(*node_, label_);
+  forgotten_update_.updated();
   const Time now = node_->now();
   const bool enabled = robot_enabled(*node_);
   // A request lasts the update() it was made in (see set_goal()).

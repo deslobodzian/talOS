@@ -52,6 +52,7 @@
 #include "talOS/devices/tuning.h"
 #include "talOS/mechanisms/params.h"
 #include "talOS/node/node.h"
+#include "talOS/units/units.h"
 
 namespace talos::mechanisms {
 
@@ -102,6 +103,16 @@ class PositionMechanism {
   void set_goal(double position_rot, double feedforward_v = 0);
   // The same goal in configured units (position_rot * units_per_rot).
   void set_goal_units(double position_units, double feedforward_v = 0);
+  // The same goal with units: set_goal(45_deg), of the mechanism.
+  void set_goal(units::turn_t position,
+                units::volt_t feedforward = units::volt_t{0}) {
+    set_goal(position.value(), feedforward.value());
+  }
+  // The same goal as a distance, set_goal(0.6_m), for an elevator or other
+  // linear mechanism. Needs travel_per_rot_m, the distance moved per mechanism
+  // rotation (std::logic_error naming the key without it).
+  void set_goal(units::meter_t travel,
+                units::volt_t feedforward = units::volt_t{0});
   // Drive to the position held when this run of hold() calls began, or,
   // when HardwareLink::output_interruptions() advances (a gateway boot or
   // epoch change or a request gap past the node's owner timeout: the motor
@@ -137,6 +148,15 @@ class PositionMechanism {
   bool connected() const { return connected_; }
   double position_rot() const { return position_rot_; }
   double position_units() const { return position_rot_ * units_per_rot_; }
+  units::turn_t position() const { return units::turn_t{position_rot_}; }
+  // The position as a distance. Needs travel_per_rot_m, like
+  // set_goal(meter_t).
+  units::meter_t travel() const;
+  // travel_per_rot_m, or nullopt when it is not configured.
+  std::optional<double> travel_per_rot_m() const { return travel_per_rot_m_; }
+  units::turns_per_second_t velocity() const {
+    return units::turns_per_second_t{velocity_rps_};
+  }
   double velocity_rps() const { return velocity_rps_; }
   // The goal commanded this tick after wrap and soft limits; 0 when not
   // driving a goal (stopped, homing, faulted).
@@ -158,6 +178,7 @@ class PositionMechanism {
   static constexpr double kMaxHomingFraction = 0.5;
 
   void request(Request kind, double position_rot, double feedforward_v);
+  double require_travel_per_rot_m() const;
   void reset_fault();
   bool home(Time now);
   void settle(Time now);
@@ -185,6 +206,7 @@ class PositionMechanism {
   Duration at_goal_debounce_{};
   double min_rot_{0}, max_rot_{0};
   double units_per_rot_{1};
+  std::optional<double> travel_per_rot_m_;
   double wrap_rot_{0};
   Gravity gravity_{Gravity::kElevator};
   double gravity_v_{0};
@@ -221,6 +243,7 @@ class PositionMechanism {
   double request_rot_{0};
   double request_ff_v_{0};
   std::uint64_t request_tick_{0};  // node.tick() of the update() it came from
+  ForgottenUpdateCheck forgotten_update_;
 
   // State.
   PositionPhase phase_{PositionPhase::kUnhomed};

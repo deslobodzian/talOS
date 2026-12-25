@@ -74,6 +74,16 @@ configuration_http_archive(
     urls = ["https://github.com/marzer/tomlplusplus/archive/refs/tags/v3.4.0.tar.gz"],
 )
 
+# WPILib's C++ units (wpi::units), for //talOS/units: the headers of the same
+# pinned wpimath release Phoenix 6 is built against. Keep the version and
+# sha256 equal to _COMPONENTS["wpimath"] in third_party/systemcore_sdk.bzl.
+configuration_http_archive(
+    name = "wpi_units",
+    build_file = "//third_party:wpi_units.BUILD.bazel",
+    sha256 = "c6f62fc21174249df2af866352ba312f419eefb0669a1e4bcf7e18c7cc2ee85f",
+    urls = ["https://frcmaven.wpi.edu/artifactory/release/org/wpilib/wpimath/wpimath-cpp/2027.1-1.0-beta/wpimath-cpp-2027.1-1.0-beta-headers.zip"],
+)
+
 # Choreo .traj (JSON) trajectories, read by //talOS/trajectory at load time,
 # and a session's manifest.json, read by //talOS/events:input_replay.
 # 3.12.0.bcr.1 is the version the module graph already resolves transitively

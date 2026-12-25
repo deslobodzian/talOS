@@ -14,6 +14,7 @@ py_library(
         "talos/_dynamic_actions.py",
         "talos/_messages.py",
         "talos/devices.py",
+        "talos/units.py",
     ],
     data = [
         "talos/py.typed",
@@ -89,6 +90,15 @@ py_library(
         ":talos",
         "//talOS/msgs:control_py",
     ],
+)
+
+# talos.units is pure Python: conversions, and the mix-ups it refuses.
+py_test(
+    name = "units_test",
+    size = "small",
+    srcs = ["units_test.py"],
+    legacy_create_init = False,
+    deps = [":talos"],
 )
 
 # talos.mechanisms reaches the C++ classes: marshalling, stale and disabled
