@@ -4,6 +4,7 @@
 // split MujocoPlant unit test targets in //talOS/simulation/mujoco.
 
 #include <gtest/gtest.h>
+#include <mujoco/mujoco.h>
 
 #include <cstddef>
 #include <memory>
@@ -36,6 +37,15 @@ inline hardware::sim::PlantMotor Motor(std::string_view name,
       kWindingResistanceOhm,
       kNoLoadDragNmPerRadS,
   };
+}
+
+// Everything in `m`, as MuJoCo saves it: for asserting that nothing changed the
+// model. Its raw buffer has padding between the arrays, which MuJoCo poisons
+// under AddressSanitizer, so that cannot be copied whole.
+inline std::vector<std::byte> ModelBytes(const mjModel* m) {
+  std::vector<std::byte> bytes(static_cast<std::size_t>(mj_sizeModel(m)));
+  mj_saveModel(m, nullptr, bytes.data(), static_cast<mjtSize>(bytes.size()));
+  return bytes;
 }
 
 // The `index`th group of `stride` entries of a MuJoCo array.

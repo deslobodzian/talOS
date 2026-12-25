@@ -35,6 +35,7 @@ using plant_test::At;
 using plant_test::Bind;
 using plant_test::FieldXml;
 using plant_test::Make;
+using plant_test::ModelBytes;
 using plant_test::Motor;
 using plant_test::RobotXml;
 using talos::testing::ScopedTempDir;
@@ -863,8 +864,7 @@ TEST(ManipulatorTest,
   Bind(*plant, motors);
 
   const mjModel* m = plant->model();
-  std::vector<uint8_t> model_before(static_cast<std::size_t>(m->nbuffer));
-  std::memcpy(model_before.data(), m->buffer, model_before.size());
+  const std::vector<std::byte> model_before = ModelBytes(m);
 
   const SimulationManipulatorConfig cfg = MakeHopperConfig();
   auto rules_ptr =
@@ -905,8 +905,7 @@ TEST(ManipulatorTest,
   // Carried 2 kg coral applies real -19.62 N Z gravitational load to chassis.
   EXPECT_LT(At(plant->data()->xfrc_applied, 6, plant->robot_root_body())[2],
             -15.0);
-  EXPECT_EQ(std::memcmp(model_before.data(), m->buffer, model_before.size()),
-            0);
+  EXPECT_TRUE(ModelBytes(m) == model_before);
 
   // Reset clears carried state cleanly.
   ASSERT_TRUE(plant->Reset());

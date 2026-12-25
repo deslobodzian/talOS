@@ -45,6 +45,7 @@ using plant_test::kStepS;
 using plant_test::kTorqueConstantNmPerA;
 using plant_test::kWindingResistanceOhm;
 using plant_test::Make;
+using plant_test::ModelBytes;
 using plant_test::Motor;
 using plant_test::RobotXml;
 using testing::ThrowsContaining;
@@ -1069,9 +1070,8 @@ TEST(MujocoPlant, ResetIsDeterministicRecoversFailureAndKeepsModelImmutable) {
   const int ball_geom = mj_name2id(m, mjOBJ_GEOM, "ball_geom");
   ASSERT_GE(ball_geom, 0);
 
-  // Snapshot entire mjModel buffer before stepping.
-  std::vector<uint8_t> model_bytes(static_cast<std::size_t>(m->nbuffer));
-  std::memcpy(model_bytes.data(), m->buffer, model_bytes.size());
+  // Snapshot the entire mjModel before stepping.
+  const std::vector<std::byte> model_bytes = ModelBytes(m);
 
   class OverrideRule final : public WorldRules {
    public:
@@ -1109,9 +1109,9 @@ TEST(MujocoPlant, ResetIsDeterministicRecoversFailureAndKeepsModelImmutable) {
 
   const std::vector<double> ep1 = run_episode();
   EXPECT_EQ(GetEffectiveGeomContact(*m, *plant->data(), ball_geom).contype, 0);
-  // mjModel buffer MUST remain bit-for-bit identical after stepping &
+  // mjModel MUST remain bit-for-bit identical after stepping &
   // overrides.
-  EXPECT_EQ(std::memcmp(model_bytes.data(), m->buffer, model_bytes.size()), 0);
+  EXPECT_TRUE(ModelBytes(m) == model_bytes);
 
   // Trigger a failure via NaN drive, then recover cleanly with Reset().
   const PlantDrive bad{.volts = std::numeric_limits<double>::quiet_NaN()};
@@ -1135,7 +1135,7 @@ TEST(MujocoPlant, ResetIsDeterministicRecoversFailureAndKeepsModelImmutable) {
   ASSERT_EQ(ep1.size(), ep2.size());
   EXPECT_EQ(std::memcmp(ep1.data(), ep2.data(), ep1.size() * sizeof(double)),
             0);
-  EXPECT_EQ(std::memcmp(model_bytes.data(), m->buffer, model_bytes.size()), 0);
+  EXPECT_TRUE(ModelBytes(m) == model_bytes);
 }
 
 TEST(MujocoPlant, ConfigurableArenaAndSolverOptionsAndNonFatalErrors) {

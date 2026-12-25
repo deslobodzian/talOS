@@ -225,6 +225,7 @@ cc_test(
     srcs = ["scripted_shooter_test.cc"],
     deps = [
         ":plant",
+        ":plant_test_support",
         ":scripted_shooter",
         ":world_rules",
         "//talOS/hardware:sim_physics",
@@ -244,6 +245,7 @@ cc_library(
         "//talOS/hardware:sim_physics",
         "//talOS/process:test_support",
         "@googletest//:gtest",
+        "@mujoco",
     ],
 )
 

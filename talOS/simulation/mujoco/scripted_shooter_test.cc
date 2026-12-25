@@ -30,6 +30,7 @@
 #include "talOS/hardware/sim_plant.h"
 #include "talOS/node/allocation_probe.h"
 #include "talOS/simulation/mujoco/plant.h"
+#include "talOS/simulation/mujoco/plant_test_support.h"
 #include "talOS/simulation/mujoco/world_rules.h"
 
 namespace talos::simulation::mujoco {
@@ -1262,8 +1263,7 @@ TEST(ScriptedShooter, RecoilMagnusLiftAndImmutableModel) {
   ScriptedShooters& top_s = Attach(*topspin_air, top_rules);
 
   const mjModel* m = backspin_air->model();
-  std::vector<uint8_t> model_before(static_cast<std::size_t>(m->nbuffer));
-  std::memcpy(model_before.data(), m->buffer, model_before.size());
+  const std::vector<std::byte> model_before = plant_test::ModelBytes(m);
 
   const int vac_wheel = Dof(vac->model(), "flywheel_joint");
   const int air_wheel = Dof(m, "flywheel_joint");
@@ -1301,9 +1301,8 @@ TEST(ScriptedShooter, RecoilMagnusLiftAndImmutableModel) {
   EXPECT_GT(StateOf(*backspin_air, "ball").position[2],
             StateOf(*topspin_air, "ball").position[2] + 0.02);
 
-  // mjModel buffer stayed strictly immutable.
-  EXPECT_EQ(std::memcmp(model_before.data(), m->buffer, model_before.size()),
-            0);
+  // mjModel stayed strictly immutable.
+  EXPECT_TRUE(plant_test::ModelBytes(m) == model_before);
 
   // Reset restores shots() == 0 cleanly.
   ASSERT_TRUE(backspin_air->Reset());
