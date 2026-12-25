@@ -103,11 +103,32 @@ def _check_gate_allowed(prefix: str, port: int, hint_bundle: str,
 
 
 LAUNCH_AGENT_LABEL = "org.talos.robot"
+STANDALONE_VISION_AGENT_LABEL = "com.frc.vision"
 LAUNCH_AGENT_BOOTOUT_POLL_COUNT = 150
 LAUNCH_AGENT_BOOTOUT_POLL_INTERVAL_S = 0.1
+LAUNCH_AGENT_TEARDOWN_GRACE_S = 0.25
 LAUNCH_AGENT_MAX_OPEN_FILES = 4096
 LAUNCH_AGENT_THROTTLE_INTERVAL_S = 2
 LAUNCH_AGENT_EXIT_TIMEOUT_S = 90
+
+
+def _handover_peer_macos_agent(gui_domain: str, home: str, peer_label: str) -> Tuple[bool, str]:
+    """Stop and persistently disable a conflicting user LaunchAgent (e.g. standalone Theia), zero sudo."""
+    peer_plist = os.path.join(home, "Library", "LaunchAgents", f"{peer_label}.plist")
+    if not os.path.exists(peer_plist):
+        return True, ""
+    peer_target = f"{gui_domain}/{peer_label}"
+    common.run_cmd(["launchctl", "disable", peer_target])
+    if common.run_cmd(["launchctl", "print", peer_target]).returncode == 0:
+        common.run_cmd(["launchctl", "bootout", peer_target])
+        for _ in range(LAUNCH_AGENT_BOOTOUT_POLL_COUNT):
+            if common.run_cmd(["launchctl", "print", peer_target]).returncode != 0:
+                break
+            time.sleep(LAUNCH_AGENT_BOOTOUT_POLL_INTERVAL_S)
+        else:
+            return False, f"conflicting LaunchAgent {peer_target} did not finish unloading after launchctl bootout"
+        time.sleep(LAUNCH_AGENT_TEARDOWN_GRACE_S)
+    return True, ""
 
 
 def _xml_escape(text: str) -> str:
@@ -206,6 +227,12 @@ def _enable_macos_user_agent(prefix: str, user: str) -> Tuple[bool, str]:
         return False, f"failed to write {plist_path}: {exc}"
 
     service_target = f"{gui_domain}/{LAUNCH_AGENT_LABEL}"
+    handover_ok, handover_err = _handover_peer_macos_agent(
+        gui_domain, home, STANDALONE_VISION_AGENT_LABEL
+    )
+    if not handover_ok:
+        return False, handover_err
+    common.run_cmd(["launchctl", "enable", service_target])
     common.run_cmd(["launchctl", "bootout", service_target])
     for _ in range(LAUNCH_AGENT_BOOTOUT_POLL_COUNT):
         if common.run_cmd(["launchctl", "print", service_target]).returncode != 0:
@@ -242,6 +269,23 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
         if host.host_os() == "Darwin":
             domain = str(gate.get("service_domain") or "")
             if domain.startswith("gui/"):
+                req_user = str(req.get("user") or "")
+                agent_home = (
+                    host.user_home_dir(req_user)
+                    if req_user
+                    else (os.environ.get("TALOS_HOME_OVERRIDE") or os.path.expanduser("~"))
+                )
+                handover_ok, handover_err = _handover_peer_macos_agent(
+                    domain, agent_home, STANDALONE_VISION_AGENT_LABEL
+                )
+                if not handover_ok:
+                    return {
+                        "ok": False,
+                        "gate": gate,
+                        "action_taken": "restart_failed",
+                        "error": handover_err,
+                    }
+                common.run_cmd(["launchctl", "enable", f"{domain}/{LAUNCH_AGENT_LABEL}"])
                 p = common.run_cmd(["launchctl", "kickstart", "-k", f"{domain}/{LAUNCH_AGENT_LABEL}"])
             elif user_agent and domain == "system":
                 return {

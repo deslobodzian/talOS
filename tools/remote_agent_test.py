@@ -547,7 +547,8 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertTrue(res_ua["ok"], res_ua)
         plist_path = os.path.join(mac_home, "Library", "LaunchAgents", "org.talos.robot.plist")
         self.assertTrue(os.path.isfile(plist_path))
-        plist_body = open(plist_path, encoding="utf-8").read()
+        with open(plist_path, encoding="utf-8") as fh:
+            plist_body = fh.read()
         self.assertIn("<string>Aqua</string>", plist_body)
         self.assertIn(run_sh, plist_body)
         self.assertIn(["launchctl", "bootstrap", "gui/501", plist_path], mac_cmds)
@@ -590,6 +591,43 @@ class RemoteAgentTest(unittest.TestCase):
             })
         self.assertFalse(res_cf["ok"])
         self.assertIn("conflicting root LaunchDaemon", res_cf["error"])
+
+        # Peer handover: when standalone Theia com.frc.vision.plist is present,
+        # enable-boot disables + boots it out and enables org.talos.robot without sudo.
+        peer_plist = os.path.join(mac_home, "Library", "LaunchAgents", "com.frc.vision.plist")
+        with open(peer_plist, "w", encoding="utf-8") as fh:
+            fh.write("<plist/>\n")
+        handover_cmds = []
+        peer_state = {"loaded": True}
+
+        def fake_mac_handover(argv, **_kw):
+            handover_cmds.append(list(argv))
+            if argv == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(argv, 0, "gui/501 = {}\n", "")
+            if argv == ["launchctl", "print", "gui/501/com.frc.vision"]:
+                return subprocess.CompletedProcess(argv, 0 if peer_state["loaded"] else 113, "state = running\n" if peer_state["loaded"] else "", "")
+            if argv == ["launchctl", "bootout", "gui/501/com.frc.vision"]:
+                peer_state["loaded"] = False
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            if argv in (["launchctl", "print", "system/org.talos.robot"], ["launchctl", "print", "gui/501/org.talos.robot"]):
+                return subprocess.CompletedProcess(argv, 113, "", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"TALOS_UID_OVERRIDE": "501"}, clear=False), \
+             mock.patch.object(ra_host, "host_os", return_value="Darwin"), \
+             mock.patch.object(ra_host, "user_home_dir", return_value=mac_home), \
+             mock.patch.object(ra_lifecycle.time, "sleep"), \
+             mock.patch.object(ra_common, "run_cmd", side_effect=fake_mac_handover):
+            res_ho = ra_lifecycle.verb_gate_and_restart({
+                "prefix": mac_prefix, "studio_port": 0, "action": "enable-boot",
+                "user": "outliers", "user_agent": True,
+            })
+        self.assertTrue(res_ho["ok"], res_ho)
+        self.assertIn(["launchctl", "disable", "gui/501/com.frc.vision"], handover_cmds)
+        self.assertIn(["launchctl", "bootout", "gui/501/com.frc.vision"], handover_cmds)
+        self.assertIn(["launchctl", "enable", "gui/501/org.talos.robot"], handover_cmds)
+        self.assertIn(["launchctl", "bootstrap", "gui/501", plist_path], handover_cmds)
+        self.assertFalse(any(c[0] == "sudo" for c in handover_cmds), handover_cmds)
 
     # REQ-OPS-56
     def test_linux_probe_and_apply_leave_network_and_power_unmanaged(self):
