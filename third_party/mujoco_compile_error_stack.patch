@@ -1,0 +1,16 @@
+diff --git a/src/user/user_model.cc b/src/user/user_model.cc
+--- a/src/user/user_model.cc
++++ b/src/user/user_model.cc
+@@ -5897,6 +5897,12 @@
+     // deallocate everything allocated in Compile
+     mj_deleteModel(model);
+     model = nullptr;
++    // an mju_error longjmps past mj_freeStack: drop the frames it left, or under
++    // ASAN mj_deleteData raises an error for them, which longjmps back here forever
++    if (data) {
++      data->pstack = 0;
++      data->pbase = 0;
++    }
+     mj_deleteData(data);
+     data = nullptr;
+     Clear();

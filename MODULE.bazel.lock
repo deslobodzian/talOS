@@ -470,7 +470,7 @@
     },
     "//third_party:mujoco.bzl%mujoco_ext": {
       "general": {
-        "bzlTransitiveDigest": "CjOJjNEKPH6m4uVvKuPDORo7H3Zl6sm2k3nfnVt8/gg=",
+        "bzlTransitiveDigest": "FH/R2azdQpvZ0t0XMhNXgRfEEk6VTF/j810vG0dw8YQ=",
         "usagesDigest": "vk+zHyeVGkiNS9weKRGBbSy71HvJzNBRXXtToicc6kc=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
@@ -487,7 +487,8 @@
                 "@@//third_party:mujoco_mesh_transformed_init.patch",
                 "@@//third_party:mujoco_flex_interpolated_init.patch",
                 "@@//third_party:mujoco_vector_copy_empty.patch",
-                "@@//third_party:mujoco_stack_bytes_available_atomic.patch"
+                "@@//third_party:mujoco_stack_bytes_available_atomic.patch",
+                "@@//third_party:mujoco_compile_error_stack.patch"
               ],
               "strip_prefix": "mujoco-3.17.0",
               "urls": [

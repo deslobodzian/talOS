@@ -6,6 +6,7 @@ load("//third_party:flatc.bzl", "flatc_binary")
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
+    "mujoco_compile_error_stack.patch",
     "mujoco_flex_interpolated_init.patch",
     "mujoco_mesh_transformed_init.patch",
     "mujoco_stack_bytes_available_atomic.patch",
