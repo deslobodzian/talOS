@@ -158,6 +158,25 @@ def dump_records(log_dump, tlog_paths, *, topic=None):
     return records
 
 
+def last_while_peer_heard(status):
+    """The last status in which a relay's last boot had just heard its peer.
+
+    Host A starts first, so its session ends first, and Host B then rightly
+    reports the clock unsynced. None if that boot never heard the peer.
+    """
+    boot_id = status[-1]["decoded"]["local_boot_id"]
+    heard = None
+    frames = 0
+    for rec in status:
+        decoded = rec["decoded"]
+        if decoded["local_boot_id"] != boot_id:
+            continue
+        if decoded["frames_received_count"] > frames:
+            frames = decoded["frames_received_count"]
+            heard = decoded
+    return heard
+
+
 def read_rtms_pid(manifest_path):
     data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     for node in data.get("nodes", []):
@@ -378,8 +397,10 @@ class RtmsUdpCrossHostSoakTest(unittest.TestCase):
                 self.assertTrue(status_a)
                 self.assertTrue(status_b)
 
-                final_a = status_a[-1]["decoded"]
-                final_b = status_b[-1]["decoded"]
+                final_a = last_while_peer_heard(status_a)
+                final_b = last_while_peer_heard(status_b)
+                self.assertIsNotNone(final_a, "host_a never heard host_b")
+                self.assertIsNotNone(final_b, "host_b never heard host_a")
 
                 for label, final in (("host_a", final_a), ("host_b", final_b)):
                     self.assertEqual(
