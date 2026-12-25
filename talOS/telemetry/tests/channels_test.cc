@@ -937,12 +937,32 @@ TEST(TelemetryChannels, SimChassisVisionAndWheelsFlattenWithPinnedOffsets) {
   }
 }
 
-// REQ-CONTRACT-03, REQ-OPS-22: ReadDriverStation parses the 12 FMS/DS header
-// channels directly without decoding the 6 joysticks, preserves exact field
-// values when all joysticks and FMS strings are populated, and rejects
-// truncated packets, non-finite match time, and malformed FMS string lengths.
+// REQ-CONTRACT-03, REQ-OPS-22: ReadDriverStation decodes the 12 FMS/DS header
+// channels and all 6 raw joysticks (connected, buttons bitmask, axes, and
+// sign-extended POVs), marks disconnected ports and out-of-range axes/POVs
+// absent via `present`, and rejects truncated packets, non-finite floats, and
+// malformed wire fields.
 TEST(TelemetryChannels,
      ReadDriverStationParsesFmsHeaderWithPopulatedJoysticksAndRejectsBad) {
+  const std::vector<Channel> ds_channels = DriverStationChannels();
+  ASSERT_EQ(ds_channels.size(), kDriverStationChannelCount);
+  EXPECT_EQ(ds_channels[kDriverStationFmsChannelCount].name,
+            "hw/state/driver_station/joysticks/0/connected");
+  EXPECT_EQ(ds_channels[kDriverStationFmsChannelCount +
+                        kDriverStationJoystickButtonsOffset]
+                .name,
+            "hw/state/driver_station/joysticks/0/buttons");
+  EXPECT_EQ(ds_channels[kDriverStationFmsChannelCount +
+                        kDriverStationJoystickAxesOffset]
+                .name,
+            "hw/state/driver_station/joysticks/0/axes/0");
+  EXPECT_EQ(ds_channels[kDriverStationFmsChannelCount +
+                        kDriverStationJoystickPovsOffset]
+                .name,
+            "hw/state/driver_station/joysticks/0/povs/0");
+  EXPECT_EQ(ds_channels.back().name,
+            "hw/state/driver_station/joysticks/5/povs/3");
+
   driver_station::DriverStationData data{};
   data.sample_time_us = 123'456'789;
   data.mode_since_us = 12'345;
@@ -966,10 +986,11 @@ TEST(TelemetryChannels,
     stick.pov_count = static_cast<std::uint8_t>(driver_station::kMaxPovs);
     stick.buttons = 0xA5A50000u | static_cast<std::uint32_t>(i);
     for (std::size_t a = 0; a < driver_station::kMaxAxes; ++a) {
-      stick.axes[a] = static_cast<float>(a) * 0.125f;
+      stick.axes[a] = static_cast<float>(a) * 0.125f - 0.5f;
     }
     for (std::size_t p = 0; p < driver_station::kMaxPovs; ++p) {
-      stick.povs[p] = static_cast<std::int16_t>(p * 90);
+      stick.povs[p] =
+          p == 0 ? std::int16_t{-1} : static_cast<std::int16_t>(p * 90);
     }
     std::snprintf(stick.name, sizeof(stick.name), "stick_%zu", i);
   }
@@ -981,7 +1002,11 @@ TEST(TelemetryChannels,
   const std::span<const std::byte> packet_bytes =
       std::as_bytes(std::span{&packet, 1});
   std::array<std::uint64_t, kDriverStationChannelCount> raw{};
-  ASSERT_TRUE(ReadDriverStation(packet_bytes, raw));
+  std::array<std::uint8_t, kDriverStationChannelCount> present{};
+  ASSERT_TRUE(ReadDriverStation(packet_bytes, raw, &present));
+  for (std::size_t i = 0; i < present.size(); ++i) {
+    EXPECT_EQ(present[i], 1u) << ds_channels[i].name;
+  }
   EXPECT_EQ(raw[0], 1u);  // connected
   EXPECT_EQ(raw[1], 1u);  // enabled
   EXPECT_EQ(raw[2], 0u);  // autonomous
@@ -996,6 +1021,71 @@ TEST(TelemetryChannels,
   EXPECT_EQ(raw[10], static_cast<std::uint64_t>(
                          driver_station::MatchType::kElimination));
   EXPECT_EQ(raw[11], 3u);  // station
+  for (std::size_t port = 0; port < driver_station::kMaxJoysticks; ++port) {
+    const std::size_t base = kDriverStationFmsChannelCount +
+                             port * kDriverStationJoystickChannelCount;
+    EXPECT_EQ(raw[base + kDriverStationJoystickConnectedOffset], 1u);
+    EXPECT_EQ(raw[base + kDriverStationJoystickButtonsOffset],
+              0xA5A50000u | static_cast<std::uint32_t>(port));
+    for (std::size_t a = 0; a < driver_station::kMaxAxes; ++a) {
+      EXPECT_DOUBLE_EQ(
+          DoubleFromRaw(raw[base + kDriverStationJoystickAxesOffset + a]),
+          static_cast<double>(static_cast<float>(a) * 0.125f - 0.5f));
+    }
+    EXPECT_EQ(
+        static_cast<std::int64_t>(raw[base + kDriverStationJoystickPovsOffset]),
+        -1);
+    for (std::size_t p = 1; p < driver_station::kMaxPovs; ++p) {
+      EXPECT_EQ(static_cast<std::int64_t>(
+                    raw[base + kDriverStationJoystickPovsOffset + p]),
+                static_cast<std::int64_t>(p * 90));
+    }
+  }
+
+  // Partially populated & disconnected ports: disconnected ports report only
+  // connected=0; connected ports mark axes/POVs past their counts absent.
+  {
+    driver_station::DriverStationData partial{};
+    partial.fms.flags = driver_station::kDsAttached | driver_station::kTeleop;
+    partial.joysticks[0].connected = true;
+    partial.joysticks[0].axis_count = 6;
+    partial.joysticks[0].button_count = 10;
+    partial.joysticks[0].pov_count = 1;
+    partial.joysticks[0].buttons = 0x2Au;
+    partial.joysticks[0].axes[0] = -0.75f;
+    partial.joysticks[0].axes[5] = 1.0f;
+    partial.joysticks[0].povs[0] = -1;
+    hardware::Packet partial_pkt{};
+    partial_pkt.size = static_cast<std::uint32_t>(
+        driver_station::Encode(partial, partial_pkt.data));
+    ASSERT_TRUE(ReadDriverStation(std::as_bytes(std::span{&partial_pkt, 1}),
+                                  raw, &present));
+    const std::size_t p0 = kDriverStationFmsChannelCount;
+    EXPECT_EQ(present[p0 + kDriverStationJoystickConnectedOffset], 1u);
+    EXPECT_EQ(raw[p0 + kDriverStationJoystickConnectedOffset], 1u);
+    EXPECT_EQ(present[p0 + kDriverStationJoystickButtonsOffset], 1u);
+    EXPECT_EQ(raw[p0 + kDriverStationJoystickButtonsOffset], 0x2Au);
+    EXPECT_EQ(present[p0 + kDriverStationJoystickAxesOffset + 0], 1u);
+    EXPECT_DOUBLE_EQ(
+        DoubleFromRaw(raw[p0 + kDriverStationJoystickAxesOffset + 0]), -0.75);
+    EXPECT_EQ(present[p0 + kDriverStationJoystickAxesOffset + 5], 1u);
+    EXPECT_DOUBLE_EQ(
+        DoubleFromRaw(raw[p0 + kDriverStationJoystickAxesOffset + 5]), 1.0);
+    EXPECT_EQ(present[p0 + kDriverStationJoystickAxesOffset + 6], 0u);
+    EXPECT_EQ(present[p0 + kDriverStationJoystickPovsOffset + 0], 1u);
+    EXPECT_EQ(static_cast<std::int64_t>(
+                  raw[p0 + kDriverStationJoystickPovsOffset + 0]),
+              -1);
+    EXPECT_EQ(present[p0 + kDriverStationJoystickPovsOffset + 1], 0u);
+
+    const std::size_t p1 =
+        kDriverStationFmsChannelCount + kDriverStationJoystickChannelCount;
+    EXPECT_EQ(present[p1 + kDriverStationJoystickConnectedOffset], 1u);
+    EXPECT_EQ(raw[p1 + kDriverStationJoystickConnectedOffset], 0u);
+    EXPECT_EQ(present[p1 + kDriverStationJoystickButtonsOffset], 0u);
+    EXPECT_EQ(present[p1 + kDriverStationJoystickAxesOffset + 0], 0u);
+    EXPECT_EQ(present[p1 + kDriverStationJoystickPovsOffset + 0], 0u);
+  }
 
   // Non-finite match_time_s (NaN at wire offset 34..37) must be rejected.
   {
@@ -1005,6 +1095,24 @@ TEST(TelemetryChannels,
     bad.data[kMatchTimeOffset + 1] = 0x00;
     bad.data[kMatchTimeOffset + 2] = 0xC0;
     bad.data[kMatchTimeOffset + 3] = 0x7F;
+    EXPECT_FALSE(ReadDriverStation(std::as_bytes(std::span{&bad, 1}), raw));
+  }
+  // Non-finite joystick axis (NaN in port 0 axis 0) must be rejected.
+  {
+    driver_station::DriverStationData one_stick{};
+    one_stick.joysticks[0].connected = true;
+    one_stick.joysticks[0].axis_count = 1;
+    hardware::Packet bad{};
+    bad.size =
+        static_cast<std::uint32_t>(driver_station::Encode(one_stick, bad.data));
+    // Fixed header (40) + connected(1) + axis_count(1) + button_count(1) +
+    // pov_count(1) + buttons(4) = 48.
+    constexpr std::size_t kPort0Axis0Offset =
+        driver_station::kFixedEncodedSize + 8;
+    bad.data[kPort0Axis0Offset + 0] = 0x00;
+    bad.data[kPort0Axis0Offset + 1] = 0x00;
+    bad.data[kPort0Axis0Offset + 2] = 0xC0;
+    bad.data[kPort0Axis0Offset + 3] = 0x7F;
     EXPECT_FALSE(ReadDriverStation(std::as_bytes(std::span{&bad, 1}), raw));
   }
   // Out-of-range game_specific_message length (>= kMaxGameMessageLength).

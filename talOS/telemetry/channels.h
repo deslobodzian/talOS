@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "flatbuffers/reflection.h"
+#include "talOS/driver_station/driver_station.h"
 #include "talOS/schema/field_path.h"
 #include "talOS/telemetry/frames.h"
 #include "talOS/telemetry/telemetry_generated.h"
@@ -198,19 +199,36 @@ std::vector<Channel> EnvelopeChannels(std::string_view topic,
                                       std::string_view bfbs);
 
 // The Driver Station topic's channels, decoded from its packet rather than
-// read from a struct: connected, enabled, autonomous, teleop, test, estop,
-// fms_attached, alliance (labels unknown, red, blue), match_time_s,
-// match_number, match_type (labels none, practice, qualification,
-// elimination) and station (the FMS driver station number, 0 when none),
-// all under "hw/state/driver_station/".
-inline constexpr std::size_t kDriverStationChannelCount = 12;
+// read from a struct: the 12 FMS/mode fields (connected, enabled, autonomous,
+// teleop, test, estop, fms_attached, alliance [unknown, red, blue],
+// match_time_s, match_number, match_type [none, practice, qualification,
+// elimination], station) followed by each joystick port 0..kMaxJoysticks-1
+// (joysticks/<port>/connected, buttons bitmask, axes/0..kMaxAxes-1, and
+// povs/0..kMaxPovs-1), all under "hw/state/driver_station/".
+inline constexpr std::size_t kDriverStationFmsChannelCount = 12;
+inline constexpr std::size_t kDriverStationJoystickConnectedOffset = 0;
+inline constexpr std::size_t kDriverStationJoystickButtonsOffset = 1;
+inline constexpr std::size_t kDriverStationJoystickAxesOffset = 2;
+inline constexpr std::size_t kDriverStationJoystickPovsOffset =
+    kDriverStationJoystickAxesOffset + driver_station::kMaxAxes;
+inline constexpr std::size_t kDriverStationJoystickChannelCount =
+    kDriverStationJoystickPovsOffset + driver_station::kMaxPovs;
+inline constexpr std::size_t kDriverStationChannelCount =
+    kDriverStationFmsChannelCount +
+    driver_station::kMaxJoysticks * kDriverStationJoystickChannelCount;
 std::vector<Channel> DriverStationChannels();
 
 // The raw sample of each DriverStationChannels() channel, in that order, from
 // `packet`, the bytes of one /hw/state/driver_station message (a
-// hardware::Packet). False when it is too short or does not decode.
+// hardware::Packet). When `present` is non-null, entry `i` is set to 1 iff
+// channel `i` carries a reading in `packet` (FMS fields and each joystick's
+// `connected` flag are always present; a joystick's `buttons`,
+// `axes/<a<count>`, and `povs/<p<count>` are present only while that port is
+// connected and within its reported counts). False when the packet is too short
+// or does not decode.
 bool ReadDriverStation(
     std::span<const std::byte> packet,
-    std::array<std::uint64_t, kDriverStationChannelCount>& raw);
+    std::array<std::uint64_t, kDriverStationChannelCount>& raw,
+    std::array<std::uint8_t, kDriverStationChannelCount>* present = nullptr);
 
 }  // namespace talos::telemetry

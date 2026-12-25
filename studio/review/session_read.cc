@@ -82,10 +82,14 @@ bool Session::Decode(const Topic& topic, std::span<const std::byte> payload,
     case Decoder::kDriverStation: {
       std::array<std::uint64_t, talos::telemetry::kDriverStationChannelCount>
           values{};
-      if (!talos::telemetry::ReadDriverStation(payload, values)) return false;
+      std::array<std::uint8_t, talos::telemetry::kDriverStationChannelCount>
+          ds_present{};
+      if (!talos::telemetry::ReadDriverStation(payload, values, &ds_present)) {
+        return false;
+      }
       for (std::size_t i = 0; i < count && i < values.size(); ++i) {
         raw[i] = values[i];
-        present[i] = 1;
+        present[i] = ds_present[i];
       }
       return true;
     }
