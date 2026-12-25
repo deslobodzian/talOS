@@ -879,7 +879,7 @@ TEST(MujocoPlant, TeleportChassisResetsPoseAndVelocityCleanlyOnBothBackends) {
 
   // Subsequent disabled steps settle cleanly with zero wheel encoder jump and
   // continuous Pigeon2 gyro yaw.
-  state.sample_time_us = 41 * 5000;
+  state.sample_time_us = std::uint64_t{41} * 5000;
   ASSERT_TRUE(backend.Read(state));
   EXPECT_NEAR(state.motors[0].position_rot, wheel_pos_before, 1e-3);
   EXPECT_NEAR(state.motors[0].velocity_rps, 0.0, 1e-2);
@@ -937,7 +937,7 @@ TEST(MujocoPlant, TeleportChassisResetsPoseAndVelocityCleanlyOnBothBackends) {
   EXPECT_DOUBLE_EQ(analytic.truth().vx_mps, 0.0);
   EXPECT_DOUBLE_EQ(analytic.truth().vy_mps, 0.0);
   EXPECT_DOUBLE_EQ(analytic.truth().omega_radps, 0.0);
-  state.sample_time_us = 41 * 5000;
+  state.sample_time_us = std::uint64_t{41} * 5000;
   ASSERT_TRUE(analytic.Read(state));
   EXPECT_NEAR(state.sensors[0].position_rot, analytic_gyro_before, 1e-6);
   EXPECT_NEAR(state.sensors[0].velocity_rps, 0.0, 1e-6);
