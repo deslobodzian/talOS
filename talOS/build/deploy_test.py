@@ -340,7 +340,7 @@ class DeployTest(unittest.TestCase):
                          if line.startswith("+ ")]
                 launch = (f"+ exec env TALOS_LOG_DIR={prefix}/logs "
                           f"{prefix}/current/run.sh --remote 10.0.0.9")
-                limits = ["+ ulimit -r 49", "+ ulimit -l unlimited"]
+                limits = ["+ ulimit -r 50", "+ ulimit -l unlimited"]
                 self.assertEqual(
                     lines, (limits if system == "Linux" else []) + [launch],
                     proc.stdout)
@@ -428,9 +428,9 @@ class DeployTest(unittest.TestCase):
                 put(shim, (
                     "ulimit() {\n"
                     f"  case \"$*\" in\n"
-                    f"    '-r 49') return {0 if rt_ok else 1} ;;\n"
+                    f"    '-r 50') return {0 if rt_ok else 1} ;;\n"
                     f"    '-l unlimited') return {0 if ml_ok else 1} ;;\n"
-                    f"    '-H -r') echo {49 if rt_ok else 0} ;;\n"
+                    f"    '-H -r') echo {50 if rt_ok else 0} ;;\n"
                     f"    '-H -l') echo {'unlimited' if ml_ok else 8192} ;;\n"
                     f"    *) builtin ulimit \"$@\" ;;\n"
                     f"  esac\n"
