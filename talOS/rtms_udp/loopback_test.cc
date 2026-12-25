@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -100,6 +101,60 @@ std::string MakeConfigToml(std::uint16_t bind_port, std::uint16_t peer_port,
          "]\n"
          "sync_stale_timeout_us = 200000\n"
          "max_rtt_us = 50000\n";
+}
+
+// The sims' clocks are simulated but their datagrams are real, and macOS
+// delivers loopback datagrams from a kernel thread after sendto() returns.
+// Loopback delivers in send order, so once Wait()'s own datagram comes back,
+// every datagram the sims sent before it is in its receiver's socket.
+class LoopbackFence {
+ public:
+  LoopbackFence() : fd_{::socket(AF_INET, SOCK_DGRAM, 0)} {
+    socklen_t length = sizeof(address_);
+    address_.sin_family = AF_INET;
+    address_.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd_ < 0 ||
+        ::bind(fd_, reinterpret_cast<const sockaddr*>(&address_),
+               sizeof(address_)) != 0 ||
+        ::getsockname(fd_, reinterpret_cast<sockaddr*>(&address_), &length) !=
+            0) {
+      if (fd_ >= 0) ::close(fd_);
+      throw std::runtime_error("cannot open the loopback fence socket");
+    }
+  }
+  ~LoopbackFence() { ::close(fd_); }
+  LoopbackFence(const LoopbackFence&) = delete;
+  LoopbackFence& operator=(const LoopbackFence&) = delete;
+
+  void Wait() {
+    constexpr int kDeliveryTimeoutMs = 5000;
+    ++sent_;
+    if (::sendto(fd_, &sent_, sizeof(sent_), 0,
+                 reinterpret_cast<const sockaddr*>(&address_),
+                 sizeof(address_)) != sizeof(sent_)) {
+      throw std::runtime_error("cannot send the loopback fence datagram");
+    }
+    pollfd ready{.fd = fd_, .events = POLLIN, .revents = 0};
+    std::uint32_t received = 0;
+    if (::poll(&ready, 1, kDeliveryTimeoutMs) != 1 ||
+        ::recv(fd_, &received, sizeof(received), 0) != sizeof(received) ||
+        received != sent_) {
+      throw std::runtime_error("the loopback fence datagram did not return");
+    }
+  }
+
+ private:
+  int fd_;
+  sockaddr_in address_{};
+  std::uint32_t sent_{0};
+};
+
+// One 20 ms step of each host, each reading all that the other has sent.
+void StepBoth(testing::Sim& sim_a, testing::Sim& sim_b, LoopbackFence& fence) {
+  sim_a.step(20ms);
+  fence.Wait();
+  sim_b.step(20ms);
+  fence.Wait();
 }
 
 struct EgoPoseProducer {
@@ -266,9 +321,9 @@ TEST(RtmsUdpLoopbackTest, BidirectionalMultiChunkFailoverAndZeroAlloc) {
             (std::vector<std::string_view>{"/ego_pose3d/state"}));
 
   // Step both loops so ClockPing/ClockPong converges over loopback UDP.
+  LoopbackFence fence;
   for (int i = 0; i < 6; ++i) {
-    sim_a.step(20ms);
-    sim_b.step(20ms);
+    StepBoth(sim_a, sim_b, fence);
   }
   const auto st_a = sim_a.latest<::rtms_udp::RtmsUdpStatus>("/rtms_udp/status");
   const auto st_b = sim_b.latest<::rtms_udp::RtmsUdpStatus>("/rtms_udp/status");
@@ -323,8 +378,7 @@ TEST(RtmsUdpLoopbackTest, BidirectionalMultiChunkFailoverAndZeroAlloc) {
   vision_world.det_pub.send(det);
 
   for (int i = 0; i < 4; ++i) {
-    sim_a.step(20ms);
-    sim_b.step(20ms);
+    StepBoth(sim_a, sim_b, fence);
   }
 
   ASSERT_EQ(vision_world.ego_count, 1u);
@@ -351,10 +405,8 @@ TEST(RtmsUdpLoopbackTest, BidirectionalMultiChunkFailoverAndZeroAlloc) {
     probe.start();
     ego_prod.pub.send(ego);
     vision_world.ws_pub.send(ws);
-    sim_a.step(20ms);
-    sim_b.step(20ms);
-    sim_a.step(20ms);
-    sim_b.step(20ms);
+    StepBoth(sim_a, sim_b, fence);
+    StepBoth(sim_a, sim_b, fence);
     EXPECT_EQ(probe.stop(), 0u) << probe.sites();
   }
 
@@ -380,8 +432,7 @@ TEST(RtmsUdpLoopbackTest, BidirectionalMultiChunkFailoverAndZeroAlloc) {
     sim_b.add<RtmsUdpNode>("rtms_udp");
   }
   for (int i = 0; i < 6; ++i) {
-    sim_a.step(20ms);
-    sim_b.step(20ms);
+    StepBoth(sim_a, sim_b, fence);
   }
   const auto st_recovered =
       sim_a.latest<::rtms_udp::RtmsUdpStatus>("/rtms_udp/status");
@@ -393,8 +444,7 @@ TEST(RtmsUdpLoopbackTest, BidirectionalMultiChunkFailoverAndZeroAlloc) {
 
   vision_world.ws_pub.send(ws);
   for (int i = 0; i < 3; ++i) {
-    sim_a.step(20ms);
-    sim_b.step(20ms);
+    StepBoth(sim_a, sim_b, fence);
   }
   EXPECT_GE(world_obs.ws_count, 2u);
 }
