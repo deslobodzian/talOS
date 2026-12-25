@@ -47,6 +47,9 @@ _ELF_PN_XNUM = 0xFFFF
 _ASAN_LIB_RE = re.compile(r"^(?:libasan\.so(?:\.\d+)*|libclang_rt\.asan[^/]*\.(?:so|dylib))$")
 _TSAN_LIB_RE = re.compile(r"^(?:libtsan\.so(?:\.\d+)*|libclang_rt\.tsan[^/]*\.(?:so|dylib))$")
 _PRELOAD_GUARD_ENV = "TALOS_SANITIZER_PRELOADED"
+# libasan looks up __cxa_throw once, as it starts, and aborts the first C++
+# throw if no loaded library had it. python3 itself does not load libstdc++.
+_LINUX_CXX_RUNTIME = "libstdc++.so.6"
 
 
 def _elf_needed_libraries(path):
@@ -364,11 +367,13 @@ def reexec_if_needed(shared_libs=None):
     env[_PRELOAD_GUARD_ENV] = "1"
     preload_var = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
     sep = ":"
-    existing_preload = env.get(preload_var, "")
-    if runtime_path not in existing_preload.split(sep):
-        env[preload_var] = (
-            f"{runtime_path}{sep}{existing_preload}" if existing_preload else runtime_path
-        )
+    preload = [runtime_path]
+    if kind == "asan" and sys.platform.startswith("linux"):
+        preload.append(_LINUX_CXX_RUNTIME)
+    existing_preload = [p for p in env.get(preload_var, "").split(sep) if p]
+    env[preload_var] = sep.join(
+        [p for p in preload if p not in existing_preload] + existing_preload
+    )
     if kind == "asan":
         env["ASAN_OPTIONS"] = _with_asan_detect_leaks_disabled(env.get("ASAN_OPTIONS", ""))
     # Preserve stage-2 bootstrap sys.path entries across re-exec when the

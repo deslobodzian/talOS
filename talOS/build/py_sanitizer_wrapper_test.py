@@ -175,6 +175,32 @@ class PySanitizerWrapperTest(unittest.TestCase):
             self.assertIn("/opt/libasan.so.8", env[preload_var].split(":"))
             self.assertEqual(env["ASAN_OPTIONS"], "symbolize=1:detect_leaks=0")
 
+        # On Linux libasan must find __cxa_throw as it starts, so libstdc++ is
+        # preloaded too, after it. Libraries already preloaded stay.
+        for platform, kind, expected in (
+            ("linux", "asan", ["/opt/lib.so", "libstdc++.so.6", "/opt/user.so"]),
+            ("linux", "tsan", ["/opt/lib.so", "/opt/user.so"]),
+            ("darwin", "asan", ["/opt/lib.so", "/opt/user.so"]),
+        ):
+            variable = "DYLD_INSERT_LIBRARIES" if platform == "darwin" else "LD_PRELOAD"
+            with (
+                self.subTest(platform=platform, kind=kind),
+                mock.patch.dict(os.environ, {variable: "/opt/user.so"}, clear=True),
+                mock.patch.object(sys, "platform", platform),
+                mock.patch.object(
+                    py_sanitizer_wrapper, "_sanitizer_already_loaded", return_value=False
+                ),
+                mock.patch.object(
+                    py_sanitizer_wrapper,
+                    "detect_required_sanitizer",
+                    return_value=(kind, "/opt/lib.so"),
+                ),
+                mock.patch.object(os, "execve") as execve_mock,
+            ):
+                py_sanitizer_wrapper.reexec_if_needed(["/tmp/dummy.so"])
+                env = execve_mock.call_args[0][2]
+                self.assertEqual(env[variable].split(":"), expected)
+
         with (
             mock.patch.dict(
                 os.environ,

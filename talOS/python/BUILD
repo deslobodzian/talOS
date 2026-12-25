@@ -92,12 +92,19 @@ py_library(
     ],
 )
 
-# talos.units is pure Python: conversions, and the mix-ups it refuses.
+# talos.units: conversions, and the mix-ups it refuses. It is pure Python, but
+# importing talos loads the C++ library, so sanitizers need the wrapper.
 py_test(
     name = "units_test",
     size = "small",
-    srcs = ["units_test.py"],
+    srcs = [
+        "units_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
+    ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath units_test.py)"},
     legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
     deps = [":talos"],
 )
 
