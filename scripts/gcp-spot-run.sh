@@ -28,6 +28,11 @@ GCP_ENV_NO_CLI=1
 # shellcheck source=scripts/gcp-cicd.env.sh
 . "$SCRIPT_DIR/gcp-cicd.env.sh"
 
+# Linux CI compiles with the major GCC version that builds the robot's code.
+SYSTEMCORE_VERSIONS="$SCRIPT_DIR/../talOS/build/toolchains/systemcore/versions.bzl"
+GCC_MAJOR="$(sed -n 's/^SYSTEMCORE_GCC_MAJOR = "\([0-9]*\)"$/\1/p' "$SYSTEMCORE_VERSIONS")"
+[ -n "$GCC_MAJOR" ] || { echo "error: no SYSTEMCORE_GCC_MAJOR in $SYSTEMCORE_VERSIONS" >&2; exit 1; }
+
 # Override env defaults so this script runs cleanly without --apply.
 VM_NAME=""
 MACHINE_TYPE="c2d-standard-8"
@@ -261,6 +266,8 @@ chmod +x "$WORK_TMP/payload/job.sh"
   if [ -n "$BASE_SHA" ]; then
     printf 'export BASE=%q\n' "$BASE_SHA"
   fi
+  printf 'export CC=%q\n' "gcc-$GCC_MAJOR"
+  printf 'export CXX=%q\n' "g++-$GCC_MAJOR"
   printf 'export CACHE_IP=%q\n' "$CACHE_IP"
   printf 'export CACHE_UPLOAD=%q\n' "$CACHE_UPLOAD"
   printf 'export ARTIFACT_REMOTE_DIR=%q\n' "$ARTIFACT_REMOTE_DIR"
@@ -389,6 +396,14 @@ rm -f ~/payload.tar
 
 # shellcheck disable=SC1091
 . ~/ci-payload/env.sh
+
+# Bazel's C++ toolchain takes its compiler from CC. Falling back to the image's
+# default would hide that CI no longer tests with the robot's GCC version.
+if ! command -v "$CC" >/dev/null || ! command -v "$CXX" >/dev/null; then
+  echo "error: this CI image has no $CC and $CXX; rebuild it with scripts/build-ci-image.sh --apply" >&2
+  exit 1
+fi
+"$CXX" --version | head -n 1
 
 # Claim pre-baked caches and short output base /b for this OS Login user.
 # /opt/talos-ci/gradle holds tens of thousands of GradleRIO/WPILib files, so

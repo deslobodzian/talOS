@@ -242,8 +242,22 @@ jobs:
             --experimental_inmemory_dotd_files=false '--remote_download_regex=.*\.d$' \
             && python3 tools/run_clang_tidy.py "$BASE" || tidy_rc=$?
 
-          if [ "$test_rc" -ne 0 ] || [ "$status_rc" -ne 0 ] || [ "$tidy_rc" -ne 0 ]; then
-            echo "linux summary: test=$test_rc checkout=$status_rc tidy=$tidy_rc" >&2
+          # Last: another target platform discards the analysis cache the steps
+          # above share.
+          echo "==> SystemCore cross-compile (WPILib's GCC, as ./robot deploy)"
+          systemcore_rc=0
+          bazel build --config=release --config=systemcore --noshow_progress \
+            //talOS/systemcore:hardware_node \
+            //talOS/launcher:launcher \
+            //bench/main_processor/motor:node_bin \
+            //bench/main_processor/swerve_module:node_bin \
+            //examples/mujoco_auto/main_processor/drivetrain:node_bin \
+            //examples/superstructure/cpp:superstructure_bin \
+            || systemcore_rc=$?
+
+          if [ "$test_rc" -ne 0 ] || [ "$status_rc" -ne 0 ] || [ "$tidy_rc" -ne 0 ] \
+             || [ "$systemcore_rc" -ne 0 ]; then
+            echo "linux summary: test=$test_rc checkout=$status_rc tidy=$tidy_rc systemcore=$systemcore_rc" >&2
             exit 1
           fi
 

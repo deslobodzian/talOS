@@ -25,11 +25,13 @@ BUILDER_MACHINE="${BUILDER_MACHINE:-c2d-standard-8}"
 BUILDER_DISK_GB="${BUILDER_DISK_GB:-50}"
 
 eval "$(grep -E '^(BAZELISK_VERSION|BAZELISK_SHA256_amd64|BUILDIFIER_VERSION|BUILDIFIER_SHA256_amd64|PNPM_VERSION|NODE_MAJOR)=' "$REPO_ROOT/tools/setup.sh")"
+GCC_MAJOR="$(sed -n 's/^SYSTEMCORE_GCC_MAJOR = "\([0-9]*\)"$/\1/p' "$REPO_ROOT/talOS/build/toolchains/systemcore/versions.bzl")"
+[ -n "$GCC_MAJOR" ] || { echo "error: no SYSTEMCORE_GCC_MAJOR in versions.bzl" >&2; exit 1; }
 BAZEL_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/.bazelversion")"
 
 if [ "$APPLY" = 0 ]; then
   echo "# Would build image $IMAGE_NAME (family $CI_IMAGE_FAMILY) in $PROJECT_ID/$ZONE"
-  echo "# Tools baked: Bazelisk $BAZELISK_VERSION (Bazel $BAZEL_VERSION), buildifier $BUILDIFIER_VERSION, Node $NODE_MAJOR, pnpm $PNPM_VERSION, clang-format-18, clang-tidy-18, google-chrome-stable, openjdk-17-jdk, GradleRIO RoboRIO toolchain"
+  echo "# Tools baked: Bazelisk $BAZELISK_VERSION (Bazel $BAZEL_VERSION), buildifier $BUILDIFIER_VERSION, GCC $GCC_MAJOR, Node $NODE_MAJOR, pnpm $PNPM_VERSION, clang-format-18, clang-tidy-18, google-chrome-stable, openjdk-17-jdk, GradleRIO RoboRIO toolchain"
   run gcloud compute instances create "$BUILDER_VM" "${P[@]}" --zone="$ZONE" \
     --machine-type="$BUILDER_MACHINE" \
     --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud \
@@ -44,7 +46,7 @@ if [ "$APPLY" = 0 ]; then
     --family="$CI_IMAGE_FAMILY" \
     --source-disk="$BUILDER_VM" --source-disk-zone="$ZONE" \
     --storage-location="$REGION" \
-    --description="talOS pre-baked Linux CI image (Bazel $BAZEL_VERSION, clang-18, Chrome, JDK 17, GradleRIO)"
+    --description="talOS pre-baked Linux CI image (Bazel $BAZEL_VERSION, GCC $GCC_MAJOR, clang-18, Chrome, JDK 17, GradleRIO)"
   run gcloud compute instances delete "$BUILDER_VM" "${P[@]}" --zone="$ZONE" --quiet
   exit 0
 fi
@@ -93,17 +95,18 @@ gcloud compute scp "$TMPDIR_WORK/bazel-seed.tar.gz" "$BUILDER_VM":bazel-seed.tar
 
 echo "# Provisioning $BUILDER_VM..."
 gcloud compute ssh "$BUILDER_VM" "${P[@]}" --zone="$ZONE" --tunnel-through-iap \
-  --command="BAZELISK_VERSION=$BAZELISK_VERSION BAZELISK_SHA256=$BAZELISK_SHA256_amd64 BUILDIFIER_VERSION=$BUILDIFIER_VERSION BUILDIFIER_SHA256=$BUILDIFIER_SHA256_amd64 PNPM_VERSION=$PNPM_VERSION NODE_MAJOR=$NODE_MAJOR BAZEL_VERSION=$BAZEL_VERSION bash -s" <<'REMOTE'
+  --command="BAZELISK_VERSION=$BAZELISK_VERSION BAZELISK_SHA256=$BAZELISK_SHA256_amd64 BUILDIFIER_VERSION=$BUILDIFIER_VERSION BUILDIFIER_SHA256=$BUILDIFIER_SHA256_amd64 PNPM_VERSION=$PNPM_VERSION NODE_MAJOR=$NODE_MAJOR BAZEL_VERSION=$BAZEL_VERSION GCC_MAJOR=$GCC_MAJOR bash -s" <<'REMOTE'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-echo "==> Base packages, clang-18"
+echo "==> Base packages, GCC ${GCC_MAJOR}, clang-18"
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
-  build-essential g++ git curl ca-certificates gnupg unzip zip xz-utils \
+  build-essential "gcc-${GCC_MAJOR}" "g++-${GCC_MAJOR}" git curl ca-certificates gnupg unzip zip xz-utils \
   python3 python3-pip python3-venv python3-yaml \
   clang-format-18 clang-tidy-18 \
   procps iproute2
+"g++-${GCC_MAJOR}" --version
 
 echo "==> Google Chrome (for TALOS_REQUIRE_BROWSER=1 //studio:drive_browser_test)"
 curl -fsSL --retry 3 https://dl.google.com/linux/linux_signing_key.pub \
@@ -166,6 +169,6 @@ gcloud compute images create "$IMAGE_NAME" "${P[@]}" \
   --family="$CI_IMAGE_FAMILY" \
   --source-disk="$BUILDER_VM" --source-disk-zone="$ZONE" \
   --storage-location="$REGION" \
-  --description="talOS pre-baked Linux CI image (Bazel $BAZEL_VERSION, clang-18, Chrome, JDK 17, GradleRIO)"
+  --description="talOS pre-baked Linux CI image (Bazel $BAZEL_VERSION, GCC $GCC_MAJOR, clang-18, Chrome, JDK 17, GradleRIO)"
 
 echo "# Done! Image $IMAGE_NAME is live in family $CI_IMAGE_FAMILY."

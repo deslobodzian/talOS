@@ -26,6 +26,9 @@ import unittest
 from python.runfiles import runfiles
 
 
+SYSTEMCORE_VERSIONS = "talOS/build/toolchains/systemcore/versions.bzl"
+
+
 def _repo_file(rel: str) -> Path:
     r = runfiles.Create()
     for workspace in ("_main", "talos"):
@@ -75,8 +78,14 @@ class GcpSpotRunTest(unittest.TestCase):
             dst = self.scripts / name
             shutil.copyfile(_repo_file(f"scripts/{name}"), dst)
             dst.chmod(0o755)
+        versions = self.tmp / SYSTEMCORE_VERSIONS
+        versions.parent.mkdir(parents=True)
+        versions.write_text('SYSTEMCORE_GCC_MAJOR = "14"\n', encoding="utf-8")
         self.stub_bin = self.tmp / "bin"
         self.stub_bin.mkdir()
+        # The compilers the CI image provides, named after the version above.
+        for name in ("gcc-14", "g++-14"):
+            _write_exec(self.stub_bin / name, f"#!/usr/bin/env bash\necho {name} stub\n")
         self.gcloud_log = self.tmp / "gcloud.log"
         self.remote_root = self.tmp / "remote"
         self.remote_root.mkdir()
@@ -371,6 +380,32 @@ class GcpSpotRunTest(unittest.TestCase):
         self.assertEqual(res.returncode, 7, res.stdout + res.stderr)
         self.assertEqual((artifacts_out / "fail.log").read_text(encoding="utf-8").strip(), "failure detail")
         self.assertTrue((self.remote_root / "deleted").exists())
+
+    def test_job_compiles_with_the_robots_gcc_major_version(self) -> None:
+        repo = self.tmp / "repo"
+        _init_repo(repo)
+        marker = self.tmp / "compilers.txt"
+        script = f'printf "%s %s" "$CC" "$CXX" > {marker}\n'
+        res = self._run_spot(repo, script)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "gcc-14 g++-14")
+
+        # The version is the SystemCore toolchain's, and an image without that
+        # compiler fails the job instead of falling back to its default one.
+        marker.unlink()
+        (self.tmp / SYSTEMCORE_VERSIONS).write_text(
+            'SYSTEMCORE_GCC_MAJOR = "987"\n', encoding="utf-8"
+        )
+        res = self._run_spot(repo, script)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("no gcc-987 and g++-987", res.stdout + res.stderr)
+        self.assertFalse(marker.exists())
+
+        # The file that pins the toolchain still declares it as the script reads it.
+        self.assertRegex(
+            _repo_file(SYSTEMCORE_VERSIONS).read_text(encoding="utf-8"),
+            r'(?m)^SYSTEMCORE_GCC_MAJOR = "\d+"$',
+        )
 
     def test_non_retryable_create_error_fails_closed_immediately(self) -> None:
         repo = self.tmp / "repo_perm"

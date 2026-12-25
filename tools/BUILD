@@ -1674,6 +1674,7 @@ py_test(
         "//:.github/workflows/soak.yaml",
         "//:scripts/gcp-cicd.env.sh",
         "//:scripts/gcp-spot-run.sh",
+        "//talOS/build/toolchains/systemcore:versions.bzl",
     ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
