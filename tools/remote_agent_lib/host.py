@@ -192,20 +192,42 @@ def run_as_user(user: str, argv: List[str], timeout: float = RUN_AS_USER_TIMEOUT
     return common.run_cmd(["sudo", "-H", "-u", user] + argv, timeout=timeout)
 
 
+def current_user_uid() -> int:
+    override = os.environ.get("TALOS_UID_OVERRIDE")
+    if override and override.isdigit():
+        return int(override)
+    return os.getuid()
+
+
 def detect_service_state(prefix: str, hint_bundle: str = "") -> Dict[str, Any]:
-    """Inspect launchd (macOS) or systemd (Linux) service state + running bundle."""
+    """Inspect launchd (macOS user LaunchAgent or system LaunchDaemon) or systemd state."""
     sysname = host_os()
     loaded = False
     running = False
     pid = ""
     state_str = "not_loaded"
+    service_domain = ""
     raw = ""
     if sysname == "Darwin":
-        lc = common.run_cmd(["launchctl", "print", "system/org.talos.robot"])
-        raw = lc.stdout
-        if lc.returncode == 0:
+        uid = current_user_uid()
+        gui_domain = f"gui/{uid}"
+        lc = common.run_cmd(["launchctl", "print", f"{gui_domain}/org.talos.robot"])
+        gui_fields = parsers.parse_launchctl_print(lc.stdout) if lc.returncode == 0 else {}
+        if lc.returncode == 0 and gui_fields.get("state"):
+            service_domain = gui_domain
+            fields = gui_fields
+            raw = lc.stdout
             loaded = True
-            fields = parsers.parse_launchctl_print(lc.stdout)
+        else:
+            lc = common.run_cmd(["launchctl", "print", "system/org.talos.robot"])
+            raw = lc.stdout
+            if lc.returncode == 0:
+                service_domain = "system"
+                fields = parsers.parse_launchctl_print(lc.stdout)
+                loaded = True
+            else:
+                fields = {}
+        if loaded:
             state_str = fields.get("state", "unknown")
             pid = fields.get("pid", "")
             running = (state_str == "running")
@@ -219,6 +241,7 @@ def detect_service_state(prefix: str, hint_bundle: str = "") -> Dict[str, Any]:
                 kv[k.strip()] = v.strip()
         if kv.get("LoadState") == "loaded":
             loaded = True
+            service_domain = "systemd"
             state_str = kv.get("ActiveState", "unknown")
             pid = kv.get("MainPID", "")
             running = state_str in ("active", "activating", "reloading")
@@ -246,6 +269,7 @@ def detect_service_state(prefix: str, hint_bundle: str = "") -> Dict[str, Any]:
         "loaded": loaded,
         "running": running,
         "state": state_str,
+        "service_domain": service_domain,
         "pid": pid,
         "running_bundle": running_bundle,
         "current": os.readlink(cur_link) if os.path.islink(cur_link) else "",

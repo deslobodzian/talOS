@@ -81,8 +81,9 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
     target = config._ssh_target(cfg)
     local_os, local_arch = platform.system(), platform.machine()
     declared_sc = (cfg["platform"] == "systemcore")
+    declared_mac_companion = (role == "companion" and cfg["platform"] == "macos")
 
-    with transport.SshSession(target, dry_run=args.dry_run) as ssh:
+    with systemcore.open_host_ssh(cfg, target, dry_run=args.dry_run) as ssh:
         if args.dry_run:
             if declared_sc and args.mode == "remote-build":
                 config.fail(
@@ -104,11 +105,18 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
             config.say("  - Pre-flight enabled-robot safety gate (blocks build & symlink flip if enabled)")
             config.say("  - Build + remote tools/deploy.sh install (warm-up + graph check + atomic flip)")
             if not args.no_restart:
-                config.say(
-                    "  - [sudo] atomic post-auth safety gate + "
-                    + ("enable-boot" if args.enable_boot else "service restart")
-                    + " + live manifest verification"
-                )
+                if declared_mac_companion:
+                    config.say(
+                        "  - [no sudo] Aqua LaunchAgent "
+                        + ("enable-boot" if args.enable_boot else "enable-boot/restart")
+                        + " + live manifest verification"
+                    )
+                else:
+                    config.say(
+                        "  - [sudo] atomic post-auth safety gate + "
+                        + ("enable-boot" if args.enable_boot else "service restart")
+                        + " + live manifest verification"
+                    )
             config.say("dry-run complete: no changes made")
             return 0
 
@@ -142,15 +150,23 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
         plat_tag = " [SystemCore]" if is_systemcore else ""
         mode_tag = "push (--config=systemcore)" if (mode == "push" and is_systemcore) else mode
 
+        is_mac_user_agent = (s0["os"] == "Darwin" and role == "companion")
         config.say(config._bold(f"Plan ({role}):"))
         config.say(f"  - Target: {target} ({s0['os']} {s0['arch']}{plat_tag}, prefix {cfg['prefix']})")
         config.say(f"  - Mode: {mode_tag}, bundle: {cfg['bundle']}")
         if not args.no_restart:
-            config.say(
-                "  - [sudo] atomic enabled-robot gate + "
-                + ("deploy.sh enable-boot" if args.enable_boot else "service restart")
-                + " + live manifest verification"
-            )
+            if is_mac_user_agent:
+                config.say(
+                    "  - [no sudo] Aqua LaunchAgent "
+                    + ("enable-boot" if args.enable_boot else "enable-boot/restart")
+                    + " + live manifest verification"
+                )
+            else:
+                config.say(
+                    "  - [sudo] atomic enabled-robot gate + "
+                    + ("deploy.sh enable-boot" if args.enable_boot else "service restart")
+                    + " + live manifest verification"
+                )
 
         # Pre-flight safety gate BEFORE remote-build CPU load or any current/previous flip
         # (including --no-restart, which still flips current/previous).
@@ -237,18 +253,30 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
             config.say(f"bundle installed at {cfg['prefix']}/current (--no-restart: boot service untouched)")
             return 0
 
-        # Atomic in-sudo safety gate + restart (or enable-boot), then live session verification.
+        # Atomic safety gate + restart (or enable-boot), then live session verification.
+        # macOS companions run as a user-session Aqua LaunchAgent (zero sudo, camera TCC works).
         eff_user, _ = config._split_user_host(target, cfg["ssh_user"])
-        action = "enable-boot" if args.enable_boot else "restart"
+        use_user_agent = (
+            s0["os"] == "Darwin"
+            and (
+                role == "companion"
+                or str(gate.get("service_domain") or "").startswith("gui/")
+            )
+        )
+        if use_user_agent:
+            action = "enable-boot" if (args.enable_boot or not gate.get("service_loaded")) else "restart"
+        else:
+            action = "enable-boot" if args.enable_boot else "restart"
         rres = ssh.call_agent("gate-and-restart", {
             "prefix": cfg["prefix"],
             "studio_port": cfg["studio_port"],
             "hint_bundle": gate.get("running_bundle", ""),
             "action": action,
             "user": eff_user,
+            "user_agent": use_user_agent,
             "force": bool(args.force),
             "allow_unknown_enabled": bool(allow_unknown_confirmed),
-        }, use_sudo=True, timeout=RESTART_TIMEOUT_S)
+        }, use_sudo=(not use_user_agent), timeout=RESTART_TIMEOUT_S)
         if not rres.get("ok"):
             config.fail(f"restart/enable-boot refused or failed: {rres.get('error') or rres.get('gate')}")
             return 1

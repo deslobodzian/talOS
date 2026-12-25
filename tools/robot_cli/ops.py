@@ -270,14 +270,16 @@ def cmd_rollback(args: argparse.Namespace, repo_dir: str) -> int:
             config.say(f"rolled back {cfg['prefix']}/current (--no-restart: boot service untouched)")
             return 0
 
+        use_user_agent = str(gate.get("service_domain") or "").startswith("gui/")
         rres = ssh.call_agent("gate-and-restart", {
             "prefix": cfg["prefix"],
             "studio_port": cfg["studio_port"],
             "hint_bundle": gate.get("running_bundle", ""),
             "action": "restart",
+            "user_agent": use_user_agent,
             "force": bool(args.force),
             "allow_unknown_enabled": bool(allow_unknown_confirmed),
-        }, use_sudo=True, timeout=RESTART_TIMEOUT_S)
+        }, use_sudo=(not use_user_agent), timeout=RESTART_TIMEOUT_S)
         if not rres.get("ok"):
             config.fail(f"restart after rollback refused or failed: {rres.get('error') or rres.get('gate')}")
             return 1

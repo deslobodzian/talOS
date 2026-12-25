@@ -734,6 +734,91 @@ class RobotSystemCoreTest(unittest.TestCase):
                 "10.56.87.11",
             )
 
+        # Companion dry-run plan reports zero-sudo Aqua LaunchAgent, and SshSession
+        # uses StrictHostKeyChecking=accept-new (no yes/no prompt on fresh laptops
+        # while still rejecting changed host keys).
+        out_plan = io.StringIO()
+        with mock.patch.object(sys, "stdout", out_plan):
+            rc_plan = robot_main.main(["--repo", repo, "deploy", "--companion", "--dry-run"])
+        self.assertEqual(rc_plan, 0)
+        self.assertIn("[no sudo] Aqua LaunchAgent", out_plan.getvalue())
+        self.assertNotIn("[sudo]", out_plan.getvalue())
+
+        with robot_transport.SshSession("outliers@10.56.87.11", dry_run=True) as comp_sess:
+            comp_opts = comp_sess.ssh_opts()
+            self.assertIn("StrictHostKeyChecking=accept-new", comp_opts)
+            self.assertNotIn("StrictHostKeyChecking=no", comp_opts)
+        with robot_systemcore.open_systemcore_ssh("systemcore@robot.local", dry_run=True) as sc_sess:
+            sc_opts = sc_sess.ssh_opts()
+            self.assertIn("StrictHostKeyChecking=no", sc_opts)
+            self.assertNotIn("StrictHostKeyChecking=accept-new", sc_opts)
+
+        # Live macOS companion deploy invokes gate-and-restart with use_sudo=False,
+        # user_agent=True, and auto-enables the LaunchAgent when unloaded.
+        seen_agent = []
+        fake_bundle = tempfile.mkdtemp(dir=self.tmp, prefix="mac_vis_bundle_")
+        write_tree(fake_bundle, {
+            "run.sh": "#!/bin/sh\nexit 0\n",
+            "bundle_manifest.toml": 'bundle_version = 1\nconfig_sha256 = "abc"\n',
+        })
+        with open(os.path.join(fake_bundle, "launcher"), "wb") as fh:
+            fh.write(b"\xcf\xfa\xed\xfe" + b"\x00" * 60)
+
+        class _FakeMacCompanionSsh:
+            def __init__(self, target, dry_run=False):
+                self.target = target
+                self.dry_run = dry_run
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                pass
+
+            def stage0_probe(self):
+                return {"os": "Darwin", "arch": "arm64", "clt_ok": True, "systemcore": False}
+
+            def run_const(self, argv, **_kw):
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            def upload_dir(self, *_a, **_kw):
+                pass
+
+            def call_agent(self, verb, payload, use_sudo=False, **_kw):
+                seen_agent.append((verb, dict(payload), bool(use_sudo)))
+                if verb == "gate-and-restart" and payload.get("action") == "none":
+                    return {"ok": True, "gate": {"classification": "CONFIRMED_SAFE", "code": "STOPPED", "service_loaded": False, "service_domain": ""}}
+                if verb == "install":
+                    return {"ok": True}
+                if verb == "gate-and-restart":
+                    return {"ok": True, "action_taken": "enabled_boot"}
+                if verb == "verify-session":
+                    return {"ok": True, "bundle": "b1", "session_id": "s1", "config_sha256": "abc123", "git_revision": "deadbeef"}
+                return {"ok": True}
+
+        def fake_subproc(cmd, **_kw):
+            if cmd[:2] == ["bazel", "build"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[:2] == ["bazel", "cquery"]:
+                return subprocess.CompletedProcess(cmd, 0, fake_bundle + "\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(robot_discovery, "resolve_companion_address", return_value=("10.56.87.11", None)), \
+             mock.patch.object(robot_deploy.transport, "SshSession", _FakeMacCompanionSsh), \
+             mock.patch.object(robot_deploy.subprocess, "run", side_effect=fake_subproc), \
+             mock.patch.object(robot_deploy.workspace, "verify_launcher_binary"), \
+             mock.patch.object(robot_deploy.platform, "system", return_value="Darwin"), \
+             mock.patch.object(robot_deploy.platform, "machine", return_value="arm64"), \
+             mock.patch.object(sys, "stdout", io.StringIO()), \
+             mock.patch.object(sys, "stderr", io.StringIO()):
+            rc_live = robot_main.main(["--repo", repo, "deploy", "--companion"])
+        self.assertEqual(rc_live, 0)
+        restarts = [entry for entry in seen_agent if entry[0] == "gate-and-restart" and entry[1].get("action") != "none"]
+        self.assertEqual(len(restarts), 1, seen_agent)
+        self.assertEqual(restarts[0][1]["action"], "enable-boot")
+        self.assertTrue(restarts[0][1]["user_agent"])
+        self.assertFalse(restarts[0][2])  # use_sudo must be False
+
 
 if __name__ == "__main__":
     unittest.main()

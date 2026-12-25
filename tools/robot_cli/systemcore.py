@@ -48,6 +48,7 @@ SYSTEMCORE_USB_WIN_IP = discovery.SYSTEMCORE_USB_WIN_IP
 SYSTEMCORE_SSH_PORT = discovery.SSH_PORT
 DISCOVERY_PROBE_TIMEOUT_S = discovery.DISCOVERY_PROBE_TIMEOUT_S
 PASSWORD_ENV_VAR = "TALOS_SYSTEMCORE_PASSWORD"
+COMPANION_PASSWORD_ENV_VAR = "TALOS_COMPANION_PASSWORD"
 ASKPASS_SECRET_ENV_VAR = "_TALOS_SSH_ASKPASS_SECRET"
 SYSTEMCORE_BAZEL_FLAGS: Tuple[str, ...] = ("--config=release", "--config=systemcore")
 SYSTEMCORE_NO_HOST_KEY_SSH_OPTS: Tuple[str, ...] = (
@@ -333,7 +334,11 @@ def open_systemcore_ssh(
     target: str, dry_run: bool = False, strict_host_key: bool = False
 ) -> transport.SshSession:
     """Open an SshSession, skipping known_hosts checks by default like WPILib."""
-    ssh = transport.SshSession(target, dry_run=dry_run)
+    ssh = transport.SshSession(
+        target,
+        dry_run=dry_run,
+        strict_host_key="yes" if strict_host_key else None,
+    )
     if not strict_host_key and hasattr(ssh, "ssh_opts"):
         orig_ssh_opts = ssh.ssh_opts
         ssh.ssh_opts = lambda batch=False: list(orig_ssh_opts(batch=batch)) + list(  # type: ignore[method-assign]
@@ -349,10 +354,17 @@ def open_host_ssh(
     """Open `target` the way `deploy` does: SystemCore gets no host-key check and factory password auth.
 
     Reflashing a SystemCore changes its host key, so a `known_hosts` check would
-    fail until `ssh-keygen -R`. Other hosts (e.g. the companion) stay checked.
+    fail until `ssh-keygen -R`. Other hosts (e.g. the companion) keep OpenSSH's
+    `StrictHostKeyChecking=accept-new` host-key verification and optionally
+    honor `TALOS_COMPANION_PASSWORD` via `SSH_ASKPASS`.
     """
     if not is_systemcore_config(cfg):
-        with transport.SshSession(target, dry_run=dry_run) as ssh:
+        comp_pw = (
+            os.environ.get(COMPANION_PASSWORD_ENV_VAR)
+            if cfg.get("role") == "companion"
+            else None
+        )
+        with ssh_askpass_env(comp_pw or None), transport.SshSession(target, dry_run=dry_run) as ssh:
             yield ssh
         return
     eff_user, _ = config._split_user_host(target, cfg["ssh_user"])

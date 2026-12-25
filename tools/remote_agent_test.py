@@ -514,6 +514,83 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertTrue(any(c[:3] == ["bash", self.deploy_sh, "enable-boot"] for c in seen_cmds), seen_cmds)
         self.assertIn(["systemctl", "restart", "talos.service"], seen_cmds)
 
+        # Zero-sudo macOS Aqua user LaunchAgent enable-boot + restart + fail-closed guards.
+        mac_prefix = os.path.join(self.tmp, "mac_agent_prefix")
+        mac_home = os.path.join(self.tmp, "mac_agent_home")
+        os.makedirs(os.path.join(mac_prefix, "current"), exist_ok=True)
+        os.makedirs(mac_home, exist_ok=True)
+        run_sh = os.path.join(mac_prefix, "current", "run.sh")
+        with open(run_sh, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(run_sh, 0o755)
+
+        mac_cmds = []
+
+        def fake_mac_launchctl(argv, **_kw):
+            mac_cmds.append(list(argv))
+            if argv == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(argv, 0, "gui/501 = {\n}\n", "")
+            if argv == ["launchctl", "print", "system/org.talos.robot"]:
+                return subprocess.CompletedProcess(argv, 113, "", "Could not find service")
+            if argv == ["launchctl", "print", "gui/501/org.talos.robot"]:
+                return subprocess.CompletedProcess(argv, 113, "", "Could not find service")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"TALOS_UID_OVERRIDE": "501"}, clear=False), \
+             mock.patch.object(ra_host, "host_os", return_value="Darwin"), \
+             mock.patch.object(ra_host, "user_home_dir", return_value=mac_home), \
+             mock.patch.object(ra_common, "run_cmd", side_effect=fake_mac_launchctl):
+            res_ua = ra_lifecycle.verb_gate_and_restart({
+                "prefix": mac_prefix, "studio_port": 0, "action": "enable-boot",
+                "user": "outliers", "user_agent": True,
+            })
+        self.assertTrue(res_ua["ok"], res_ua)
+        plist_path = os.path.join(mac_home, "Library", "LaunchAgents", "org.talos.robot.plist")
+        self.assertTrue(os.path.isfile(plist_path))
+        plist_body = open(plist_path, encoding="utf-8").read()
+        self.assertIn("<string>Aqua</string>", plist_body)
+        self.assertIn(run_sh, plist_body)
+        self.assertIn(["launchctl", "bootstrap", "gui/501", plist_path], mac_cmds)
+        self.assertFalse(any(c[0] == "sudo" for c in mac_cmds), mac_cmds)
+
+        # Restart targets gui/501/org.talos.robot when user LaunchAgent is loaded.
+        restart_cmds = []
+
+        def fake_mac_loaded(argv, **_kw):
+            restart_cmds.append(list(argv))
+            if argv == ["launchctl", "print", "gui/501/org.talos.robot"]:
+                return subprocess.CompletedProcess(argv, 0, "state = running\npid = 4242\n", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"TALOS_UID_OVERRIDE": "501"}, clear=False), \
+             mock.patch.object(ra_host, "host_os", return_value="Darwin"), \
+             mock.patch.object(ra_common, "run_cmd", side_effect=fake_mac_loaded):
+            res_rs = ra_lifecycle.verb_gate_and_restart({
+                "prefix": mac_prefix, "studio_port": 0, "action": "restart",
+                "user_agent": True, "allow_unknown_enabled": True,
+            })
+        self.assertTrue(res_rs["ok"], res_rs)
+        self.assertIn(["launchctl", "kickstart", "-k", "gui/501/org.talos.robot"], restart_cmds)
+
+        # Fail closed if a conflicting root LaunchDaemon system/org.talos.robot is loaded.
+        def fake_mac_conflict(argv, **_kw):
+            if argv == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(argv, 0, "gui/501 = {}\n", "")
+            if argv == ["launchctl", "print", "system/org.talos.robot"]:
+                return subprocess.CompletedProcess(argv, 0, "state = running\n", "")
+            return subprocess.CompletedProcess(argv, 113, "", "")
+
+        with mock.patch.dict(os.environ, {"TALOS_UID_OVERRIDE": "501"}, clear=False), \
+             mock.patch.object(ra_host, "host_os", return_value="Darwin"), \
+             mock.patch.object(ra_host, "user_home_dir", return_value=mac_home), \
+             mock.patch.object(ra_common, "run_cmd", side_effect=fake_mac_conflict):
+            res_cf = ra_lifecycle.verb_gate_and_restart({
+                "prefix": mac_prefix, "studio_port": 0, "action": "enable-boot",
+                "user": "outliers", "user_agent": True, "allow_unknown_enabled": True,
+            })
+        self.assertFalse(res_cf["ok"])
+        self.assertIn("conflicting root LaunchDaemon", res_cf["error"])
+
     # REQ-OPS-56
     def test_linux_probe_and_apply_leave_network_and_power_unmanaged(self):
         prefix = os.path.join(self.tmp, "linux_prefix")

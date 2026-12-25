@@ -40,6 +40,7 @@ def evaluate_safety_gate(prefix: str, port: int, hint_bundle: str = "") -> Dict[
         "running_bundle": svc["running_bundle"],
         "service_loaded": svc["loaded"],
         "service_running": svc["running"],
+        "service_domain": svc.get("service_domain", ""),
         "session_id": pre_sid,
         "start_wall_ns": pre_start,
     }
@@ -101,6 +102,124 @@ def _check_gate_allowed(prefix: str, port: int, hint_bundle: str,
     return allowed, gate
 
 
+LAUNCH_AGENT_LABEL = "org.talos.robot"
+LAUNCH_AGENT_BOOTOUT_POLL_COUNT = 150
+LAUNCH_AGENT_BOOTOUT_POLL_INTERVAL_S = 0.1
+LAUNCH_AGENT_MAX_OPEN_FILES = 4096
+LAUNCH_AGENT_THROTTLE_INTERVAL_S = 2
+LAUNCH_AGENT_EXIT_TIMEOUT_S = 90
+
+
+def _xml_escape(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def _enable_macos_user_agent(prefix: str, user: str) -> Tuple[bool, str]:
+    """Install and bootstrap a zero-sudo Aqua user LaunchAgent on macOS."""
+    run_sh = os.path.join(prefix, "current", "run.sh")
+    if not (os.path.isfile(run_sh) and os.access(run_sh, os.R_OK | os.X_OK)):
+        return False, f"selected bundle missing executable run.sh at {run_sh}"
+    # Refuse symlinks across prefix components before touching logs_dir.
+    cur_path = ""
+    for part in prefix.split("/")[1:]:
+        cur_path = f"{cur_path}/{part}"
+        if os.path.islink(cur_path):
+            return False, f"refusing symlink in prefix path: {cur_path}"
+    logs_dir = os.path.join(prefix, "logs")
+    if os.path.islink(logs_dir):
+        return False, f"refusing symlink logs directory: {logs_dir}"
+    try:
+        os.makedirs(logs_dir, exist_ok=True)
+    except OSError as exc:
+        return False, f"cannot create logs directory {logs_dir}: {exc}"
+    if not os.access(logs_dir, os.W_OK):
+        return False, f"logs directory {logs_dir} is not writable by {user}"
+
+    uid = host.current_user_uid()
+    gui_domain = f"gui/{uid}"
+    gui_check = common.run_cmd(["launchctl", "print", gui_domain])
+    if gui_check.returncode != 0:
+        return (
+            False,
+            f"no active Aqua GUI session ({gui_domain}); enable macOS Auto-Login "
+            f"for {user} so the LaunchAgent can run without sudo and access cameras",
+        )
+    sys_check = common.run_cmd(["launchctl", "print", f"system/{LAUNCH_AGENT_LABEL}"])
+    if sys_check.returncode == 0:
+        return (
+            False,
+            f"conflicting root LaunchDaemon system/{LAUNCH_AGENT_LABEL} is loaded; "
+            f"unload it once with `sudo launchctl bootout system/{LAUNCH_AGENT_LABEL}`",
+        )
+
+    home = host.user_home_dir(user)
+    agents_dir = os.path.join(home, "Library", "LaunchAgents")
+    try:
+        os.makedirs(agents_dir, exist_ok=True)
+    except OSError as exc:
+        return False, f"cannot create {agents_dir}: {exc}"
+    plist_path = os.path.join(agents_dir, f"{LAUNCH_AGENT_LABEL}.plist")
+    if os.path.islink(plist_path):
+        return False, f"refusing symlink LaunchAgent plist: {plist_path}"
+
+    stderr_log = os.path.join(logs_dir, "launchd.stderr.log")
+    plist_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        f"  <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        f"  <array><string>{_xml_escape(run_sh)}</string><string>--serve-refusal</string></array>\n"
+        "  <key>EnvironmentVariables</key>\n"
+        f"  <dict><key>TALOS_LOG_DIR</key><string>{_xml_escape(logs_dir)}</string></dict>\n"
+        "  <key>LimitLoadToSessionType</key><string>Aqua</string>\n"
+        "  <key>RunAtLoad</key><true/>\n"
+        "  <key>KeepAlive</key><true/>\n"
+        f"  <key>ThrottleInterval</key><integer>{LAUNCH_AGENT_THROTTLE_INTERVAL_S}</integer>\n"
+        "  <key>ProcessType</key><string>Interactive</string>\n"
+        f"  <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>{LAUNCH_AGENT_MAX_OPEN_FILES}</integer></dict>\n"
+        f"  <key>HardResourceLimits</key><dict><key>NumberOfFiles</key><integer>{LAUNCH_AGENT_MAX_OPEN_FILES}</integer></dict>\n"
+        f"  <key>ExitTimeOut</key><integer>{LAUNCH_AGENT_EXIT_TIMEOUT_S}</integer>\n"
+        "  <key>StandardOutPath</key><string>/dev/null</string>\n"
+        f"  <key>StandardErrorPath</key><string>{_xml_escape(stderr_log)}</string>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
+    tmp_plist = f"{plist_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_plist, "w", encoding="utf-8") as fh:
+            fh.write(plist_xml)
+        os.chmod(tmp_plist, 0o644)
+        os.replace(tmp_plist, plist_path)
+    except OSError as exc:
+        try:
+            os.unlink(tmp_plist)
+        except OSError:
+            pass
+        return False, f"failed to write {plist_path}: {exc}"
+
+    service_target = f"{gui_domain}/{LAUNCH_AGENT_LABEL}"
+    common.run_cmd(["launchctl", "bootout", service_target])
+    for _ in range(LAUNCH_AGENT_BOOTOUT_POLL_COUNT):
+        if common.run_cmd(["launchctl", "print", service_target]).returncode != 0:
+            break
+        time.sleep(LAUNCH_AGENT_BOOTOUT_POLL_INTERVAL_S)
+    else:
+        return False, f"{service_target} did not finish unloading after launchctl bootout"
+
+    bp = common.run_cmd(["launchctl", "bootstrap", gui_domain, plist_path], timeout=ENABLE_BOOT_TIMEOUT_S)
+    if bp.returncode != 0:
+        return False, (bp.stdout + bp.stderr).strip() or f"launchctl bootstrap {gui_domain} failed"
+    return True, f"Aqua LaunchAgent enabled ({plist_path} in {gui_domain})"
+
+
 def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
     prefix = common.validate_prefix(req.get("prefix") or "/opt/talos")
     port = int(req.get("studio_port", DEFAULT_STUDIO_PORT))
@@ -108,6 +227,7 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
     action = str(req.get("action") or "none")
     force = bool(req.get("force"))
     allow_unknown = bool(req.get("allow_unknown_enabled"))
+    user_agent = bool(req.get("user_agent"))
 
     allowed, gate = _check_gate_allowed(prefix, port, hint_bundle, force, allow_unknown)
     if not allowed:
@@ -120,7 +240,21 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
         if not gate["service_loaded"]:
             return {"ok": True, "gate": gate, "action_taken": "not_loaded"}
         if host.host_os() == "Darwin":
-            p = common.run_cmd(["launchctl", "kickstart", "-k", "system/org.talos.robot"])
+            domain = str(gate.get("service_domain") or "")
+            if domain.startswith("gui/"):
+                p = common.run_cmd(["launchctl", "kickstart", "-k", f"{domain}/{LAUNCH_AGENT_LABEL}"])
+            elif user_agent and domain == "system":
+                return {
+                    "ok": False,
+                    "gate": gate,
+                    "action_taken": "restart_failed",
+                    "error": (
+                        f"conflicting root LaunchDaemon system/{LAUNCH_AGENT_LABEL} is loaded; "
+                        f"unload it once with `sudo launchctl bootout system/{LAUNCH_AGENT_LABEL}`"
+                    ),
+                }
+            else:
+                p = common.run_cmd(["launchctl", "kickstart", "-k", f"system/{LAUNCH_AGENT_LABEL}"])
         else:
             p = common.run_cmd(["systemctl", "restart", "talos.service"])
         if p.returncode != 0:
@@ -129,6 +263,12 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": True, "gate": gate, "action_taken": "restarted"}
 
     if action == "enable-boot":
+        if host.host_os() == "Darwin" and user_agent:
+            user = host.resolve_robot_user(req)
+            ok, msg = _enable_macos_user_agent(prefix, user)
+            if not ok:
+                return {"ok": False, "gate": gate, "action_taken": "enable_boot_failed", "error": msg}
+            return {"ok": True, "gate": gate, "action_taken": "enabled_boot", "output": msg}
         deploy_sh = str(req.get("deploy_sh") or "")
         if not deploy_sh or not os.path.isfile(deploy_sh):
             return {"ok": False, "gate": gate, "error": f"deploy.sh not found at {deploy_sh!r}"}
@@ -213,10 +353,14 @@ def verb_verify_session(req: Dict[str, Any]) -> Dict[str, Any]:
 
     svc = host.detect_service_state(prefix)
     tail: List[str] = []
-    stderr_log = "/Library/Logs/talos/launchd.stderr.log"
-    if os.path.isfile(stderr_log):
-        with open(stderr_log, encoding="utf-8", errors="replace") as f:
-            tail = [ln.rstrip() for ln in collections.deque(f, maxlen=STDERR_TAIL_LINES)]
+    for stderr_log in (
+        os.path.join(prefix, "logs", "launchd.stderr.log"),
+        "/Library/Logs/talos/launchd.stderr.log",
+    ):
+        if os.path.isfile(stderr_log):
+            with open(stderr_log, encoding="utf-8", errors="replace") as f:
+                tail = [ln.rstrip() for ln in collections.deque(f, maxlen=STDERR_TAIL_LINES)]
+            break
     return {
         "ok": False,
         "error": f"timed out waiting for live session matching config_sha256={want_sha[:SHA_PREFIX_LEN]}",

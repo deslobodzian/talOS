@@ -89,10 +89,12 @@ def _load_standalone_agent_bytes() -> bytes:
 class SshSession:
     """Manages one SSH ControlMaster socket and stdin-framed remote_agent calls."""
 
-    def __init__(self, target: str, dry_run: bool = False):
+    def __init__(self, target: str, dry_run: bool = False,
+                 strict_host_key: Optional[str] = "accept-new"):
         config.validate_host(target)
         self.target = target
         self.dry_run = dry_run
+        self._strict_host_key = strict_host_key
         self._use_control_master = (sys.platform != "win32")
         self._ctl_dir = tempfile.mkdtemp(prefix="talos-ssh-")
         if os.name != "nt":
@@ -126,6 +128,8 @@ class SshSession:
             "-o", "ServerAliveInterval=5",
             "-o", "ServerAliveCountMax=3",
         ]
+        if self._strict_host_key:
+            opts.extend(["-o", f"StrictHostKeyChecking={self._strict_host_key}"])
         if self._use_control_master:
             opts.extend([
                 "-o", "ControlMaster=auto",
