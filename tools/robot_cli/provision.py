@@ -11,7 +11,7 @@ import sys
 import time
 from typing import List
 
-from . import config, transport, workspace
+from . import config, systemcore, transport, workspace
 
 APPLY_TIMEOUT_S = 300.0
 APPLY_NETWORK_TIMEOUT_S = 60.0
@@ -75,7 +75,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
         config.say("dry-run complete: no changes made to laptop or main processor")
         return 0
 
-    with transport.SshSession(target, dry_run=False) as ssh:
+    with systemcore.open_host_ssh(cfg, target, dry_run=False) as ssh:
         s0 = ssh.stage0_probe()
         sc_tag = " [SystemCore]" if s0.get("systemcore") else ""
         config.say(
@@ -226,7 +226,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                 deadline = time.monotonic() + CONFIRM_DEADLINE_S
                 while time.monotonic() < deadline:
                     try:
-                        with transport.SshSession(new_target) as ssh2:
+                        with systemcore.open_host_ssh(cfg, new_target) as ssh2:
                             cres = ssh2.call_agent("confirm-network", {
                                 "tx_id": tx_id,
                                 "user": eff_user,

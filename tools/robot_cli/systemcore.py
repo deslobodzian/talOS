@@ -343,6 +343,26 @@ def open_systemcore_ssh(
     return ssh
 
 
+@contextmanager
+def open_host_ssh(
+    cfg: Dict[str, Any], target: str, dry_run: bool = False
+) -> Iterator[transport.SshSession]:
+    """Open `target` the way `deploy` does: SystemCore gets no host-key check and factory password auth.
+
+    Reflashing a SystemCore changes its host key, so a `known_hosts` check would
+    fail until `ssh-keygen -R`. Other hosts (e.g. the companion) stay checked.
+    """
+    if not is_systemcore_config(cfg):
+        with transport.SshSession(target, dry_run=dry_run) as ssh:
+            yield ssh
+        return
+    eff_user, _ = config._split_user_host(target, cfg["ssh_user"])
+    with ssh_askpass_env(resolve_ssh_password(eff_user)), open_systemcore_ssh(
+        target, dry_run=dry_run
+    ) as ssh:
+        yield ssh
+
+
 def _redact_secret(text: str, secret: Optional[str]) -> str:
     if not secret:
         return text

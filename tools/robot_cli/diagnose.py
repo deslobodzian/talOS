@@ -22,7 +22,7 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import config, transport, workspace
+from . import config, systemcore, transport, workspace
 
 TOOL_TIMEOUT_S = 60.0
 FETCH_TIMEOUT_S = 60.0
@@ -556,7 +556,7 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
             temp_holder = tempfile.TemporaryDirectory(prefix="talos-diagnose-")
             dest_root = temp_holder.name
 
-        with transport.SshSession(target, dry_run=False) as ssh:
+        with systemcore.open_host_ssh(cfg, target, dry_run=False) as ssh:
             s0 = ssh.stage0_probe()
             if s0["os"] == "Darwin" and not s0["clt_ok"]:
                 config.fail("Command Line Tools missing on target; run `./robot provision` first")

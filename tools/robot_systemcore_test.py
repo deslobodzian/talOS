@@ -563,6 +563,53 @@ class RobotSystemCoreTest(unittest.TestCase):
             ("can_s2 (CAN FD 1M/10M, ERROR-ACTIVE, 1 err); +4 idle ports", "ok"),
         )
 
+    # REQ-OPS-56: a reflashed SystemCore never needs `ssh-keygen -R`, while
+    # the companion keeps OpenSSH host-key checks and gets no password.
+    def test_every_remote_verb_opens_systemcore_like_deploy(self):
+        repo = self._make_dual_host_repo()
+        dest = os.path.join(self.tmp, "fetched")
+        verbs = {
+            "provision": ["provision"],
+            "status": ["status"],
+            "check": ["check"],
+            "rollback": ["rollback"],
+            "logs": ["logs"],
+            "fetch": ["fetch", dest],
+            "fetch --latest": ["fetch", dest, "--latest"],
+            "diagnose": ["diagnose", "--remote"],
+            "clean": ["clean"],
+        }
+        secret_var = robot_systemcore.ASKPASS_SECRET_ENV_VAR
+        for name, argv in verbs.items():
+            for companion in (False, True):
+                with self.subTest(verb=name, companion=companion):
+                    calls = []
+
+                    def refuse(cmd, *_args, _calls=calls, **_kwargs):
+                        if cmd[0] in ("ssh", "rsync") and "-O" not in cmd:
+                            _calls.append((" ".join(cmd), os.environ.get(secret_var)))
+                            raise RuntimeError("refused")
+                        return subprocess.CompletedProcess(cmd, 255, b"", b"refused")
+
+                    extra = ["--companion"] if companion else []
+                    with mock.patch.object(robot_transport.subprocess, "run", side_effect=refuse), \
+                         mock.patch.object(robot_systemcore, "resolve_systemcore_address",
+                                           side_effect=lambda addr, *_a, **_kw: (addr, "")), \
+                         mock.patch.dict(os.environ), \
+                         mock.patch.object(sys, "stdout", io.StringIO()), \
+                         mock.patch.object(sys, "stderr", io.StringIO()):
+                        os.environ.pop(robot_systemcore.PASSWORD_ENV_VAR, None)
+                        rc = robot_main.main(["--repo", repo, *argv, *extra])
+                    self.assertNotEqual(rc, 0)
+                    self.assertTrue(calls)
+                    for command, secret in calls:
+                        for opt in ("StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null"):
+                            self.assertEqual(opt in command, not companion, command)
+                        self.assertEqual(
+                            secret, None if companion else robot_systemcore.SYSTEMCORE_DEFAULT_PASSWORD
+                        )
+                    self.assertNotIn(secret_var, os.environ)
+
 
 if __name__ == "__main__":
     unittest.main()
