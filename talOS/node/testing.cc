@@ -259,9 +259,12 @@ struct Sim::Impl {
 
 Sim::Sim() : impl_{std::make_unique<Impl>()} {}
 
-Sim::Sim(std::string config_path) : Sim{} {
-  impl_->config = std::make_shared<const config::RobotConfig>(
-      config::ParseRobotConfig(config_path));
+Sim::Sim(std::string config_path)
+    : Sim{config_path, config::ParseRobotConfig(config_path)} {}
+
+Sim::Sim(std::string config_path, config::RobotConfig config) : Sim{} {
+  impl_->config =
+      std::make_shared<const config::RobotConfig>(std::move(config));
   impl_->config_path = std::move(config_path);
 }
 
@@ -480,6 +483,10 @@ void* SimAccess::add_instance(Sim& sim, std::string_view node_name,
 
 const std::string& SimAccess::config_path(const Sim& sim) {
   return sim.impl_->config_path;
+}
+
+const config::RobotConfig& SimAccess::config(const Sim& sim) {
+  return *sim.impl_->config;
 }
 
 void SimAccess::every(Sim& sim, Duration period, std::function<bool()> fn) {

@@ -1,5 +1,7 @@
 load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
+load("//talOS/build:contract.bzl", "talos_messages")
+load("//talOS/build:mujoco.bzl", "talos_mujoco_stepped_sim")
 load("//talOS/build:robot_model.bzl", "robot_model_sync_test")
 
 # Robot models for the MuJoCo gateway, generated from a parameter file
@@ -90,6 +92,46 @@ cc_test(
         "@mujoco",
         "@rules_cc//cc/runfiles",
     ],
+)
+
+talos_messages(
+    name = "stepped_rig_message",
+    srcs = ["testdata/stepped_rig.fbs"],
+    include_prefix = "stepped_rig",
+    visibility = ["//visibility:private"],
+)
+
+# The rig on the arena, on one simulated clock (stepped_rig_main.cc).
+talos_mujoco_stepped_sim(
+    name = "stepped_rig",
+    srcs = ["stepped_rig_main.cc"],
+    field_model = "//talOS/simulation/mujoco/arena:arena.xml",
+    rules = "//talOS/simulation/mujoco/arena:rules",
+    deps = [
+        ":stepped_rig_message",
+        "//talOS/devices",
+        "//talOS/hardware:sim_messages",
+        "//talOS/node",
+    ],
+)
+
+# component (REQ-DEV-63): the stepped rig scores its preloads, two runs write
+# the same trace, and settings reach the simulated motors.
+py_test(
+    name = "stepped_rig_test",
+    size = "small",
+    srcs = ["stepped_rig_test.py"],
+    data = [
+        "testdata/mujoco_rig/robot.toml",
+        "testdata/mujoco_rig/robot.xml",
+        ":stepped_rig",
+    ],
+    env = {
+        "CONFIG": "$(rlocationpath testdata/mujoco_rig/robot.toml)",
+        "STEPPED_SIM": "$(rlocationpath :stepped_rig)",
+    },
+    legacy_create_init = False,
+    deps = ["@rules_python//python/runfiles"],
 )
 
 # REQ-DEV-41, REQ-DEV-53: bad parameter files are refused naming the key,

@@ -101,6 +101,7 @@
 
 #include "talOS/devices/target.h"
 #include "talOS/driver_station/driver_station.h"
+#include "talOS/hardware/gateway.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/node/testing.h"
 
@@ -111,6 +112,14 @@ inline constexpr double kDefaultCanrangeSignalStrength = 5000.0;
 class SimHardware {
  public:
   explicit SimHardware(Sim& sim);
+  // Runs the gateway over `backend`, a physics model, instead of the
+  // scriptable one: a request then drives from the tick after the one that
+  // collects it, as on the RoboRIO (difference 1 above does not apply). The
+  // caller sets the backend up first and keeps it alive while the Sim steps.
+  // enable(), the Driver Station and the link calls work as documented; a call
+  // that scripts feedback or reads applied outputs throws std::logic_error.
+  // Throws std::invalid_argument when `backend` refuses the configuration.
+  SimHardware(Sim& sim, hardware::Backend& backend);
   ~SimHardware();
   SimHardware(const SimHardware&) = delete;
   SimHardware& operator=(const SimHardware&) = delete;

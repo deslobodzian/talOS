@@ -949,6 +949,24 @@ class CheckRobotPythonTest(unittest.TestCase):
         self.assertEqual(failures, 0, out)
         self.assertEqual(plugins, frozenset({"sim/rebuilt"}))
 
+        # A stepped simulator beside the gateway keeps the package verified; one
+        # loaded from anywhere but talOS does not.
+        for source, expected in (
+                ("@talos//talOS/build:mujoco.bzl", frozenset({"sim/rebuilt"})),
+                ("//tools:mujoco.bzl", frozenset())):
+            stepped = dict(base_files)
+            stepped["sim/rebuilt/BUILD"] = (
+                f'load("{source}", "talos_mujoco_stepped_sim")\n'
+                + base_files["sim/rebuilt/BUILD"]
+                + 'talos_mujoco_stepped_sim(name = "stepped_sim", '
+                'srcs = ["stepped_sim_main.cc"], rules = ":rules")\n')
+            stepped["sim/rebuilt/stepped_sim_main.cc"] = (
+                '#include "talOS/simulation/mujoco/stepped_sim.h"\n')
+            with self.subTest(stepped_sim_from=source):
+                failures, plugins, out = run_standalone(stepped)
+                self.assertEqual(plugins, expected, out)
+                self.assertEqual(failures == 0, bool(expected), out)
+
         # Every bypass attempt must fail closed.
         bypasses = [
             ("node_pkg_adds_gateway", {

@@ -109,7 +109,8 @@ MUJOCO_CONFINED_KINDS = (
 # talos_mujoco_gateway (//talOS/build:mujoco.bzl), while still forbidden as
 # dependencies of C++ nodes (FORBIDDEN_NODE_DEPS) and of packages outside
 # talOS/simulation/mujoco/... within this repository (outside-mujoco).
-# :plant_testing is testonly so only external rules tests can link it, and
+# :plant_testing and :stepped_sim (talos_mujoco_stepped_sim) are testonly so
+# only external tests and simulators can link them, and
 # run_public_library_deps_checks enforces that none of the non-testonly
 # targets leak confined MuJoCo or framework internals through `deps`.
 MUJOCO_PUBLIC_PLUGIN_TARGETS = frozenset({
@@ -120,12 +121,14 @@ MUJOCO_PUBLIC_PLUGIN_TARGETS = frozenset({
     "talOS/simulation/mujoco:gateway_runner",
     "talOS/simulation/mujoco:plant_testing",
     "talOS/simulation/mujoco:model_audit",
+    "talOS/simulation/mujoco:stepped_sim",
 })
 MUJOCO_PLUGIN_NON_TESTONLY_TARGETS = tuple(sorted(
     t for t in MUJOCO_PUBLIC_PLUGIN_TARGETS
     if t not in (
         "talOS/simulation/mujoco:plant_testing",
         "talOS/simulation/mujoco:model_audit",
+        "talOS/simulation/mujoco:stepped_sim",
     )
 ))
 
@@ -381,6 +384,7 @@ MUJOCO_STARLARK_GATEWAY_BINARIES_LOWER = frozenset({
 MUJOCO_PLUGIN_CPP_HEADERS_LOWER = frozenset({
     "talos/simulation/mujoco/frc_match_rules.h",
     "talos/simulation/mujoco/game.h",
+    "talos/simulation/mujoco/stepped_sim.h",
     "talos/simulation/mujoco/world_rules.h",
 })
 MUJOCO_PLUGIN_TEST_CPP_HEADERS_LOWER = (
@@ -589,7 +593,8 @@ def _is_forbidden_include(norm, *, starlark=False, mujoco_plugin=False,
             lower.startswith(MUJOCO_TARGET_PREFIX_LOWER)):
         # C++ code outside talOS/ may never include anything under
         # talOS/simulation/mujoco/, except inside a verified standalone
-        # MuJoCo gateway plugin package (game.h, world_rules.h, and in
+        # MuJoCo gateway plugin package (game.h, world_rules.h,
+        # stepped_sim.h, and in
         # *_test.cc / *_test.h only plant.h). Starlark data/env labels to
         # MJCF `.xml` models and the gateway binaries stay allowed; verified
         # standalone plugin BUILD files may also reference

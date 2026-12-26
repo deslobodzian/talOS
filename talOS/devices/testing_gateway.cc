@@ -330,7 +330,10 @@ void SimHardware::Impl::Collect() {
 void SimHardware::Impl::Publish() {
   if (!gateway) return;
   const bool enable_edge = first_tick_done && (enabled != last_ticked_enabled);
-  if (!enable_edge) Collect();
+  // A physics plant moves under the last tick's command: like the RoboRIO it
+  // takes a new one only once the tick has read its devices.
+  const bool collect_after = enable_edge || physics != nullptr;
+  if (!collect_after) Collect();
   const std::uint64_t sample_time_us = GatewayUs(latency);
   backend.SetSimNowUs(Micros(sim.now()));
   gateway->Tick(sample_time_us, enabled);
@@ -346,7 +349,7 @@ void SimHardware::Impl::Publish() {
     last_gateway_epoch = state.epoch;
     merger.Reset();
   }
-  if (enable_edge) Collect();
+  if (collect_after) Collect();
   state.epoch = ExternalEpoch(state.epoch);
 
   if (lost_states > 0) {

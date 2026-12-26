@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -256,6 +257,8 @@ struct SimHardware::Impl {
   bool enabled = false;
 
   TestBackend backend;
+  // Set by SimHardware(sim, backend); `backend` is then unused.
+  hardware::Backend* physics = nullptr;
   std::optional<hardware::Gateway> gateway;
   CommandMerger merger;
 
@@ -282,6 +285,9 @@ struct SimHardware::Impl {
 
   explicit Impl(Sim& s) : sim{s} {}
 
+  // `backend`, for the calls that script or inspect it.
+  TestBackend& Scripted();
+
   std::uint64_t ExternalEpoch(std::uint64_t gateway_epoch) const {
     return gateway_epoch > epoch_bias ? gateway_epoch - epoch_bias : 0;
   }
@@ -294,6 +300,7 @@ struct SimHardware::Impl {
   std::vector<std::pair<detail::DeviceKind, std::uint16_t>> Keys(
       std::string_view node, std::string_view device) const;
 
+  void Start(const std::shared_ptr<Impl>& self);
   void Collect();
   void Publish();
   void PublishDriverStation(driver_station::DriverStationData data);

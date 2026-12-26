@@ -35,6 +35,7 @@ static_assert(std::tuple_size_v<decltype(FmsReport::game_specific_message)> ==
               driver_station::kMaxGameMessageLength);
 
 constexpr int64_t kReportPeriodNs = 1'000'000'000;
+constexpr uint64_t kNsPerUs = 1000;
 constexpr int kMaxVisionTagId = 64;
 constexpr double kVisionBackingClearanceM = 0.02;
 constexpr double kVisionMinFacingM = 1e-6;
@@ -184,6 +185,17 @@ MatchInput MatchInputOf(const TickInput& tick) {
   return input;
 }
 
+template <class Message>
+bool MujocoGatewayExtension::Sink(std::string_view topic,
+                                  const Message& message, uint64_t now_us,
+                                  TopicCount& count) {
+  if (!options_.sink) return false;
+  options_.sink(topic, std::as_bytes(std::span{&message, std::size_t{1}}));
+  count.sequence = count.samples++;
+  count.last_ns = static_cast<int64_t>(now_us * kNsPerUs);
+  return true;
+}
+
 void MujocoGatewayExtension::AfterTick(uint64_t now_us) {
   if (in_hook_) {
     throw std::logic_error(
@@ -257,6 +269,7 @@ void MujocoGatewayExtension::PublishMatch(uint64_t now_us) {
   const uint64_t shots = shooters_ != nullptr ? shooters_->shots() : 0;
   match_.mutate_shots_count(static_cast<uint32_t>(
       std::min<uint64_t>(shots, std::numeric_limits<uint32_t>::max())));
+  if (Sink(::sim::topics::kMatchState, match_, now_us, match_count_)) return;
   if (!publisher_) return;
   const auto status = publisher_->write(match_);
   if (status == WriteResult::SUCCESS) {
@@ -314,6 +327,7 @@ void MujocoGatewayExtension::PublishPieces(uint64_t now_us) {
     qy.Mutate(index, quantize_quat(qy_val));
     qz.Mutate(index, quantize_quat(qz_val));
   }
+  if (Sink(::sim::topics::kPieces, pieces_, now_us, pieces_count_)) return;
   if (!pieces_publisher_) return;
   const auto status = pieces_publisher_->write(pieces_);
   if (status == WriteResult::SUCCESS) {
@@ -343,6 +357,7 @@ void MujocoGatewayExtension::PublishWheels(uint64_t now_us) {
     normal.Mutate(idx, samples[i].normal_force_n);
     slip.Mutate(idx, samples[i].slip_mps);
   }
+  if (Sink(::sim::topics::kWheels, wheels_, now_us, wheels_count_)) return;
   if (!wheels_publisher_) return;
   const auto status = wheels_publisher_->write(wheels_);
   if (status == WriteResult::SUCCESS) {
@@ -447,6 +462,7 @@ void MujocoGatewayExtension::PublishVision(uint64_t now_us) {
     ids.Mutate(idx, cam.camera_id);
     masks.Mutate(idx, mask);
   }
+  if (Sink(::sim::topics::kVision, vision_, now_us, vision_count_)) return;
   if (!vision_publisher_) return;
   const auto status = vision_publisher_->write(vision_);
   if (status == WriteResult::SUCCESS) {
@@ -459,7 +475,6 @@ void MujocoGatewayExtension::PublishVision(uint64_t now_us) {
 }
 
 void MujocoGatewayExtension::PublishDetections(uint64_t now_us) {
-  constexpr uint64_t kNsPerUs = 1000;
   const uint64_t sample_time_ns = now_us * kNsPerUs;
   const std::size_t cam_count =
       std::min(vision_cameras_.size(), kMaxVisionCameras);
@@ -470,6 +485,10 @@ void MujocoGatewayExtension::PublishDetections(uint64_t now_us) {
                              sample_time_ns, seq, detection_cfg_, game_.get(),
                              detection_targets_, detection_candidates_,
                              detection_rays_cast_, last_detection_frames_[c]);
+    if (Sink(kSimDetectionsTopic, last_detection_frames_[c], now_us,
+             detections_count_)) {
+      continue;
+    }
     if (!detections_publisher_) continue;
     const auto status = detections_publisher_->write(last_detection_frames_[c]);
     if (status == WriteResult::SUCCESS) {

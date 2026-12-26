@@ -214,6 +214,7 @@ def _standalone_plugin_rule_sources():
         "sh_test": (None, "@rules_shell//shell:sh_test.bzl"),
         "talos_field_glb_parity_test": ("@talos//talOS/build:mujoco.bzl",),
         "talos_mujoco_gateway": ("@talos//talOS/build:mujoco.bzl",),
+        "talos_mujoco_stepped_sim": ("@talos//talOS/build:mujoco.bzl",),
         "test_suite": (None,),
     }
 

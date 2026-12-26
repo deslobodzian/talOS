@@ -52,11 +52,18 @@
 #include "talOS/node/node.h"
 #include "talOS/node/sim_access.h"
 
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
+
 namespace talos::testing {
 
 class Sim {
  public:
   explicit Sim(std::string config_path);  // robot.toml (manifest or single)
+  // `config`, parsed from `config_path` and since changed by the caller: the
+  // nodes read their parameters from it.
+  Sim(std::string config_path, config::RobotConfig config);
   static Sim FromToml(std::string_view robot_toml);  // inline single-file
   ~Sim();
   Sim(Sim&&) noexcept;

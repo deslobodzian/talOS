@@ -17,6 +17,10 @@ namespace talos::testing {
 class Sim;
 }  // namespace talos::testing
 
+namespace talos::config {
+struct RobotConfig;
+}  // namespace talos::config
+
 namespace talos::detail {
 
 // What a node's dispatch log would hold as READ records
@@ -35,6 +39,8 @@ struct SimAccess {
   static void* add_instance(testing::Sim& sim, std::string_view node_name,
                             const InstanceFactory& make);
   static const std::string& config_path(const testing::Sim& sim);
+  // What the nodes read: config_path() parsed, or the config the Sim was given.
+  static const config::RobotConfig& config(const testing::Sim& sim);
   // Runs `fn` now and then every `period` of virtual time, after the nodes
   // run at that instant. Stop by letting `fn` return false.
   static void every(testing::Sim& sim, std::chrono::nanoseconds period,

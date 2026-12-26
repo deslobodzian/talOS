@@ -83,6 +83,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -776,6 +777,38 @@ can_id = 1
 
   EXPECT_EQ(sim_first, 1);
   EXPECT_EQ(gateway_first, 2);
+}
+
+// REQ-DEV-63: over a backend of the caller's, SimHardware drives that backend
+// with the gateway's own latency, and refuses the calls that would script it.
+TEST(SimHardwarePhysicsBackend, DrivesTheBackendWithTheGatewaysLatency) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.motors.motor]
+can_id = 1
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto motor = detail::HardwareAccess::device_id(
+      detail::SimAccess::config(sim), "mech", Kind::kMotor, "motor");
+  const std::map<std::uint16_t, hardware::MotorRequest> requests{
+      {motor, {.id = motor, .mode = Mode::kVelocity, .demand = 10.0}}};
+  hardware::SimBackend backend;
+  SimHardware hw{sim, backend};
+  hw.enable();
+  sim.step(10ms);
+  SendRequest(sim, "mech",
+              CommandFor(LatestState(sim), std::vector{motor}, requests));
+  sim.step(5ms);
+  EXPECT_EQ(MotorOf(LatestState(sim), motor)->velocity_rps, 0.0);
+  sim.step(5ms);
+  EXPECT_EQ(MotorOf(LatestState(sim), motor)->velocity_rps, 10.0);
+
+  EXPECT_THROW(hw.ideal_motors(), std::logic_error);
+  EXPECT_THROW(hw.set_motor("mech", "motor", 0.0, 0.0), std::logic_error);
+  EXPECT_THROW(hw.applied_motor("mech", "motor"), std::logic_error);
+  EXPECT_THROW(hw.reboot(), std::logic_error);
 }
 
 // REQ-DEV-07: unscripted motors in SimHardware report temperature_c == 0 and

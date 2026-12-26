@@ -913,7 +913,7 @@ void MujocoGatewayExtension::Configure(
   std::optional<ipc::Publisher<::sim::VisionVisibility>> new_vision_publisher;
   std::optional<ipc::Publisher<world::ObjectDetectionFrame>>
       new_detections_publisher;
-  if (!options_.tests_only_skip_writes) {
+  if (!options_.tests_only_skip_writes && !options_.sink) {
     new_publisher.emplace(::sim::topics::kMatchState);
     new_pieces_publisher.emplace(
         ::sim::topics::kPieces,

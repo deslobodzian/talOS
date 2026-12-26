@@ -122,6 +122,10 @@ class MujocoGatewayExtension final : public GatewayExtension {
     // game_pieces() still hold the messages. Topics() declares both either
     // way.
     bool tests_only_skip_writes{false};
+    // Set, takes every message (topic, bytes) in place of the shared-memory
+    // publishers, which are then not opened: the stepped simulator's topics
+    // live in its own process (stepped_sim.h).
+    std::function<void(std::string_view, std::span<const std::byte>)> sink;
   };
 
   explicit MujocoGatewayExtension(Options options);
@@ -238,6 +242,10 @@ class MujocoGatewayExtension final : public GatewayExtension {
   };
 
   void ReportClock(std::string_view why);
+  // Hands `message` to Options::sink and counts it; false without one.
+  template <class Message>
+  bool Sink(std::string_view topic, const Message& message, uint64_t now_us,
+            TopicCount& count);
   void PublishMatch(uint64_t now_us);
   void PublishPieces(uint64_t now_us);
   void PublishWheels(uint64_t now_us);
