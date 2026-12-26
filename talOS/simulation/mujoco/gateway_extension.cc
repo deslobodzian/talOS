@@ -30,6 +30,7 @@
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/simulation/mujoco/plant_internal.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
+#include "talOS/simulation/mujoco/tag_layout_origin.h"
 
 namespace talos::simulation::mujoco {
 
@@ -645,6 +646,10 @@ void MujocoGatewayExtension::Configure(
           vision_cfg.field_layout +
           "': missing non-empty 'tags' or 'field-tags' array");
     }
+    const bool blue_wall_origin =
+        UsesBlueWallOrigin(root, *tags_arr, layout_length_m, layout_width_m,
+                           "[simulation.mujoco.vision] field_layout '" +
+                               vision_cfg.field_layout + "'");
     std::unordered_set<int> seen_tag_ids;
     new_vision_tags.reserve(tags_arr->size());
     for (std::size_t idx = 0; idx < tags_arr->size(); ++idx) {
@@ -684,10 +689,8 @@ void MujocoGatewayExtension::Configure(
         throw std::invalid_argument(where + ": rotation missing quaternion");
       }
       const auto& q = rot.at("quaternion");
-      const double tx =
-          RequireJsonFiniteNumber(tr, "x", where + ".translation");
-      const double ty =
-          RequireJsonFiniteNumber(tr, "y", where + ".translation");
+      double tx = RequireJsonFiniteNumber(tr, "x", where + ".translation");
+      double ty = RequireJsonFiniteNumber(tr, "y", where + ".translation");
       const double tz =
           RequireJsonFiniteNumber(tr, "z", where + ".translation");
       double qw = RequireJsonFiniteNumber(q, "W", where + ".quaternion");
@@ -702,6 +705,17 @@ void MujocoGatewayExtension::Configure(
       qx /= qn;
       qy /= qn;
       qz /= qn;
+      if (blue_wall_origin) {
+        // Half a turn about the field's centre: that frame's +X points at the
+        // Blue wall, this one's away from it.
+        tx = 0.5 * layout_length_m - tx;
+        ty = 0.5 * layout_width_m - ty;
+        const std::array<double, 4> q_wall = {qw, qx, qy, qz};
+        qw = -q_wall[3];
+        qx = -q_wall[2];
+        qy = q_wall[1];
+        qz = q_wall[0];
+      }
       double tag_size = vision_cfg.tag_size_m;
       if (item.contains("size")) {
         tag_size = RequireJsonFiniteNumber(item, "size", where);

@@ -33,6 +33,32 @@ constexpr const char* kSimpleChassisXml = R"(<mujoco model="vision_chassis">
   </worldbody>
 </mujoco>)";
 
+constexpr char kVisionRobotToml[] = R"(
+[robot]
+name = "vision_grazing"
+period_us = 5000
+command_timeout_us = 100000
+
+[subsystems.front_cam.camera]
+x_m = 0.25
+y_m = 0.0
+z_m = 0.75
+roll_rad = 0.0
+pitch_rad = 0.0
+yaw_rad = 0.0
+hfov_rad = 1.2
+vfov_rad = 0.8
+max_range_m = 8.0
+
+[simulation.mujoco]
+robot_model = "chassis.xml"
+
+[simulation.mujoco.vision]
+field_layout = "tags.json"
+tag_size_m = 0.1651
+cameras = ["front_cam"]
+)";
+
 // REQ-DEV-54: AprilTag visibility drops steep grazing-angle tags (> 75 deg off
 // surface normal) while accepting normal oblique views (<= 60 deg), and
 // Configure fails closed on tag IDs > 64 that exceed the 64-bit visibility
@@ -60,31 +86,7 @@ TEST(MujocoGatewayExtension, VisionDropsGrazingTagsAndRefusesOutOfRangeTagIds) {
       << "\"rotation\":{\"quaternion\":{\"W\":" << std::cos(0.5 * yaw2)
       << ",\"X\":0.0,\"Y\":0.0,\"Z\":" << std::sin(0.5 * yaw2) << "}}}}]}";
 
-  std::ofstream(dir / "robot.toml") << R"(
-[robot]
-name = "vision_grazing"
-period_us = 5000
-command_timeout_us = 100000
-
-[subsystems.front_cam.camera]
-x_m = 0.25
-y_m = 0.0
-z_m = 0.75
-roll_rad = 0.0
-pitch_rad = 0.0
-yaw_rad = 0.0
-hfov_rad = 1.2
-vfov_rad = 0.8
-max_range_m = 8.0
-
-[simulation.mujoco]
-robot_model = "chassis.xml"
-
-[simulation.mujoco.vision]
-field_layout = "tags.json"
-tag_size_m = 0.1651
-cameras = ["front_cam"]
-)";
+  std::ofstream(dir / "robot.toml") << kVisionRobotToml;
   const config::RobotConfig cfg =
       config::ParseRobotConfig((dir / "robot.toml").string());
   MujocoGatewayExtension ext({.tests_only_skip_writes = true});
@@ -109,6 +111,47 @@ cameras = ["front_cam"]
   hardware::sim::PhysicsSimBackend bad_backend(opts);
   bad_backend.SetLocalMotorTypes(bad_id_cfg.hardware);
   EXPECT_THROW(bad_ext.Configure(bad_id_cfg, opts, bad_backend),
+               std::invalid_argument);
+}
+
+// REQ-DEV-54: a layout measured from the Blue wall's corner, as WPILib's are up
+// to 2026, puts its tags where the field's centre-origin model has them.
+TEST(MujocoGatewayExtension, VisionReadsLayoutsMeasuredFromTheBlueWall) {
+  const std::filesystem::path dir =
+      std::filesystem::path(::testing::TempDir()) / "ext_vision_blue_wall";
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "chassis.xml") << kSimpleChassisXml;
+  // On a 16 x 8 m field, field-centre (5, 2) facing -X is corner (3, 2) facing
+  // +X; the second tag only shows which origin the file has.
+  const auto tags = [](const std::string& origin, const std::string& dims) {
+    return "{" + origin + dims + R"("tags":[
+      {"ID":1,"pose":{"translation":{"x":3.0,"y":2.0,"z":0.75},
+       "rotation":{"quaternion":{"W":1.0,"X":0.0,"Y":0.0,"Z":0.0}}}},
+      {"ID":2,"pose":{"translation":{"x":15.0,"y":7.0,"z":0.75},
+       "rotation":{"quaternion":{"W":1.0,"X":0.0,"Y":0.0,"Z":0.0}}}}]})";
+  };
+  const std::string dims = R"("field":{"length":16.0,"width":8.0},)";
+  std::ofstream(dir / "tags.json") << tags("", dims);
+  std::ofstream(dir / "robot.toml") << kVisionRobotToml;
+  const config::RobotConfig cfg =
+      config::ParseRobotConfig((dir / "robot.toml").string());
+  const auto visible = [&](const std::string& layout) {
+    std::ofstream(dir / "tags.json") << layout;
+    MujocoGatewayExtension ext({.tests_only_skip_writes = true});
+    const hardware::sim::PhysicsOptions opts{.start_x_m = 2.0,
+                                             .start_y_m = 2.0};
+    hardware::sim::PhysicsSimBackend backend(opts);
+    backend.SetLocalMotorTypes(cfg.hardware);
+    ext.Configure(cfg, opts, backend);
+    ext.AfterTick(5000);
+    return ext.vision_visibility().visible_tag_mask()->Get(0);
+  };
+  EXPECT_EQ(visible(tags("", dims)), 1u) << "inferred from the coordinates";
+  EXPECT_EQ(visible(tags(R"("origin":"blue_wall",)", dims)), 1u);
+  EXPECT_EQ(visible(tags(R"("origin":"field_center",)", dims)), 0u);
+  EXPECT_THROW(visible(tags(R"("origin":"blue_wall",)", "")),
+               std::invalid_argument);
+  EXPECT_THROW(visible(tags(R"("origin":"red_wall",)", dims)),
                std::invalid_argument);
 }
 

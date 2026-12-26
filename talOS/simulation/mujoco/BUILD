@@ -344,6 +344,8 @@ cc_library(
     srcs = [
         "gateway_extension.cc",
         "gateway_extension_tick.cc",
+        "tag_layout_origin.cc",
+        "tag_layout_origin.h",
         "plant_internal.h",
         "synthetic_detections.cc",
     ],
