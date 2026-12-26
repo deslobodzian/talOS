@@ -56,11 +56,16 @@ void PhysicsSimBackend::SetPlant(ExternalPlant* plant) {
   previous_time_.reset();
   owned_.fill(false);
   bound_world_inputs_.clear();
+  bound_world_ranges_.clear();
   plant_time_.max_steps = PlantMaxSteps();
 }
 
 void PhysicsSimBackend::SetWorldInputs(std::vector<WorldInput> inputs) {
   world_inputs_ = std::move(inputs);
+}
+
+void PhysicsSimBackend::SetWorldRanges(std::vector<WorldRange> ranges) {
+  world_ranges_ = std::move(ranges);
 }
 
 uint32_t PhysicsSimBackend::PlantMaxSteps() const {
@@ -96,6 +101,19 @@ bool PhysicsSimBackend::BindPlant() {
                       world_inputs_[b].sensor + "')"});
     }
   }
+  for (std::size_t a = 0; a < world_ranges_.size(); ++a) {
+    for (std::size_t b = a + 1; b < world_ranges_.size(); ++b) {
+      if (world_ranges_[a].range != world_ranges_[b].range) continue;
+      return RefusePlant(
+          {.device_name = world_ranges_[a].range,
+           .operation = "bind_plant",
+           .message = "[sensors." + world_ranges_[a].range +
+                      "] sim_sensor: the sensor is bound to a plant sensor "
+                      "twice ('" +
+                      world_ranges_[a].sensor + "', '" +
+                      world_ranges_[b].sensor + "')"});
+    }
+  }
   const uint32_t step_us = plant_->step_us();
   if (step_us == 0 || step_us % 2 != 0) {
     return RefusePlant(
@@ -107,13 +125,25 @@ bool PhysicsSimBackend::BindPlant() {
   const std::size_t n = config_.motors.size();
   const std::vector<PlantMotor> motors = PlantMotors(config_);
   std::vector<PlantInput> inputs;
-  inputs.reserve(world_inputs_.size());
+  inputs.reserve(world_inputs_.size() + world_ranges_.size());
   bound_world_inputs_.reserve(world_inputs_.size());
   for (const WorldInput& w : world_inputs_) {
     for (std::size_t d = 0; d < config_.digital_inputs.size(); ++d) {
       if (config_.digital_inputs[d].name != w.input) continue;
       inputs.push_back({w.input, w.sensor});
       bound_world_inputs_.push_back({d, w.closed_reads, false});
+      break;
+    }
+  }
+  bound_world_ranges_.reserve(world_ranges_.size());
+  for (const WorldRange& w : world_ranges_) {
+    for (std::size_t s = 0; s < config_.sensors.size(); ++s) {
+      const SensorConfig& sensor = config_.sensors[s];
+      if (sensor.kind != SensorKind::kCANrange || sensor.name != w.range) {
+        continue;
+      }
+      bound_world_ranges_.push_back({s, inputs.size()});
+      inputs.push_back({w.range, w.sensor, /*ranging=*/true});
       break;
     }
   }
@@ -135,6 +165,7 @@ bool PhysicsSimBackend::RefusePlant(ConfigError error) {
   config_error_ = std::move(error);
   owned_.fill(false);
   bound_world_inputs_.clear();
+  bound_world_ranges_.clear();
   return false;
 }
 

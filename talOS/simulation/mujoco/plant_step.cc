@@ -907,6 +907,19 @@ bool MujocoPlant::input_closed(std::size_t input) const {
   return entry.rangefinder ? value >= 0.0 && value < entry.cutoff : value > 0.0;
 }
 
+std::optional<double> MujocoPlant::input_distance_m(std::size_t input) const {
+  if (input >= inputs_.size() || !inputs_[input].rangefinder) {
+    return std::nullopt;
+  }
+  const Input& entry = inputs_[input];
+  const double value = data_->sensordata[entry.address];
+  // MuJoCo reads -1 for no surface and clips a farther one to the cutoff.
+  if (!std::isfinite(value) || value < 0.0 || value >= entry.cutoff) {
+    return std::nullopt;
+  }
+  return value;
+}
+
 std::string_view MujocoPlant::failure() const {
   return failed_ ? std::string_view(failure_.data()) : std::string_view();
 }

@@ -1044,6 +1044,94 @@ TEST(SimPlant, WorldInputReadsThePlantSensor) {
   }
 }
 
+Config CanRangeConfig() {
+  Config cfg = SingleMotorConfig();
+  cfg.digital_inputs.push_back({.id = 3, .name = "intake_beam"});
+  SensorConfig range{};
+  range.id = 4;
+  range.name = "coral_back";
+  range.kind = SensorKind::kCANrange;
+  range.can_id = 1;
+  range.bus = "can_s2";
+  range.proximity_threshold_m = 0.07;
+  range.proximity_hysteresis_m = 0.01;
+  range.min_signal_strength = 8000.0;
+  cfg.sensors.push_back(range);
+  return cfg;
+}
+
+// REQ-DEV-37: a CANrange bound to a plant rangefinder reports its distance,
+// and its proximity trips below threshold - hysteresis and clears above
+// threshold + hysteresis, overriding SetCanRange. It is bound after the world
+// inputs, whose readings it leaves alone.
+TEST(SimPlant, WorldRangeReadsThePlantRangefinder) {
+  const Config cfg = CanRangeConfig();
+  PlantRig rig;
+  rig.backend.SetWorldInputs({{"intake_beam", "beam_rangefinder", false}});
+  rig.backend.SetWorldRanges(
+      {{"coral_back", "back_ray"}, {"missing_range", "other_ray"}});
+  ASSERT_TRUE(rig.Configure(cfg)) << rig.backend.last_config_error()->message;
+  EXPECT_EQ(rig.plant.sensors,
+            (std::vector<std::string>{"beam_rangefinder", "back_ray"}));
+  EXPECT_EQ(rig.plant.ranging, (std::vector<bool>{false, true}));
+  rig.plant.closed[0] = true;
+  rig.backend.SetCanRange(4, 1.5, true);
+  struct Case {
+    std::optional<double> distance_m;
+    double reported_m;
+    bool detected;
+  };
+  for (const Case& c : std::vector<Case>{{0.13, 0.13, false},
+                                         {0.065, 0.065, false},
+                                         {0.055, 0.055, true},
+                                         {0.075, 0.075, true},
+                                         {0.085, 0.085, false},
+                                         {0.0, 0.0, true},
+                                         {std::nullopt, 0.0, false}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "plant distance " << c.distance_m.value_or(-1.0));
+    rig.plant.distance_m[1] = c.distance_m;
+    ASSERT_TRUE(rig.Read());
+    const SensorSample& s = rig.state.sensors[0];
+    EXPECT_TRUE(s.valid);
+    EXPECT_DOUBLE_EQ(s.position_rot, c.reported_m);
+    EXPECT_EQ(s.detected, c.detected);
+    EXPECT_FALSE(rig.state.digital_inputs[0].value);  // closed reads false
+  }
+}
+
+// REQ-DEV-37: the return falls with distance, so a surface inside the
+// proximity threshold but weaker than min_signal_strength is not detected.
+TEST(SimPlant, WorldRangeNeedsItsMinimumSignal) {
+  Config cfg = CanRangeConfig();
+  cfg.sensors[0].proximity_threshold_m = 2.5;
+  PlantRig rig;
+  rig.backend.SetWorldRanges({{"coral_back", "back_ray"}});
+  ASSERT_TRUE(rig.Configure(cfg));
+  rig.plant.distance_m[0] = 1.0;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_TRUE(rig.state.sensors[0].detected);
+  const double near_signal = rig.state.sensors[0].velocity_rps;
+  rig.plant.distance_m[0] = 2.0;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_FALSE(rig.state.sensors[0].detected);
+  EXPECT_LT(rig.state.sensors[0].velocity_rps, near_signal);
+  EXPECT_GT(rig.state.sensors[0].velocity_rps, 0.0);
+}
+
+// REQ-DEV-37
+TEST(SimPlant, RefusesACanRangeBoundTwice) {
+  PlantRig rig;
+  rig.backend.SetWorldRanges({{"coral_back", "a"}, {"coral_back", "b"}});
+  EXPECT_FALSE(rig.Configure(CanRangeConfig()));
+  const auto error = rig.backend.last_config_error();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->device_name, "coral_back");
+  EXPECT_NE(error->message.find("[sensors.coral_back] sim_sensor"),
+            std::string::npos)
+      << error->message;
+}
+
 // REQ-DEV-37: Large period_us / small step_us cannot wrap PlantMaxSteps to 0 or
 // negative int, and extreme sample_time_us jumps advance cleanly without signed
 // overflow.

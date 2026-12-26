@@ -609,6 +609,9 @@ bool MujocoPlant::Bind(std::span<const hardware::sim::PlantMotor> motors,
                           "' has no finite positive cutoff; it reads closed "
                           "while it sees a surface nearer than its cutoff");
       }
+    } else if (input.ranging) {
+      return refuse(device, "bind_world_input",
+                    "sensor '" + sensor + "' is not a rangefinder");
     } else if (m->sensor_type[id] != mjSENS_TOUCH) {
       return refuse(device, "bind_world_input",
                     "sensor '" + sensor +

@@ -152,6 +152,15 @@ struct MotorConfig {
   bool operator==(const MotorConfig&) const = default;
 };
 
+// A device bound to a sensor of the MuJoCo model (`[simulation.mujoco]`): a
+// digital input reads `closed_reads` while that sensor detects, a CANrange
+// measures its distance. Not on the config wire and equal whatever its value.
+struct LocalWorldSensor {
+  std::string sensor;  // Empty: not bound to the model.
+  bool closed_reads{false};
+  bool operator==(const LocalWorldSensor&) const { return true; }
+};
+
 struct SensorConfig {
   uint16_t id{};
   ConfigString name;
@@ -172,6 +181,8 @@ struct SensorConfig {
   double fov_center_y_deg{0.0};
   double fov_range_x_deg{27.0};
   double fov_range_y_deg{27.0};
+  // The model rangefinder a CANrange reads; closed_reads is unused.
+  LocalWorldSensor sim_sensor{};
   bool operator==(const SensorConfig&) const = default;
 };
 
@@ -186,15 +197,6 @@ struct LocalHomeSwitch {
   bool closed_above{false};
   bool closed_reads{false};
   bool operator==(const LocalHomeSwitch&) const { return true; }
-};
-
-// A digital input bound to a sensor of the MuJoCo model
-// (`[simulation.mujoco]`): it reads `closed_reads` while that sensor detects.
-// Like LocalHomeSwitch, not on the config wire and equal whatever its value.
-struct LocalWorldSensor {
-  std::string sensor;  // Empty: not bound to the model.
-  bool closed_reads{false};
-  bool operator==(const LocalWorldSensor&) const { return true; }
 };
 
 struct DigitalInputConfig {

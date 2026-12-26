@@ -147,7 +147,11 @@ class FakePlant final : public sim::ExternalPlant {
           std::find(binds.begin(), binds.end(), motors[i].name) != binds.end();
     }
     sensors.clear();
-    for (const auto& input : inputs) sensors.emplace_back(input.sensor);
+    ranging.clear();
+    for (const auto& input : inputs) {
+      sensors.emplace_back(input.sensor);
+      ranging.push_back(input.ranging);
+    }
     return true;
   }
   bool Step(int steps, std::span<const sim::PlantDrive> drives) override {
@@ -177,6 +181,10 @@ class FakePlant final : public sim::ExternalPlant {
     CountCall();
     return closed[input];
   }
+  std::optional<double> input_distance_m(std::size_t input) const override {
+    CountCall();
+    return distance_m[input];
+  }
   std::string_view failure() const override { return "BADQACC at 1.2 s"; }
   void CountCall() const {
     if (failed) ++calls_after_failure;
@@ -196,7 +204,9 @@ class FakePlant final : public sim::ExternalPlant {
   std::array<sim::PlantRotor, kMaxMotors> rotors{};
   std::optional<sim::PlantChassis> chassis_state;
   std::array<bool, 4> closed{};
+  std::array<std::optional<double>, 4> distance_m{};
   std::vector<std::string> sensors;
+  std::vector<bool> ranging;
   // What the last Bind received; the names copied, as a plant must.
   std::vector<sim::PlantMotor> bound_motors;
   std::vector<std::string> bound_names;

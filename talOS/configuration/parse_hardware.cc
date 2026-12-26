@@ -406,6 +406,11 @@ RawDevice ParseSensor(const toml::table& t, const std::string& name) {
     s.fov_center_y_deg = r.Opt("fov_center_y_deg", s.fov_center_y_deg);
     s.fov_range_x_deg = r.Opt("fov_range_x_deg", s.fov_range_x_deg);
     s.fov_range_y_deg = r.Opt("fov_range_y_deg", s.fov_range_y_deg);
+    // Whether the model has this rangefinder is not checked here, since config
+    // load does not open the model (as ParseDigitalInput).
+    if (r.Has("sim_sensor")) {
+      s.sim_sensor.sensor = r.OptNonEmpty("sim_sensor", "", "sensor");
+    }
   } else {
     throw std::invalid_argument("unknown sensor type '" + type + "' for " +
                                 name);

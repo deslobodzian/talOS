@@ -504,6 +504,12 @@ void MujocoGatewayExtension::Configure(
                       .sensor = input.sim_sensor.sensor,
                       .closed_reads = input.sim_sensor.closed_reads});
   }
+  std::vector<hardware::sim::PhysicsSimBackend::WorldRange> ranges;
+  for (const hardware::SensorConfig& sensor : config.hardware.sensors) {
+    if (sensor.sim_sensor.sensor.empty()) continue;
+    ranges.push_back(
+        {.range = sensor.name.str(), .sensor = sensor.sim_sensor.sensor});
+  }
   // World rules, before the plant's first step: manipulators first (so a piece
   // handed off to a shooter inlet is launched in the same step), then the
   // robot's scripted shooters, then the field's game (so a launched piece is
@@ -914,6 +920,7 @@ void MujocoGatewayExtension::Configure(
   // Commit: nothing below throws.
   backend.SetPlant(new_plant.get());
   backend.SetWorldInputs(std::move(inputs));
+  backend.SetWorldRanges(std::move(ranges));
   rules_ = std::move(new_rules);
   game_ = std::move(new_game);
   manipulators_ = new_manipulators;

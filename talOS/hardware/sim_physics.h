@@ -28,16 +28,8 @@ namespace talos::hardware::sim {
 // Physics-backed Backend. Implemented out-of-line across sim_physics*.cc.
 class PhysicsSimBackend final : public SimBackendBase {
  public:
-  // A digital input the plant's sensor of that name closes: the input named
-  // `input` reads `closed_reads` while ExternalPlant::input_closed says so,
-  // the opposite otherwise, and ignores SetDigitalInput. Matched by name at
-  // each Configure (a config the bridge pushes included); one whose input
-  // the config does not name is inactive.
-  struct WorldInput {
-    std::string input;
-    std::string sensor;
-    bool closed_reads{false};
-  };
+  using WorldInput = sim::WorldInput;
+  using WorldRange = sim::WorldRange;
 
   // The plant's clock against the Reads' sample times. Each Read adds its
   // interval to a signed remainder and steps the plant the nearest whole
@@ -131,6 +123,9 @@ class PhysicsSimBackend final : public SimBackendBase {
   // Non-owning external plant bound at the next Configure; nullptr detaches.
   void SetPlant(ExternalPlant* plant);
   void SetWorldInputs(std::vector<WorldInput> inputs);
+  // CANranges that measure through the plant's rangefinders; each overrides
+  // SetCanRange for its sensor. Bound at the next Configure.
+  void SetWorldRanges(std::vector<WorldRange> ranges);
   const PlantTime& plant_time() const { return plant_time_; }
   std::optional<ConfigError> last_config_error() const override {
     return config_error_;
@@ -191,6 +186,11 @@ class PhysicsSimBackend final : public SimBackendBase {
     double viscous_damping_nm_per_radps{0.0};
     double static_friction_nm{0.0};
   };
+  // plant_input: its index in the last Bind's inputs, after the world inputs.
+  struct BoundWorldRange {
+    std::size_t sensor;
+    std::size_t plant_input;
+  };
   struct BoundWorldInput {
     std::size_t input;
     bool closed_reads;
@@ -242,6 +242,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   ConfigError MotorRefusal(std::size_t i, std::string message) const;
   std::optional<ConfigError> PlantRefusal() const;
   void SyncFromPlant();
+  void UpdateWorldRanges();
   void AdvancePlantTime(uint64_t delta_us);
   bool StepPlant(int steps, const std::array<double, kMaxMotors>& raw_volts);
   PlantCurrent PlantCurrentAt(std::size_t i, const PlantDrive& d, double rps,
@@ -387,6 +388,8 @@ class PhysicsSimBackend final : public SimBackendBase {
   std::array<double, kMaxMotors> plant_amperes_{};
   std::vector<WorldInput> world_inputs_;
   std::vector<BoundWorldInput> bound_world_inputs_;
+  std::vector<WorldRange> world_ranges_;
+  std::vector<BoundWorldRange> bound_world_ranges_;
   std::optional<ConfigError> config_error_;
 };
 

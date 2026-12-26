@@ -34,8 +34,11 @@ struct PlantMotor {
   bool inverted{false};                   // MotorConfig::inverted
 };
 struct PlantInput {
-  std::string_view input;   // DigitalInputConfig::name
+  std::string_view input;   // DigitalInputConfig::name or SensorConfig::name
   std::string_view sensor;  // the plant's sensor of that name
+  // The backend reads input_distance_m: the plant refuses a sensor that does
+  // not measure distance.
+  bool ranging{false};
 };
 // Torque at every step of the next Step, at that step's rotor speed w:
 //   clamp(k_t/R * (volts - (back_emf ? k_e*w : 0)), min, max) - b_m*w
@@ -113,6 +116,25 @@ inline void ValidatePlantPerturbations(const PlantPerturbations& p,
   }
 }
 
+// A digital input the plant's sensor of that name closes: the input named
+// `input` reads `closed_reads` while ExternalPlant::input_closed says so,
+// the opposite otherwise, and ignores SetDigitalInput. Matched by name at
+// each Configure (a config the bridge pushes included); one whose input
+// the config does not name is inactive.
+struct WorldInput {
+  std::string input;
+  std::string sensor;
+  bool closed_reads{false};
+};
+
+// A CANrange that measures through the plant's rangefinder of that name
+// (ExternalPlant::input_distance_m) and ignores SetCanRange. Matched by name
+// at each Configure, like WorldInput.
+struct WorldRange {
+  std::string range;
+  std::string sensor;
+};
+
 class ExternalPlant {
  public:
   virtual ~ExternalPlant() = default;
@@ -145,6 +167,12 @@ class ExternalPlant {
   // `input` indexes the last Bind's `inputs`; the reading may describe the
   // world one plant step earlier.
   virtual bool input_closed(std::size_t input) const = 0;
+  // Distance (m) to the surface a `ranging` input sees, as old as
+  // input_closed's reading; nullopt when it sees none within its range. The
+  // default is for plants that refuse ranging inputs.
+  virtual std::optional<double> input_distance_m(std::size_t /*input*/) const {
+    return std::nullopt;
+  }
   virtual std::string_view failure() const = 0;
 };
 

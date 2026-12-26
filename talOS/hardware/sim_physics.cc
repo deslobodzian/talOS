@@ -229,6 +229,7 @@ bool PhysicsSimBackend::Configure(const Config& config) {
   if (plant_ == nullptr) previous_time_.reset();
   owned_.fill(false);
   bound_world_inputs_.clear();
+  bound_world_ranges_.clear();
   digital_inputs_.clear();
   digital_outputs_.clear();
   analog_inputs_.clear();

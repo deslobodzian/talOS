@@ -138,6 +138,7 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   // Reads the world as of the start of the last MuJoCo step (MuJoCo computes
   // sensors before it integrates), one step behind rotor() and chassis().
   bool input_closed(std::size_t input) const override;
+  std::optional<double> input_distance_m(std::size_t input) const override;
   std::string_view failure() const override;
 
   // Bound motor inertias at reference pose: J_act = 1/(moment·M⁻¹·moment)
