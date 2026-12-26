@@ -385,6 +385,9 @@ export function WorldObjectsMesh({
   return group ? <primitive object={group}/> : null;
 }
 
+// Enough that a ball's outline is round with the camera close to the robot.
+const PIECE_RADIAL_SEGMENTS = 48;
+
 // Persistent instanced meshes (spheres + solid cylinders + hollow tubes) for
 // MuJoCo game pieces, allocated once and updated in place without subscribing
 // to React state when `meshRef` is driven by an imperative scene controller.
@@ -410,9 +413,11 @@ export function GamePiecesMesh({
           new THREE.InstancedBufferAttribute(new Float32Array(MAX_PIECES * 3).fill(1), 3);
       return instanced;
     };
-    const spheres = makeInstanced(new THREE.SphereGeometry(1, 16, 12), 'game-pieces-spheres');
-    const cylinders =
-        makeInstanced(new THREE.CylinderGeometry(1, 1, 1, 20), 'game-pieces-cylinders');
+    const spheres = makeInstanced(
+        new THREE.SphereGeometry(1, PIECE_RADIAL_SEGMENTS, PIECE_RADIAL_SEGMENTS / 2),
+        'game-pieces-spheres');
+    const cylinders = makeInstanced(
+        new THREE.CylinderGeometry(1, 1, 1, PIECE_RADIAL_SEGMENTS), 'game-pieces-cylinders');
     const tubes = makeInstanced(buildHollowTubeGeometry(), 'game-pieces-tubes');
     const root = new THREE.Group();
     root.name = 'game-pieces';
