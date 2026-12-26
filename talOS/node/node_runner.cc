@@ -28,6 +28,7 @@
 #include "talOS/events/log/log_writer.h"
 #include "talOS/events/realtime_event_loop.h"
 #include "talOS/events/replay_event_loop.h"
+#include "talOS/events/session_manifest.h"
 #include "talOS/events/simulated_event_loop.h"
 #include "talOS/introspection/describe.h"
 #include "talOS/introspection/names.h"
@@ -287,6 +288,28 @@ class OfflinePort final : public LoopPortFor<Loop> {
   }
 };
 
+// A node that reads its simulation flag diverges, or aborts, far from the cause
+// when replayed with the other one: say so first. Only a warning, because a
+// node that never reads it replays exactly either way.
+void WarnOfOtherSimulationFlag(const Flags& flags,
+                               const std::filesystem::path& session) {
+  std::optional<bool> recorded;
+  if (const auto text = event::session_manifest::ReadText(session)) {
+    try {
+      recorded = event::session_manifest::Parse(*text).simulation;
+    } catch (const event::session_manifest::ManifestError&) {
+      return;
+    }
+  }
+  if (!recorded || *recorded == flags.simulation) return;
+  std::fprintf(stderr, "warning: %s\n",
+               *recorded
+                   ? "the session was recorded with --sim and this replay is "
+                     "without it; if it diverges or aborts, add --sim"
+                   : "the session was recorded without --sim and this replay "
+                     "is with it; if it diverges or aborts, drop --sim");
+}
+
 // --replay-inputs: this node, on a simulated loop on the recorded clock, fed
 // every message the session logged on a topic it watches at its recorded
 // time (talOS/events/input_replay.h). Its path must be a session directory
@@ -330,6 +353,7 @@ int RunOnRecordedInputs(const char* node_name, const Flags& flags,
     throw std::invalid_argument("--replay-inputs " + flags.replay_inputs +
                                 " is not a session directory");
   }
+  WarnOfOtherSimulationFlag(flags, flags.replay_inputs);
   using Loop = event::SimulatedEventLoop<event::log::LogWriter>;
   const event::InputReplayOptions replay_options{.allow_capped =
                                                      flags.allow_capped_replay};
@@ -531,6 +555,8 @@ int RunMain(int argc, char** argv, const char* node_name,
       return 0;
     }
     if (!flags.replay_path.empty()) {
+      WarnOfOtherSimulationFlag(
+          flags, std::filesystem::path{flags.replay_path}.parent_path());
       event::log::LogReader reader{flags.replay_path};
       event::ReplayEventLoop<> loop{reader};
       const Hosted hosted =
