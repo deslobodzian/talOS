@@ -493,7 +493,11 @@ void Gateway::PollResets() {
 // an absolute frame from a rezero one, and their position can step legitimately
 // when the TalonFX's remote sensor frames resume.
 void Gateway::FindPositionJumps(std::vector<uint16_t>& reset_ids) {
-  if (!backend_.PositionsArePhysical()) return;
+  if (!backend_.PositionsArePhysical()) {
+    // What moved without turning is no reference for the next step either.
+    for (auto& reference : position_reference_) reference.valid = false;
+    return;
+  }
   const uint64_t now = tick_us_;
   for (std::size_t i = 0; i < config_.motors.size(); ++i) {
     const auto& m = config_.motors[i];

@@ -72,6 +72,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   bool Configure(const Config& config) override;
   bool Apply(std::span<const MotorRequest> commands) override;
   bool Read(State& state) override;
+  bool PositionsArePhysical() const override { return restart_reads_ == 0; }
   void Neutral() override;
   bool ApplyMotorTuning(const MotorTuningRequest& request,
                         MotorTuningAck& out_ack) override;
@@ -102,7 +103,8 @@ class PhysicsSimBackend final : public SimBackendBase {
   // Teleports the simulated chassis (external plant or analytic) to
   // (x_m, y_m, yaw_rad) with zero velocity (sim-only staging, REQ-DEV-05).
   bool TeleportChassis(double x_m, double y_m, double yaw_rad);
-
+  // The same, putting the plant's world back too (ExternalPlant::RestartMatch).
+  bool RestartMatch(double x_m, double y_m, double yaw_rad);
   // Explicit reported-gyro overrides (rot/s); does not move physical truth_.
   void SetChassisYawRate(double yaw_rate_rps);
   void SetGyro(double yaw_rot, double yaw_rate_rps);
@@ -132,6 +134,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   }
 
  private:
+  bool MoveChassis(double x_m, double y_m, double yaw_rad, bool restart_match);
   struct Profile {
     double profile_pos_rot{};
     double profile_vel_rps{};
@@ -320,6 +323,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   std::array<double, kMaxMotors> frame_origin_rot_{};
   std::array<Profile, kMaxMotors> profiles_{};
   std::vector<Module> modules_;
+  int restart_reads_{0};  // 2 at a RestartMatch; the next Read's jump is its
   bool gyro_override_{false};
   bool gyro_attitude_override_{false};
   bool brownout_{false};

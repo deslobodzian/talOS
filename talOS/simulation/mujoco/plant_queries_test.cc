@@ -945,5 +945,94 @@ TEST(MujocoPlant, TeleportChassisResetsPoseAndVelocityCleanlyOnBothBackends) {
   EXPECT_NEAR(analytic.truth().y_m, 4.25, 1e-6);
 }
 
+// REQ-DEV-05: RestartMatch puts the world back to its start with the robot at
+// the pose asked for, without the wheel encoders or the gyro jumping.
+TEST(MujocoPlant, RestartMatchPutsTheWorldBackWithTheRobotAtThePose) {
+  constexpr double kStartXM = 2.0;
+  constexpr double kStartYM = 2.0;
+  constexpr double kBallXM = 5.0;
+  constexpr double kTargetXM = 9.0;
+  constexpr double kTargetYM = 4.0;
+  constexpr double kTargetYawRad = -2.0;
+  constexpr double kDriveV = 6.0;
+  constexpr uint64_t kPeriodUs = 5000;
+  constexpr uint64_t kDriveTicks = 40;
+  constexpr double kExactM = 1e-9;
+
+  hardware::Config cfg{};
+  cfg.period_us = kPeriodUs;
+  uint16_t next_id = 1;
+  for (const PlantMotor& m : SwerveTestMotors()) {
+    hardware::MotorConfig mc{};
+    mc.id = next_id++;
+    mc.name = m.name;
+    mc.sensor_to_mechanism_ratio = m.gear;
+    cfg.motors.push_back(mc);
+  }
+  hardware::SensorConfig gyro{};
+  gyro.id = next_id++;
+  gyro.name = "imu";
+  gyro.kind = hardware::SensorKind::kPigeon2;
+  cfg.sensors.push_back(gyro);
+  auto plant = Make("restart_match", SwerveTestRobotXml(),
+                    hardware::sim::PhysicsSimBackend::PlantMotors(cfg),
+                    PlantModel{.start_x_m = kStartXM, .start_y_m = kStartYM},
+                    R"(<mujoco><worldbody>
+             <geom name="floor" type="plane" size="0 0 1"/>
+             <body name="ball" pos="5 0 0.1"><freejoint/>
+               <geom type="sphere" size="0.1" mass="0.2"/></body>
+           </worldbody></mujoco>)");
+  hardware::sim::PhysicsSimBackend backend(
+      {.start_x_m = kStartXM, .start_y_m = kStartYM});
+  backend.SetPlant(plant.get());
+  ASSERT_TRUE(backend.Configure(cfg));
+
+  std::vector<hardware::MotorRequest> drive(cfg.motors.size());
+  for (std::size_t i = 0; i < drive.size(); ++i) {
+    drive[i].id = cfg.motors[i].id;
+    if (cfg.motors[i].name.view().ends_with("_drive")) {
+      drive[i].mode = hardware::Mode::kVoltage;
+      drive[i].demand = kDriveV;
+    }
+  }
+  ASSERT_TRUE(backend.Apply(drive));
+  hardware::State state{};
+  uint64_t tick = 0;
+  while (tick < kDriveTicks) {
+    state.sample_time_us = ++tick * kPeriodUs;
+    ASSERT_TRUE(backend.Read(state));
+  }
+  ASSERT_GT(backend.truth().x_m, kStartXM);
+  mjModel const* m = plant->model();
+  const int ball_qpos =
+      m->jnt_qposadr[m->body_jntadr[mj_name2id(m, mjOBJ_BODY, "ball")]];
+  // A piece the last run knocked away.
+  const_cast<mjData*>(plant->data())->qpos[ball_qpos] = kBallXM + 1.0;
+  const hardware::State before = state;
+
+  backend.Neutral();
+  EXPECT_FALSE(backend.RestartMatch(std::numeric_limits<double>::quiet_NaN(),
+                                    kTargetYM, kTargetYawRad));
+  EXPECT_GT(plant->data()->qpos[ball_qpos], kBallXM);
+  ASSERT_TRUE(backend.RestartMatch(kTargetXM, kTargetYM, kTargetYawRad));
+  EXPECT_DOUBLE_EQ(plant->data()->qpos[ball_qpos], kBallXM);
+  EXPECT_NEAR(backend.truth().x_m, kTargetXM, kExactM);
+  EXPECT_NEAR(backend.truth().y_m, kTargetYM, kExactM);
+  EXPECT_NEAR(backend.truth().yaw_rad, kTargetYawRad, kExactM);
+  EXPECT_NEAR(backend.truth().vx_mps, 0.0, kExactM);
+
+  constexpr double kEncoderToleranceRot = 1e-3;
+  state.sample_time_us = ++tick * kPeriodUs;
+  ASSERT_TRUE(backend.Read(state));
+  for (std::size_t i = 0; i < cfg.motors.size(); ++i) {
+    EXPECT_NEAR(state.motors[i].position_rot, before.motors[i].position_rot,
+                kEncoderToleranceRot)
+        << cfg.motors[i].name.view();
+  }
+  EXPECT_NEAR(state.sensors[0].position_rot, before.sensors[0].position_rot,
+              kEncoderToleranceRot);
+  EXPECT_TRUE(plant->failure().empty()) << plant->failure();
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

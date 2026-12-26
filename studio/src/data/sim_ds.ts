@@ -8,6 +8,7 @@ import {
   isRecord,
   parseGlbCapabilityPath
 } from './disabled_writes';
+import {fetchJsonResult} from './http';
 import type {DriverStationMode} from './types';
 
 export const SIM_DS_HEARTBEAT_MS = 16;
@@ -446,4 +447,33 @@ export function describeRequestedVsActual(
       'bad' :
       mismatch ? 'warn' : 'good';
   return {requestedLabel, actualLabel, mismatch, tone};
+}
+
+// --- Disabling the simulated robot from another panel -----------------------
+
+// The Sim DS panel resends its own mode at 60 Hz, so a disable sent past it
+// would be overruled at once: while mounted, it does the disabling itself.
+type SimDisableHandler = () => Promise<void>;
+let simDisableHandler: SimDisableHandler|null = null;
+
+export function registerSimDisableHandler(handler: SimDisableHandler): () => void {
+  simDisableHandler = handler;
+  return () => {
+    if (simDisableHandler === handler) simDisableHandler = null;
+  };
+}
+
+// Disables the simulated robot, keeping `alliance`.
+export async function requestSimDisable(
+    bridgeHttpUrl: string,
+    alliance: SimDsAlliance,
+    fetchFn: typeof fetch = globalThis.fetch): Promise<void> {
+  if (simDisableHandler) {
+    await simDisableHandler();
+    return;
+  }
+  await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {
+    jsonBody: buildSimDsPayload({mode: 'disabled', enabled: false, alliance, station: 1}),
+    fetchFn
+  });
 }

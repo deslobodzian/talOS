@@ -84,6 +84,7 @@ void PhysicsSimBackend::UpdateWorldRanges() {
 // every motor and CAN sensor sample is as old as the plant lags the sample
 // time; after the plant failed, every one reads invalid and Read returns false.
 bool PhysicsSimBackend::Read(State& state) {
+  if (restart_reads_ > 0) --restart_reads_;
   ReadSimulatedCanBus(state.health, can_bus_count_);
   uint64_t delta_us = 0;
   if (previous_time_ && state.sample_time_us > *previous_time_) {

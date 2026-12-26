@@ -471,11 +471,11 @@ int Run(int argc, char** argv,
             (driver_station.fms.flags & ds::kEStop) == 0 &&
             !virtual_ds.estop_latched();
         if (ds_disabled_safe) {
-          const bool teleported =
+          const bool restarted =
               !args.physics ||
-              physics_backend.TeleportChassis(reset_pose->x_m, reset_pose->y_m,
-                                              reset_pose->yaw_rad);
-          if (teleported) {
+              physics_backend.RestartMatch(reset_pose->x_m, reset_pose->y_m,
+                                           reset_pose->yaw_rad);
+          if (restarted) {
             sim_match_number =
                 sim_match_number == std::numeric_limits<uint16_t>::max()
                     ? uint16_t{1}

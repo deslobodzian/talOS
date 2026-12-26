@@ -22,6 +22,7 @@ import {
   nextVirtualPov,
   parseSimCapabilities,
   parseSimDsStatus,
+  registerSimDisableHandler,
   SIM_DS_HEARTBEAT_MS,
   SIM_DS_POV_NEUTRAL,
   SIM_DS_STATUS_POLL_MS,
@@ -619,6 +620,18 @@ function SimDsPanel() {
     setControl(next);
     void sendPayload(next, {...extra, force: true});
   };
+
+  // "Reset Sim" in the Auto panel stops the robot first.
+  useEffect(() => {
+    if (!simDsEnabled) return;
+    return registerSimDisableHandler(async () => {
+      const next: ControlState =
+          {...controlRef.current, controlling: true, mode: 'disabled', enabled: false};
+      controlRef.current = next;
+      setControl(next);
+      await sendPayload(next, {force: true});
+    });
+  }, [simDsEnabled, sendPayload]);
 
   const handleSelectMode = (mode: SimDsMode) => {
     updateAndSend(prev => ({

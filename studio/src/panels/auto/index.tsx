@@ -197,7 +197,8 @@ function AutoPanel({config, setConfig}: PanelProps<AutoConfig>) {
 
   const handleStageAtStartPose = () => {
     if (!selectedRoutine) return;
-    void overlayActions.stageAtStartPose(selectedRoutine, alliance, manifest?.field ?? null);
+    void overlayActions.stageAtStartPose(
+        selectedRoutine, alliance, manifest?.field ?? null, /*disableFirst=*/!canStageNow);
   };
 
   const handleSeedPoseOnly = () => {

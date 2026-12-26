@@ -20,10 +20,14 @@ import {
 } from './disabled_writes';
 import {fetchJsonResult} from './http';
 import type {FieldSize} from './manifest';
+import {requestSimDisable} from './sim_ds';
 
 export const AUTO_OVERLAY_POLL_INTERVAL_MS = 500;
 export const RESET_IDLE_POLL_INTERVAL_MS = 25;
 export const RESET_IDLE_MAX_ATTEMPTS = 8;
+// How long the bridge may take to see that the robot has been disabled.
+export const SIM_DISABLE_POLL_INTERVAL_MS = 50;
+export const SIM_DISABLE_MAX_ATTEMPTS = 40;
 export const DEFAULT_FIELD_LENGTH_M = 16.0;
 export const DEFAULT_FIELD_WIDTH_M = 8.0;
 export const DEFAULT_START_POSE_TOLERANCE_M = 0.5;
@@ -151,7 +155,8 @@ export interface AutoOverlayActions {
   stageAtStartPose: (
       routine: EnrichedAutoRoutine,
       alliance: string|null|undefined,
-      fallbackField?: FieldSize|null) => Promise<boolean>;
+      fallbackField?: FieldSize|null,
+      disableFirst?: boolean) => Promise<boolean>;
   selectAndMaybeStage: (
       routineIndex: number,
       options: {
@@ -562,8 +567,8 @@ export class AutoOverlayStore {
     this.actions = {
       refresh: () => this.refresh(),
       selectRoutine: (idx, seedPose = false) => this.selectRoutine(idx, seedPose),
-      stageAtStartPose: (routine, alliance, fallbackField) =>
-          this.stageAtStartPose(routine, alliance, fallbackField),
+      stageAtStartPose: (routine, alliance, fallbackField, disableFirst) =>
+          this.stageAtStartPose(routine, alliance, fallbackField, disableFirst),
       selectAndMaybeStage: (idx, options) => this.selectAndMaybeStage(idx, options),
       clearFeedback: () => this.clearFeedback()
     };
@@ -747,13 +752,14 @@ export class AutoOverlayStore {
     return false;
   }
 
-  // Teleports the simulated chassis via POST /api/sim/reset_pose to the
-  // alliance-flipped start pose, then calls POST /api/auto/select with
+  // Starts a new simulated match via POST /api/sim/reset_pose, with the robot at
+  // the alliance-flipped start pose and every game piece back in place, then calls POST /api/auto/select with
   // seed_pose: true so both MuJoCo and the pose estimator lock onto the mark.
   async stageAtStartPose(
       routine: EnrichedAutoRoutine,
       alliance: string|null|undefined,
-      fallbackField?: FieldSize|null): Promise<boolean> {
+      fallbackField?: FieldSize|null,
+      disableFirst = false): Promise<boolean> {
     if (!this.snapshot.resetPoseAvailable) {
       this.setError('Sim staging is unavailable on this connection');
       return false;
@@ -787,10 +793,21 @@ export class AutoOverlayStore {
       y_m: targetPose.y_m,
       yaw_rad: targetPose.yaw_rad
     };
-    const resetRes = await fetchJsonResult(`${this.bridgeHttpUrl}/api/sim/reset_pose`, {
+    const postReset = () => fetchJsonResult(`${this.bridgeHttpUrl}/api/sim/reset_pose`, {
       jsonBody: resetPayload,
       fetchFn: this.fetchFn
     });
+    if (disableFirst) {
+      await requestSimDisable(
+          this.bridgeHttpUrl, isRedAlliance(alliance) ? 'red' : 'blue', this.fetchFn);
+    }
+    let resetRes = await postReset();
+    // The bridge refuses (409) until telemetry shows the robot disabled.
+    for (let attempt = 1; disableFirst && !resetRes.ok && resetRes.status === 409 &&
+             attempt < SIM_DISABLE_MAX_ATTEMPTS; attempt++) {
+      await this.sleepFn(SIM_DISABLE_POLL_INTERVAL_MS);
+      resetRes = await postReset();
+    }
 
     if (!resetRes.ok) {
       if (resetRes.networkError) {
@@ -799,7 +816,7 @@ export class AutoOverlayStore {
       }
       const {error: errText} = parseWriteErrorPayload(resetRes.body);
       const fallbackMsg = resetRes.status === 409 ?
-          'Disable robot (and clear E-stop) before staging start pose' :
+          'Disable the robot (and clear E-stop) before resetting the sim' :
           resetRes.status === 405 ?
           'Sim staging is only available in --sim mode' :
           `Sim reset pose failed (HTTP ${resetRes.status})`;
@@ -819,7 +836,7 @@ export class AutoOverlayStore {
         offline: false,
         stagingBusy: false,
         feedbackError: '',
-        feedbackNote: `Staged sim chassis for ${routine.name} (#${resetOk.reset_nonce})`
+        feedbackNote: `Sim reset for ${routine.name} (#${resetOk.reset_nonce})`
       });
       void this.refresh();
       return true;
@@ -860,7 +877,7 @@ export class AutoOverlayStore {
         stagingBusy: false,
         selectedIndex: ack ? ack.requested_index : routine.index,
         feedbackError: '',
-        feedbackNote: `Staged & seeded ${routine.name} (#${resetOk.reset_nonce})`,
+        feedbackNote: `Sim reset for ${routine.name} (#${resetOk.reset_nonce})`,
         data: ack ? {
           ...current,
           disabled_gate: ack.disabled_gate,

@@ -135,6 +135,10 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
   hardware::sim::PlantRotor rotor(std::size_t motor) const override;
   std::optional<hardware::sim::PlantChassis> chassis() const override;
   bool TeleportChassis(double x_m, double y_m, double yaw_rad) override;
+  // Reset() with the robot at (x_m, y_m, yaw_rad), so that a rule which places
+  // pieces in the robot finds it there. The wheels keep their angles: a jump in
+  // them would read as driven distance.
+  bool RestartMatch(double x_m, double y_m, double yaw_rad) override;
   // Reads the world as of the start of the last MuJoCo step (MuJoCo computes
   // sensors before it integrates), one step behind rotor() and chassis().
   bool input_closed(std::size_t input) const override;
@@ -265,6 +269,22 @@ class MujocoPlant final : public hardware::sim::ExternalPlant {
     double radius_m{0.0};
     std::array<double, 3> mount_pos_m{};  // wheel center in root_body_ frame
   };
+
+  struct ChassisPose {
+    double x_m{};
+    double y_m{};
+    double yaw_rad{};
+  };
+  bool HasFreeRootJoint() const;
+  // Sets the free root joint to `pose` at its compiled resting height.
+  void PlaceRoot(const ChassisPose& pose);
+  struct WheelAngles {
+    std::array<double, kMaxWheelModules> steer_rad{};
+    std::array<double, kMaxWheelModules> drive_rad{};
+  };
+  WheelAngles ReadWheelAngles() const;
+  void SetWheelAngles(const WheelAngles& angles);
+  bool ResetTo(uint64_t seed, const std::optional<ChassisPose>& pose);
 
   // Compact precomputed ray-occlusion entries for IsRayClearIgnoringBody
   // (groups 0..2, visible geoms only; built once at MakePlant).

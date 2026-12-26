@@ -177,6 +177,12 @@ class FakePlant final : public sim::ExternalPlant {
     CountCall();
     return chassis_state;
   }
+  bool RestartMatch(double x_m, double y_m, double yaw_rad) override {
+    CountCall();
+    rotors.fill({});
+    chassis_state = {.x_m = x_m, .y_m = y_m, .yaw_rad = yaw_rad};
+    return true;
+  }
   bool input_closed(std::size_t input) const override {
     CountCall();
     return closed[input];

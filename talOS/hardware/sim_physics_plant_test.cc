@@ -1255,5 +1255,35 @@ TEST(SimPlant, Syncs6DofPlantChassisAndDefaults2DLegacyWz) {
   }
 }
 
+// REQ-DEV-05, REQ-SAFE-24: putting the simulated mechanisms back at the start
+// of a match is no device reset, so a mechanism keeps the zero it was given and
+// can move in the next run. The same jump at any other time still is one.
+TEST(SimPlant, RestartMatchIsNoDeviceResetButALaterJumpIs) {
+  constexpr double kExtendedRot = 100.0;
+  constexpr uint64_t kTickUs = 5000;
+  PlantRig rig;
+  rig.plant.binds = {"roller"};
+  rig.plant.chassis_state = sim::PlantChassis{};
+  Gateway gateway{SingleMotorConfig(), rig.backend, 1};
+  uint64_t now_us = 0;
+  const auto resets_after_tick = [&] {
+    gateway.Tick(now_us += kTickUs, false);
+    return gateway.snapshot().counters.device_reset_count;
+  };
+  rig.plant.rotors[0].position_rot = kExtendedRot;
+  ASSERT_EQ(resets_after_tick(), 0u);
+  const double extended_rot = gateway.snapshot().motors[0].position_rot;
+  ASSERT_GT(extended_rot, 0.0);
+
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  EXPECT_EQ(resets_after_tick(), 0u);
+  EXPECT_TRUE(gateway.snapshot().motors[0].valid);
+  EXPECT_EQ(gateway.snapshot().motors[0].position_rot, 0.0);
+  EXPECT_EQ(resets_after_tick(), 0u);
+
+  rig.plant.rotors[0].position_rot = kExtendedRot;
+  EXPECT_EQ(resets_after_tick(), 1u);
+}
+
 }  // namespace
 }  // namespace talos::hardware

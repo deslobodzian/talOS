@@ -275,13 +275,13 @@ test('Auto panel model classifies phases, step progress, and elapsed run duratio
 // lockout, real-robot read-only/writable modes, start-pose verification, and
 // recorded review mode.
 test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, mismatch alert, and steps', () => {
-  // 1. Sim mode (disabled, on mark): Stage at Start Pose enabled, Auto-stage checked,
+  // 1. Sim mode (disabled, on mark): Reset Sim enabled, Auto-stage checked,
   //    ON MARK green readout, and all step kind badges rendered.
   const simHtml = renderToStaticMarkup(<AutoPanelView {...baseViewProps()}/>);
   assert.match(simHtml, /SIM STAGING/);
-  assert.match(simHtml, /Stage at Start Pose/);
-  assert.doesNotMatch(simHtml, /<button[^>]*disabled=""[^>]*>Stage at Start Pose/);
-  assert.match(simHtml, /Auto-stage on routine change/);
+  assert.match(simHtml, /Reset Sim/);
+  assert.doesNotMatch(simHtml, /<button[^>]*disabled=""[^>]*>Reset Sim/);
+  assert.match(simHtml, /Reset on routine change/);
   assert.match(simHtml, /ON MARK/);
   assert.match(simHtml, /0\.05 m/);
   assert.match(simHtml, />DRIVE</);
@@ -289,7 +289,8 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
   assert.match(simHtml, />EVENT</);
   assert.match(simHtml, />WAIT</);
 
-  // 2. Sim mode while enabled: Stage button disabled with explicit tooltip.
+  // 2. Sim mode while enabled: Reset Sim stays available (it disables the robot
+  //    first), while the routine stays locked.
   const enabledHtml = renderToStaticMarkup(
       <AutoPanelView {...baseViewProps({
         dsMode: 'autonomous',
@@ -301,7 +302,9 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
           disabled_gate: makeGate({allowed: false, ds_enabled: true, hw_enabled: true})
         })
       })}/>);
-  assert.match(enabledHtml, /<button[^>]*disabled=""[^>]*title="Disable the robot before staging at start pose"/);
+  assert.match(enabledHtml, /<button[^>]*>Reset Sim</);
+  assert.doesNotMatch(enabledHtml, /<button[^>]*disabled=""[^>]*>Reset Sim/);
+  assert.match(enabledHtml, /<select[^>]*disabled=""/);
   assert.match(enabledHtml, /status-completed/);
   assert.match(enabledHtml, /status-active/);
 
@@ -309,7 +312,7 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
   //    offers Seed Estimator Pose button instead.
   const realWritableHtml = renderToStaticMarkup(
       <AutoPanelView {...baseViewProps({resetPoseAvailable: false})}/>);
-  assert.doesNotMatch(realWritableHtml, /SIM STAGING|Stage at Start Pose|Auto-stage on routine change/);
+  assert.doesNotMatch(realWritableHtml, /SIM STAGING|Reset Sim|Reset on routine change/);
   assert.match(realWritableHtml, /Seed Estimator Pose/);
 
   // 4. Real robot read-only (writes_enabled = false, resetPoseAvailable = false):
@@ -320,7 +323,7 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
         data: makeAutoResponse({writes_enabled: false, disabled_gate: makeGate({allowed: false})})
       })}/>);
   assert.match(realReadOnlyHtml, /READ-ONLY/);
-  assert.doesNotMatch(realReadOnlyHtml, /SIM STAGING|Stage at Start Pose|Seed Estimator Pose|Previous routine/);
+  assert.doesNotMatch(realReadOnlyHtml, /SIM STAGING|Reset Sim|Seed Estimator Pose|Previous routine/);
 
   // 5. Start-pose mismatch alert + out-of-tolerance readout.
   const mismatchHtml = renderToStaticMarkup(
@@ -352,7 +355,7 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
   assert.match(heldRealHtml, /LOCKED — LAST RUN/);
   assert.match(heldRealHtml, /<select[^>]*disabled=""/);
   assert.match(heldRealHtml, /<button[^>]*disabled=""[^>]*>Seed Estimator Pose/);
-  assert.doesNotMatch(heldRealHtml, /SIM STAGING|Stage at Start Pose/);
+  assert.doesNotMatch(heldRealHtml, /SIM STAGING|Reset Sim/);
 
   // 6. Recorded mode renders cleanly with RECORDED pill and zero live controls.
   const recordedHtml = renderToStaticMarkup(
@@ -367,7 +370,7 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
       })}/>);
   assert.match(recordedHtml, /RECORDED/);
   assert.match(recordedHtml, /center_score/);
-  assert.doesNotMatch(recordedHtml, /SIM STAGING|Stage at Start Pose/);
+  assert.doesNotMatch(recordedHtml, /SIM STAGING|Reset Sim/);
 });
 
 // REQ-DEV-05, REQ-SAFE-49: sim re-staging remains unlocked during HOLD/ABORTED/
@@ -416,10 +419,10 @@ test('AutoPanelView and AutoPanel allow sim re-staging during held runs while pr
     assert.match(realHeldHtml, /<button[^>]*disabled=""[^>]*aria-label="Previous routine"/);
     assert.match(realHeldHtml, /<button[^>]*disabled=""[^>]*aria-label="Next routine"/);
     assert.match(realHeldHtml, /<button[^>]*disabled=""[^>]*>Seed Estimator Pose/);
-    assert.doesNotMatch(realHeldHtml, /SIM STAGING|Stage at Start Pose/);
+    assert.doesNotMatch(realHeldHtml, /SIM STAGING|Reset Sim/);
 
     // 2. Sim (resetPoseAvailable = true) + disabled + autoStage = true:
-    //    Reset & Stage at Start Pose AND routine dropdown are ENABLED.
+    //    Reset Sim AND routine dropdown are ENABLED.
     const simAutoStageHtml = renderToStaticMarkup(
         <AutoPanelView {...baseViewProps({
           resetPoseAvailable: true,
@@ -428,11 +431,11 @@ test('AutoPanelView and AutoPanel allow sim re-staging during held runs while pr
           data: heldData
         })}/>);
     assert.doesNotMatch(simAutoStageHtml, /Start-Pose Check/);
-    assert.match(simAutoStageHtml, /HELD — STAGE TO RESET/);
-    assert.match(simAutoStageHtml, /Reset &amp; Stage at Start Pose/);
+    assert.match(simAutoStageHtml, /HELD — RESET SIM/);
+    assert.match(simAutoStageHtml, /Reset Sim/);
     assert.doesNotMatch(
         simAutoStageHtml,
-        /<button[^>]*disabled=""[^>]*>Reset &amp; Stage at Start Pose/);
+        /<button[^>]*disabled=""[^>]*>Reset Sim/);
     assert.doesNotMatch(simAutoStageHtml, /<select[^>]*disabled=""/);
     assert.doesNotMatch(
         simAutoStageHtml,
@@ -441,7 +444,7 @@ test('AutoPanelView and AutoPanel allow sim re-staging during held runs while pr
     assert.match(simAutoStageHtml, /<option value="2" disabled="">do_nothing<\/option>/);
 
     // 3. Sim (resetPoseAvailable = true) + disabled + autoStage = false:
-    //    Reset & Stage at Start Pose stays ENABLED, while routine dropdown stays LOCKED.
+    //    Reset Sim stays ENABLED, while routine dropdown stays LOCKED.
     const simManualStageHtml = renderToStaticMarkup(
         <AutoPanelView {...baseViewProps({
           resetPoseAvailable: true,
@@ -450,10 +453,10 @@ test('AutoPanelView and AutoPanel allow sim re-staging during held runs while pr
           data: heldData
         })}/>);
     assert.match(simManualStageHtml, /LOCKED — LAST RUN/);
-    assert.match(simManualStageHtml, /Reset &amp; Stage at Start Pose/);
+    assert.match(simManualStageHtml, /Reset Sim/);
     assert.doesNotMatch(
         simManualStageHtml,
-        /<button[^>]*disabled=""[^>]*>Reset &amp; Stage at Start Pose/);
+        /<button[^>]*disabled=""[^>]*>Reset Sim/);
     assert.match(simManualStageHtml, /<select[^>]*disabled=""/);
     assert.match(
         simManualStageHtml,
@@ -488,8 +491,8 @@ test('AutoPanelView and AutoPanel allow sim re-staging during held runs while pr
         phase: 'HOLD',
         data: makeAutoResponse({phase: 'HOLD', routines: twoStageableRoutines})
       })}/>);
-  assert.match(estopHeldHtml, /Clear E-stop before staging at start pose/);
-  assert.match(estopHeldHtml, /<button[^>]*disabled=""[^>]*>Stage at Start Pose/);
+  assert.match(estopHeldHtml, /Clear E-stop before resetting the sim/);
+  assert.match(estopHeldHtml, /<button[^>]*disabled=""[^>]*>Reset Sim/);
   assert.match(estopHeldHtml, /<select[^>]*disabled=""/);
 
   // 6. Full AutoPanel integration inside StudioProvider confirms wiring from store -> view.
@@ -533,8 +536,8 @@ test('AutoPanelView and AutoPanel allow sim re-staging during held runs while pr
         <StudioProvider studio={studio}>
           <autoPanel.component config={{autoStage: true}} setConfig={() => {}} instanceId="a-sim"/>
         </StudioProvider>);
-    assert.match(panelSimHtml, /Reset &amp; Stage at Start Pose/);
-    assert.doesNotMatch(panelSimHtml, /<button[^>]*disabled=""[^>]*>Reset &amp; Stage at Start Pose/);
+    assert.match(panelSimHtml, /Reset Sim/);
+    assert.doesNotMatch(panelSimHtml, /<button[^>]*disabled=""[^>]*>Reset Sim/);
     assert.doesNotMatch(panelSimHtml, /<select[^>]*disabled=""/);
   } finally {
     resetAutoOverlayStoresForTest();

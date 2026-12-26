@@ -475,6 +475,15 @@ void PhysicsSimBackend::RestartController() {
 
 bool PhysicsSimBackend::TeleportChassis(double x_m, double y_m,
                                         double yaw_rad) {
+  return MoveChassis(x_m, y_m, yaw_rad, /*restart_match=*/false);
+}
+
+bool PhysicsSimBackend::RestartMatch(double x_m, double y_m, double yaw_rad) {
+  return MoveChassis(x_m, y_m, yaw_rad, /*restart_match=*/true);
+}
+
+bool PhysicsSimBackend::MoveChassis(double x_m, double y_m, double yaw_rad,
+                                    bool restart_match) {
   if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(yaw_rad)) {
     return false;
   }
@@ -491,7 +500,10 @@ bool PhysicsSimBackend::TeleportChassis(double x_m, double y_m,
   }
   if (plant_ != nullptr && plant_bound_ && !plant_failed_ &&
       plant_->chassis().has_value()) {
-    if (!plant_->TeleportChassis(x_m, y_m, yaw_rad)) {
+    const bool moved = restart_match
+                           ? plant_->RestartMatch(x_m, y_m, yaw_rad)
+                           : plant_->TeleportChassis(x_m, y_m, yaw_rad);
+    if (!moved) {
       if (const std::string_view err = plant_->failure(); !err.empty()) {
         plant_failed_ = true;
         plant_bound_ = false;
@@ -515,6 +527,9 @@ bool PhysicsSimBackend::TeleportChassis(double x_m, double y_m,
     truth_.roll_rad = 0.0;
     truth_.pitch_rad = 0.0;
   }
+  // The mechanisms jump back in the frames their encoders already have.
+  constexpr int kReadsUntilPhysical = 2;
+  if (restart_match) restart_reads_ = kReadsUntilPhysical;
   // Keep reported Pigeon2 yaw continuous across instantaneous sim staging so a
   // concurrent PoseSeed locks onto the exact target heading regardless of the
   // 5 ms tick alignment, while zeroing angular velocity and refreshing tilt.

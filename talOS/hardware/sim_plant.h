@@ -164,6 +164,12 @@ class ExternalPlant {
                                double /*yaw_rad*/) {
     return false;
   }
+  // Starts a new match in place: the whole world back to its initial state,
+  // game pieces and mechanisms included, with the chassis at (x_m, y_m,
+  // yaw_rad). A plant without a world to put back only moves the chassis.
+  virtual bool RestartMatch(double x_m, double y_m, double yaw_rad) {
+    return TeleportChassis(x_m, y_m, yaw_rad);
+  }
   // `input` indexes the last Bind's `inputs`; the reading may describe the
   // world one plant step earlier.
   virtual bool input_closed(std::size_t input) const = 0;

@@ -667,7 +667,8 @@ void MujocoPlant::AddRules(WorldRules& rules) {
   rules_.push_back(&rules);
 }
 
-bool MujocoPlant::Reset(uint64_t seed) {
+bool MujocoPlant::ResetTo(uint64_t seed,
+                          const std::optional<ChassisPose>& pose) {
   if (in_hook_) {
     Fail("reentrant Reset from a world rule");
     return false;
@@ -686,6 +687,7 @@ bool MujocoPlant::Reset(uint64_t seed) {
   bemf_qfrc_deltas_.clear();
 
   contact_filter_->Reset(*m);
+  const WheelAngles wheel_angles = ReadWheelAngles();
   // Clear stack and thread-lock state in case a prior guarded step longjmp'd
   // mid-call; mj_resetData preserves d->threadpool (zero heap allocations)
   // while skipping pstack reset whenever d->threadpool is non-null.
@@ -697,6 +699,10 @@ bool MujocoPlant::Reset(uint64_t seed) {
   // d->threadpool intact with zero heap allocations.
   if (solver_worker_threads_ > 0 && d->threadpool == 0) {
     mju_threadpool(d, solver_worker_threads_);
+  }
+  if (pose.has_value()) {
+    PlaceRoot(*pose);
+    SetWheelAngles(wheel_angles);
   }
 
   internal::ScopedContactFilter filter_guard(contact_filter_.get(), d);
@@ -758,8 +764,8 @@ bool MujocoPlant::Reset(uint64_t seed) {
     }
   }
   raw_yaw_rad_ = Yaw(At(d->xquat, 4, root_body_));
-  chassis_.yaw_rad =
-      start_yaw_rad_ + std::remainder(raw_yaw_rad_ - start_yaw_rad_, kTwoPi);
+  const double yaw_rad = pose.has_value() ? pose->yaw_rad : start_yaw_rad_;
+  chassis_.yaw_rad = yaw_rad + std::remainder(raw_yaw_rad_ - yaw_rad, kTwoPi);
   Refresh();
   step_kinematics_fresh_ = true;
   for (std::size_t b = 0; b < bound_.size(); ++b) {

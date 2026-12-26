@@ -62,19 +62,22 @@ export interface AutoViewProps {
   onRefresh: () => void;
 }
 
-function simResetDisabledReason(props: AutoViewProps): string|null {
-  if (props.stagingBusy || props.busy) return 'Staging or selection in progress…';
+function robotEnabled(props: AutoViewProps): boolean {
+  return props.dsEnabled === true || Boolean(props.data?.disabled_gate.ds_enabled) ||
+      Boolean(props.data?.disabled_gate.hw_enabled);
+}
+
+// Why "Reset Sim" is unavailable. An enabled robot is no reason: it is disabled
+// first.
+function simResetBlockedReason(props: AutoViewProps): string|null {
+  if (props.stagingBusy || props.busy) return 'Reset or selection in progress…';
   if (props.offline) return 'Bridge HTTP API unreachable';
-  if (props.dsMode === 'estop') return 'Clear E-stop before staging at start pose';
-  if (props.dsEnabled === true || props.data?.disabled_gate.ds_enabled ||
-      props.data?.disabled_gate.hw_enabled) {
-    return 'Disable the robot before staging at start pose';
-  }
+  if (props.dsMode === 'estop') return 'Clear E-stop before resetting the sim';
   return null;
 }
 
 function stageDisabledReason(props: AutoViewProps): string|null {
-  const simReason = simResetDisabledReason(props);
+  const simReason = simResetBlockedReason(props);
   if (simReason !== null) return simReason;
   if (!props.selectedRoutine || props.selectedRoutine.start_pose === null) {
     return 'Selected routine has no configured start pose';
@@ -134,7 +137,7 @@ export function AutoPanelView(props: AutoViewProps) {
   const selected = props.selectedRoutine;
   const writesEnabled = props.data?.writes_enabled ?? false;
   const runHeld = autoRunHoldsSelection(props.data);
-  const simResetReason = simResetDisabledReason(props);
+  const canStageOnSwitch = simResetBlockedReason(props) === null && !robotEnabled(props);
   const stageBlockReason = stageDisabledReason(props);
   const canStage = props.resetPoseAvailable && stageBlockReason === null;
   const stageableCount = routines.filter(r => r.start_pose !== null).length;
@@ -144,15 +147,15 @@ export function AutoPanelView(props: AutoViewProps) {
   // back to IDLE and staging in one click (REQ-DEV-05).
   const canAutoStageHeldRun = Boolean(
       runHeld && props.resetPoseAvailable && props.autoStage &&
-      simResetReason === null && baseGate?.canWrite && stageableCount > 0);
+      canStageOnSwitch && baseGate?.canWrite && stageableCount > 0);
   const gate = autoGate && runHeld && autoGate.kind === 'locked' &&
       autoGate.label === 'LOCKED — LAST RUN' && props.resetPoseAvailable &&
       (canStage || canAutoStageHeldRun) ? {
         ...autoGate,
-        label: canAutoStageHeldRun ? 'HELD — STAGE TO RESET' : autoGate.label,
+        label: canAutoStageHeldRun ? 'HELD — RESET SIM' : autoGate.label,
         detail: canAutoStageHeldRun ?
-            `Last run still held (${props.data?.phase}) — staging or switching routine resets sim to IDLE` :
-            `Last run still held (${props.data?.phase}) — stage at start pose to reset sim to IDLE`
+            `Last run still held (${props.data?.phase}) — Reset Sim or switch routine to run again` :
+            `Last run still held (${props.data?.phase}) — Reset Sim to run again`
       } : autoGate;
 
   const gateAllowsSelect = Boolean(autoGate?.canWrite || canAutoStageHeldRun);
@@ -257,7 +260,7 @@ export function AutoPanelView(props: AutoViewProps) {
               </span>
               <span className="auto-hint">
                 Connect to a robot or simulation bridge to inspect planned trajectories,
-                select routines, and stage in simulation.
+                select routines, and reset the sim.
               </span>
             </div>
           ) : props.loading && !props.data ? (
@@ -347,13 +350,10 @@ export function AutoPanelView(props: AutoViewProps) {
                     type="button"
                     className="auto-btn auto-btn-stage"
                     disabled={!canStage}
-                    title={stageBlockReason ?? (runHeld ?
-                        'Reset held sim run to IDLE, teleport simulated chassis to start pose, and seed pose estimator' :
-                        'Teleport simulated chassis to start pose and seed pose estimator')}
+                    title={stageBlockReason ??
+                        'Start a new match: robot at its start pose, every game piece back in place'}
                     onClick={props.onStageAtStartPose}>
-                  {props.stagingBusy ?
-                      'Staging…' :
-                      (runHeld && canStage ? 'Reset & Stage at Start Pose' : 'Stage at Start Pose')}
+                  {props.stagingBusy ? 'Resetting…' : 'Reset Sim'}
                 </button>
                 <label className="auto-checkbox" htmlFor={autoStageId}>
                   <input
@@ -361,7 +361,7 @@ export function AutoPanelView(props: AutoViewProps) {
                       type="checkbox"
                       checked={props.autoStage}
                       onChange={e => props.onToggleAutoStage(e.currentTarget.checked)}/>
-                  <span>Auto-stage on routine change</span>
+                  <span>Reset on routine change</span>
                 </label>
               </div>
               {stageBlockReason ? (
@@ -371,10 +371,8 @@ export function AutoPanelView(props: AutoViewProps) {
               ) : runHeld && (
                 <div className="auto-hint" role="status">
                   {canAutoStageHeldRun ?
-                      `Last run held (${props.data?.phase}) — staging or switching routine resets sim to IDLE.` :
-                      writesEnabled ?
-                      `Last run held (${props.data?.phase}) — click Reset & Stage at Start Pose (or enable Auto-stage) to reset sim to IDLE.` :
-                      `Last run held (${props.data?.phase}) — click Reset & Stage at Start Pose to reset sim to IDLE.`}
+                      `Last run held (${props.data?.phase}) — Reset Sim or switch routine to run again.` :
+                      `Last run held (${props.data?.phase}) — Reset Sim to run again.`}
                 </div>
               )}
             </div>
