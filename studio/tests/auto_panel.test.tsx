@@ -27,6 +27,7 @@ import {listPanelIds} from '../src/layout/tree';
 import {
   autoPanel,
   AutoPanelView,
+  compactStepLabel,
   type AutoViewProps,
   canStageSimNow,
 } from '../src/panels/auto';
@@ -212,8 +213,16 @@ test('Auto panel is registered, Auto preset is in DEFAULT_PAGES, and config defa
 
   const autoPreset = presetByName('Auto');
   assert.ok(autoPreset);
-  assert.deepEqual(listPanelIds(buildPresetRoot(autoPreset)), ['field', 'sim_ds', 'auto']);
+  assert.deepEqual(listPanelIds(buildPresetRoot(autoPreset)), ['field', 'auto']);
   assert.ok(DEFAULT_PAGES.includes('Auto'), 'Auto preset must be visible in DEFAULT_PAGES');
+});
+
+test('compactStepLabel keeps only the names a step acts on', () => {
+  assert.equal(
+      compactStepLabel('Deadline: Drive to reef_a & Do raise_arm'), 'reef_a + raise_arm');
+  assert.equal(compactStepLabel('Do stow'), 'stow');
+  assert.equal(compactStepLabel('Wait 1.00 s'), 'Wait 1.00 s');
+  assert.equal(compactStepLabel('Follow lap (split 2)'), 'Follow lap (split 2)');
 });
 
 test('Auto panel model classifies phases, step progress, and elapsed run duration', () => {

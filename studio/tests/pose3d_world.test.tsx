@@ -241,11 +241,13 @@ test('Pose3dPanel renders World and IDs & Vel toggles, World tracked HUD pill, a
   const parsedDefaults = parsePose3dConfig({});
   assert.deepEqual(parsedDefaults, pose3dPanel.defaultConfig);
   assert.equal(parsedDefaults.layers.world, true);
-  assert.equal(parsedDefaults.layers.worldMeta, true);
+  // Labels and camera cones start off so they do not cover the robot.
+  assert.equal(parsedDefaults.layers.worldMeta, false);
+  assert.equal(parsedDefaults.layers.vision, false);
 
-  const parsedCustom = parsePose3dConfig({layers: {world: false, worldMeta: false}});
+  const parsedCustom = parsePose3dConfig({layers: {world: false, worldMeta: true}});
   assert.equal(parsedCustom.layers.world, false);
-  assert.equal(parsedCustom.layers.worldMeta, false);
+  assert.equal(parsedCustom.layers.worldMeta, true);
 
   const renderWithSnap = (snap: Snapshot, clock_ns: string) => renderToStaticMarkup(
       createElement(StudioProvider, {

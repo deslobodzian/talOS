@@ -22,6 +22,8 @@ import {
   KEYBOARD_TURN_DECEL_RATE,
   KEYBOARD_TURN_SCALE,
   mapBrowserGamepad,
+  nextVirtualPov,
+  virtualControllerConnected,
   mapDpadToPov,
   parseSimCapabilities,
   parseSimDsStatus,
@@ -70,6 +72,7 @@ function baseViewProps(overrides: Partial<SimDsViewProps> = {}): SimDsViewProps 
     axes: [0, 0, 0, 0, 0, 0],
     buttonsMask: 0,
     virtualButtonsMask: 0,
+    virtualPov: -1,
     lastSequence: 12,
     error: '',
     actual: {mode: 'teleop', enabled: true, alliance: 'Blue'},
@@ -83,9 +86,27 @@ function baseViewProps(overrides: Partial<SimDsViewProps> = {}): SimDsViewProps 
     onToggleKeyboard() {},
     onSelectAxisProfile() {},
     onVirtualButtonChange() {},
+    onVirtualPovChange() {},
     ...overrides
   };
 }
+
+// REQ-DEV-05: every button and D-pad direction can be held from the page.
+test('SimDsPanelView offers all eight buttons and D-pad directions, and shows the held one', () => {
+  const html = renderToStaticMarkup(<SimDsPanelView {...baseViewProps({virtualPov: 180})}/>);
+  for (let n = 1; n <= 8; n++) assert.match(html, new RegExp(`Hold button ${n}"`));
+  for (const deg of [0, 45, 90, 135, 180, 225, 270, 315]) {
+    assert.match(html, new RegExp(
+        `aria-pressed="${deg === 180}" aria-label="Hold D-pad ${deg} degrees"`));
+  }
+  // The controller is plugged in before any pad is held, or the robot never arms it.
+  const idle = {controlling: true, keyboardEnabled: false, gamepadConnected: false};
+  assert.equal(virtualControllerConnected(idle), true);
+  assert.equal(virtualControllerConnected({...idle, controlling: false}), false);
+  assert.equal(nextVirtualPov(-1, 180, true), 180);
+  assert.equal(nextVirtualPov(180, 180, false), -1);
+  assert.equal(nextVirtualPov(90, 180, false), 90, 'a late release keeps the newer pad');
+});
 
 // REQ-DEV-05
 test('computeKeyboardJoystick maps WASD/Arrows, Q/E turn profiles, and buttons 1..8', () => {
@@ -385,7 +406,7 @@ test('postSimDsPayload dispatches POST /api/sim/ds and classifies 200, 503, 405,
 });
 
 // REQ-DEV-05, REQ-SAFE-35
-test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + robot, and SSR states stay honest', () => {
+test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + auto, and SSR states stay honest', () => {
   const registered = panelById('sim_ds');
   assert.ok(registered);
   assert.equal(registered.category, 'Robot');
@@ -394,8 +415,8 @@ test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + robot, and 
 
   const simPreset = presetByName('Sim');
   assert.ok(simPreset);
-  assert.deepEqual(listPanelIds(buildPresetRoot(simPreset)), ['pose3d', 'sim_ds', 'robot']);
-  assert.ok(!DEFAULT_PAGES.includes('Sim'));
+  assert.deepEqual(listPanelIds(buildPresetRoot(simPreset)), ['pose3d', 'sim_ds', 'auto']);
+  assert.ok(DEFAULT_PAGES.includes('Sim'), 'Sim must be a tab on a first launch');
 
   // 1. Disconnected / static studio: zero active DS controls.
   const disconnectedHtml = renderToStaticMarkup(

@@ -2,14 +2,14 @@
 // (`Sim DS`) panel (REQ-DEV-05, REQ-SAFE-35). Decoupled from fetch/timers/DOM
 // globals so unit tests render every operational state deterministically.
 
-import {useId} from 'react';
+import {useId, useState} from 'react';
 
 import {
   describeRequestedVsActual,
   type GamepadAxisProfile,
   SIM_DS_DISPLAY_AXIS_COUNT,
-  SIM_DS_DISPLAY_BUTTON_COUNT,
   SIM_DS_HOLD_BUTTON_COUNT,
+  SIM_DS_POV_DIRECTIONS_DEG,
   type SimDsAlliance,
   type SimDsMode,
   type SimDsStation,
@@ -42,6 +42,7 @@ export interface SimDsViewProps {
   axes: readonly number[];
   buttonsMask: number;
   virtualButtonsMask: number;
+  virtualPov: number;
   lastSequence: number;
   error: string;
   actual: SimDsActualSummary;
@@ -55,6 +56,7 @@ export interface SimDsViewProps {
   onToggleKeyboard: () => void;
   onSelectAxisProfile: (profile: GamepadAxisProfile) => void;
   onVirtualButtonChange: (index: number, pressed: boolean) => void;
+  onVirtualPovChange: (directionDeg: number, pressed: boolean) => void;
 }
 
 const MODES: ReadonlyArray<{id: SimDsMode; label: string}> = [
@@ -98,8 +100,42 @@ function statePill(props: SimDsViewProps): {
   return {label: 'VIRTUAL DS ACTIVE', tone: 'good'};
 }
 
+type InputTab = 'pads'|'sticks';
+
+// A pad that is down only while it is held, by pointer or by Enter. Losing
+// focus releases it, so tabbing away cannot leave a button stuck.
+function HoldPad({label, name, held, pressed, onChange}: {
+  label: string;
+  name: string;
+  held: boolean;
+  pressed: boolean;
+  onChange: (pressed: boolean) => void;
+}) {
+  return (
+    <button
+        type="button"
+        className={`simds-hold-pad${held || pressed ? ' held' : ''}`}
+        aria-pressed={held}
+        aria-label={name}
+        onPointerDown={() => onChange(true)}
+        onPointerUp={() => onChange(false)}
+        onPointerLeave={() => onChange(false)}
+        onPointerCancel={() => onChange(false)}
+        onBlur={() => onChange(false)}
+        onKeyDown={e => {
+          if (e.key === 'Enter') onChange(true);
+        }}
+        onKeyUp={e => {
+          if (e.key === 'Enter') onChange(false);
+        }}>
+      {label}
+    </button>
+  );
+}
+
 export function SimDsPanelView(props: SimDsViewProps) {
   const profileId = useId();
+  const [inputTab, setInputTab] = useState<InputTab>('pads');
   const pill = statePill(props);
   const sync = describeRequestedVsActual(
       props.simDsEnabled && props.controlling,
@@ -118,6 +154,10 @@ export function SimDsPanelView(props: SimDsViewProps) {
   const displayAxes = Array.from(
       {length: SIM_DS_DISPLAY_AXIS_COUNT}, (_, i) => props.axes[i] ?? 0);
   const enableDisabled = props.mode === 'disabled' || props.estop;
+  const inputHint = props.keyboardEnabled ?
+      'WASD drive · Q/E turn · Shift slow · 1–8 buttons · Space stop' :
+      props.gamepadName ? `Gamepad: ${props.gamepadName}` :
+      'No gamepad: connect one and press a button';
 
   return (
     <section className="simds-root" aria-label="Simulation Virtual Driver Station"
@@ -129,29 +169,30 @@ export function SimDsPanelView(props: SimDsViewProps) {
             {pill.label}
           </span>
         </div>
-      </div>
-
-      <div className="simds-sync-bar" aria-label="Requested versus actual Driver Station state">
-        <div className="simds-sync-cell">
-          <span className="simds-sync-label">Requested</span>
-          <span className={`simds-sync-value ${sync.tone}`}>{sync.requestedLabel}</span>
-        </div>
-        <div className="simds-sync-cell">
-          <span className="simds-sync-label">Actual (Telemetry)</span>
-          <span className={`simds-sync-value ${sync.mismatch ? 'warn' : ''}`}>
-            {sync.actualLabel}
-          </span>
-        </div>
+        <dl className="simds-sync" aria-label="Requested versus actual Driver Station state">
+          <div>
+            <dt>Requested</dt>
+            <dd className={sync.tone}>{sync.requestedLabel}</dd>
+          </div>
+          <div>
+            <dt>Actual</dt>
+            <dd className={sync.mismatch ? 'warn' : ''}>{sync.actualLabel}</dd>
+          </div>
+        </dl>
+        <span className="simds-seq" title={props.simDsEnabled && props.controlling ?
+            `Sending at 60 Hz${props.overrideJoysticks ? ', sticks live' : ''}` : 'Not sending'}>
+          Seq #{props.lastSequence}
+        </span>
       </div>
 
       {props.simDsEnabled && !props.portReady && !props.offline && (
-        <div className="panel-banner" data-tone="warn" role="status">
+        <div className="panel-banner simds-banner" data-tone="warn" role="status">
           Waiting for sim_gateway virtual DS UDP port…
         </div>
       )}
 
       {props.error && (
-        <div className="panel-banner" data-tone="error" role="alert">
+        <div className="panel-banner simds-banner" data-tone="error" role="alert">
           {props.error}
         </div>
       )}
@@ -179,11 +220,7 @@ export function SimDsPanelView(props: SimDsViewProps) {
         </div>
       ) : (
         <div className="simds-body">
-          <div className="simds-section">
-            <div className="simds-section-header">
-              <h3 className="simds-section-title">Mode &amp; Safety</h3>
-            </div>
-
+          <div className="simds-block">
             <div className="simds-segmented" role="group" aria-label="Driver Station mode">
               {MODES.map(m => (
                 <button
@@ -196,12 +233,14 @@ export function SimDsPanelView(props: SimDsViewProps) {
                 </button>
               ))}
             </div>
-
-            <div className="simds-primary-actions">
+            <div className="simds-row">
               <button
                   type="button"
                   className={`simds-btn simds-btn-enable${props.enabled ? ' enabled' : ''}`}
                   disabled={enableDisabled}
+                  title={enableDisabled ?
+                      (props.estop ? 'Clear the E-stop first' : 'Choose Teleop, Auto or Test first') :
+                      undefined}
                   aria-pressed={props.enabled}
                   onClick={props.onToggleEnable}>
                 {props.enabled ? 'Disable' : 'Enable'}
@@ -213,8 +252,7 @@ export function SimDsPanelView(props: SimDsViewProps) {
                 E-STOP
               </button>
             </div>
-
-            <div className="simds-secondary-actions">
+            <div className="simds-row">
               {props.estop && !props.enabled && (
                 <button
                     type="button"
@@ -227,55 +265,47 @@ export function SimDsPanelView(props: SimDsViewProps) {
                   type="button"
                   className="simds-btn"
                   disabled={!props.controlling}
+                  title="Hand control back to the simulation's own match schedule"
                   onClick={props.onRelease}>
                 Release to Schedule
               </button>
             </div>
           </div>
 
-          <div className="simds-section">
-            <div className="simds-alliance-row">
-              <div className="simds-field-group">
-                <span className="simds-field-label">Alliance</span>
-                <div className="simds-segmented" role="group" aria-label="Alliance">
-                  <button
-                      type="button"
-                      className={`simds-seg-btn${props.alliance === 'blue' ? ' active-blue' : ''}`}
-                      aria-pressed={props.alliance === 'blue'}
-                      onClick={() => props.onSelectAlliance('blue')}>
-                    Blue
-                  </button>
-                  <button
-                      type="button"
-                      className={`simds-seg-btn${props.alliance === 'red' ? ' active-red' : ''}`}
-                      aria-pressed={props.alliance === 'red'}
-                      onClick={() => props.onSelectAlliance('red')}>
-                    Red
-                  </button>
-                </div>
+          <div className="simds-block">
+            <div className="simds-row">
+              <div className="simds-segmented" role="group" aria-label="Alliance">
+                <button
+                    type="button"
+                    className={`simds-seg-btn${props.alliance === 'blue' ? ' active-blue' : ''}`}
+                    aria-pressed={props.alliance === 'blue'}
+                    onClick={() => props.onSelectAlliance('blue')}>
+                  Blue
+                </button>
+                <button
+                    type="button"
+                    className={`simds-seg-btn${props.alliance === 'red' ? ' active-red' : ''}`}
+                    aria-pressed={props.alliance === 'red'}
+                    onClick={() => props.onSelectAlliance('red')}>
+                  Red
+                </button>
               </div>
-
-              <div className="simds-field-group">
-                <span className="simds-field-label">Station</span>
-                <div className="simds-segmented" role="group" aria-label="Driver Station">
-                  {STATIONS.map(st => (
-                    <button
-                        key={st}
-                        type="button"
-                        className={`simds-seg-btn${props.station === st ? ' active' : ''}`}
-                        aria-pressed={props.station === st}
-                        onClick={() => props.onSelectStation(st)}>
-                      {st}
-                    </button>
-                  ))}
-                </div>
+              <div className="simds-segmented" role="group" aria-label="Station">
+                {STATIONS.map(st => (
+                  <button
+                      key={st}
+                      type="button"
+                      className={`simds-seg-btn${props.station === st ? ' active' : ''}`}
+                      aria-pressed={props.station === st}
+                      aria-label={`Station ${st}`}
+                      title={`Driver station ${st}`}
+                      onClick={() => props.onSelectStation(st)}>
+                    {st}
+                  </button>
+                ))}
               </div>
             </div>
-          </div>
-
-          <div className="simds-section">
-            <div className="simds-drive-header">
-              <h3 className="simds-section-title">Drive Input</h3>
+            <div className="simds-row">
               <button
                   type="button"
                   className={`simds-btn simds-btn-kbd${props.keyboardEnabled ? ' active' : ''}`}
@@ -284,30 +314,80 @@ export function SimDsPanelView(props: SimDsViewProps) {
                 {props.keyboardEnabled ? 'Keyboard Drive: ON' : 'Keyboard Drive: OFF'}
               </button>
             </div>
+            <span className="simds-hint" title={inputHint}>{inputHint}</span>
+          </div>
 
-            <div className="simds-legend" aria-label="Keyboard driving shortcuts">
-              <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> drive</span>
-              <span><kbd>Q</kbd>/<kbd>E</kbd> turn</span>
-              <span><kbd>Shift</kbd> slow</span>
-              <span><kbd>1</kbd>–<kbd>8</kbd> buttons</span>
-              <span><kbd>Space</kbd> stop</span>
+          <div className="simds-block simds-input">
+            <div className="simds-segmented" role="group" aria-label="Controller input">
+              <button
+                  type="button"
+                  className={`simds-seg-btn${inputTab === 'pads' ? ' active' : ''}`}
+                  aria-pressed={inputTab === 'pads'}
+                  onClick={() => setInputTab('pads')}>
+                Buttons (hold)
+              </button>
+              <button
+                  type="button"
+                  className={`simds-seg-btn${inputTab === 'sticks' ? ' active' : ''}`}
+                  aria-pressed={inputTab === 'sticks'}
+                  onClick={() => setInputTab('sticks')}>
+                Sticks
+              </button>
             </div>
 
-            <div className="simds-gamepad-row">
-              <div className="simds-gamepad-status">
-                <span className="simds-field-label">Browser Gamepad</span>
-                <span
-                    className={`simds-gamepad-name${props.gamepadName ? '' : ' empty'}`}
-                    title={props.gamepadName ?? undefined}>
-                  {props.gamepadName ??
-                      'Connect USB/Bluetooth controller & press any button'}
-                </span>
+            <div className="simds-pads" hidden={inputTab !== 'pads'}>
+              <div className="simds-hold-pads" role="group" aria-label="Virtual button hold pads">
+                {Array.from({length: SIM_DS_HOLD_BUTTON_COUNT}, (_, idx) => (
+                  <HoldPad
+                      key={idx}
+                      label={`B${idx + 1}`}
+                      name={`Hold button ${idx + 1}`}
+                      held={((props.virtualButtonsMask >>> idx) & 1) !== 0}
+                      pressed={((props.buttonsMask >>> idx) & 1) !== 0}
+                      onChange={down => props.onVirtualButtonChange(idx, down)}/>
+                ))}
+              </div>
+              <div className="simds-hold-pads" role="group" aria-label="Virtual D-pad hold pads">
+                {SIM_DS_POV_DIRECTIONS_DEG.map(deg => (
+                  <HoldPad
+                      key={deg}
+                      label={`${deg}°`}
+                      name={`Hold D-pad ${deg} degrees`}
+                      held={props.virtualPov === deg}
+                      pressed={false}
+                      onChange={down => props.onVirtualPovChange(deg, down)}/>
+                ))}
+              </div>
+            </div>
+
+            <div className="simds-sticks" hidden={inputTab !== 'sticks'}>
+              <div className="simds-axes-grid" aria-label="Live joystick axes">
+                {displayAxes.map((val, idx) => {
+                  const safe = Number.isFinite(val) ? Math.max(-1, Math.min(1, val)) : 0;
+                  const pct = Math.abs(safe) * 50;
+                  const leftPct = safe >= 0 ? 50 : 50 - pct;
+                  return (
+                    <div key={idx} className="simds-axis-row">
+                      <span className="simds-axis-label">{axisLabels[idx]}</span>
+                      <div className="simds-axis-track" aria-hidden="true">
+                        <span className="simds-axis-center"/>
+                        {pct > 0.25 && (
+                          <span
+                              className={`simds-axis-fill${safe < 0 ? ' neg' : ''}`}
+                              style={{left: `${leftPct}%`, width: `${pct}%`}}/>
+                        )}
+                      </div>
+                      <span className="simds-axis-val">{formatAxis(safe)}</span>
+                    </div>
+                  );
+                })}
               </div>
               <div className="simds-profile-wrap">
-                <label htmlFor={profileId}>Layout</label>
+                <label htmlFor={profileId}>Turn axis</label>
                 <select
                     id={profileId}
                     value={props.axisProfile}
+                    title={props.gamepadName ?? undefined}
                     onChange={e => props.onSelectAxisProfile(
                         e.currentTarget.value as GamepadAxisProfile)}>
                   <option value="sim_axis2">Axis 2 (Sim / PS)</option>
@@ -315,86 +395,9 @@ export function SimDsPanelView(props: SimDsViewProps) {
                 </select>
               </div>
             </div>
-
-            <div className="simds-axes-grid" aria-label="Live joystick axes">
-              {displayAxes.map((val, idx) => {
-                const safe = Number.isFinite(val) ? Math.max(-1, Math.min(1, val)) : 0;
-                const pct = Math.abs(safe) * 50;
-                const leftPct = safe >= 0 ? 50 : 50 - pct;
-                return (
-                  <div key={idx} className="simds-axis-row">
-                    <span className="simds-axis-label">{axisLabels[idx]}</span>
-                    <div className="simds-axis-track" aria-hidden="true">
-                      <span className="simds-axis-center"/>
-                      {pct > 0.25 && (
-                        <span
-                            className={`simds-axis-fill${safe < 0 ? ' neg' : ''}`}
-                            style={{left: `${leftPct}%`, width: `${pct}%`}}/>
-                      )}
-                    </div>
-                    <span className="simds-axis-val">{formatAxis(safe)}</span>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="simds-field-group">
-              <span className="simds-field-label">Buttons 1–8</span>
-              <div className="simds-btn-indicators" aria-label="Button indicators">
-                {Array.from({length: SIM_DS_DISPLAY_BUTTON_COUNT}, (_, idx) => {
-                  const active = ((props.buttonsMask >>> idx) & 1) !== 0;
-                  return (
-                    <span
-                        key={idx}
-                        className={`simds-dot${active ? ' pressed' : ''}`}
-                        aria-label={`Button ${idx + 1} ${active ? 'pressed' : 'released'}`}>
-                      {idx + 1}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="simds-field-group">
-              <span className="simds-field-label">Virtual Hold Pads</span>
-              <div className="simds-hold-pads" role="group" aria-label="Virtual button hold pads">
-                {Array.from({length: SIM_DS_HOLD_BUTTON_COUNT}, (_, idx) => {
-                  const held = ((props.virtualButtonsMask >>> idx) & 1) !== 0;
-                  return (
-                    <button
-                        key={idx}
-                        type="button"
-                        className={`simds-hold-pad${held ? ' held' : ''}`}
-                        aria-pressed={held}
-                        aria-label={`Hold button ${idx + 1}`}
-                        onPointerDown={() => props.onVirtualButtonChange(idx, true)}
-                        onPointerUp={() => props.onVirtualButtonChange(idx, false)}
-                        onPointerLeave={() => props.onVirtualButtonChange(idx, false)}
-                        onPointerCancel={() => props.onVirtualButtonChange(idx, false)}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter') props.onVirtualButtonChange(idx, true);
-                        }}
-                        onKeyUp={e => {
-                          if (e.key === 'Enter') props.onVirtualButtonChange(idx, false);
-                        }}>
-                      B{idx + 1}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
           </div>
         </div>
       )}
-
-      <div className="simds-footer">
-        <span>
-          {props.simDsEnabled && props.controlling ?
-              `Heartbeat 60 Hz${props.overrideJoysticks ? ' · Sticks Live' : ''}` :
-              'Idle'}
-        </span>
-        <span>Seq #{props.lastSequence}</span>
-      </div>
     </section>
   );
 }

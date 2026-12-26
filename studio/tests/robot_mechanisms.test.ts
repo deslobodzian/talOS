@@ -14,6 +14,7 @@ import {
   clampIntegrationDtSec,
   countActiveMechanisms,
   formatMechanismTooltip,
+  mechanismReadings,
   MAX_INTEGRATION_DT_S,
   parseTalosJointSpec,
   resetRobotMechanisms,
@@ -242,6 +243,29 @@ test('updateRobotMechanisms drives slide, hinge rad/rot, and velocity_rps joints
       {total: 4, active: 2});
   assert.match(formatMechanismTooltip(rig, {'mech/slide_m': 0.12}, true), /slide_j: 0\.12 m/);
   assert.match(formatMechanismTooltip(rig, {}, false), /Mechanisms off/);
+
+  // Robot-view readings: one row per channel, no drive wheels, angles in degrees.
+  const robot = new THREE.Group();
+  const joint = (name: string, channel: string, mode: string) => {
+    const node = new THREE.Group();
+    node.userData.talos_joint = {
+      name, channel, mode, axis: [1, 0, 0], type: mode === 'position_m' ? 'slide' : 'hinge'
+    };
+    robot.add(node);
+  };
+  joint('front_left_steer_joint', 'drivetrain/state/module0/angle_rad', 'position_rad');
+  joint('shoulder_hinge', 'shoulder/state/angle_rad', 'position_rad');
+  joint('stage1_slide', 'extension/state/length_m', 'position_m');
+  joint('carriage_slide', 'extension/state/length_m', 'position_m');
+  assert.deepEqual(
+      mechanismReadings(bindRobotMechanisms(robot), {
+        'shoulder/state/angle_rad': Math.PI / 2, 'extension/state/length_m': -0.001
+      }),
+      [
+        {channel: 'shoulder/state/angle_rad', label: 'shoulder angle', value: '90.0°'},
+        {channel: 'extension/state/length_m', label: 'extension length', value: '0.00 m'}
+      ]);
+  assert.equal(mechanismReadings(bindRobotMechanisms(robot), {})[0].value, '—');
 
   // Direct dt clamp and angle wrap boundaries.
   assert.equal(clampIntegrationDtSec(Number.NaN), 0);

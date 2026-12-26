@@ -99,9 +99,21 @@ function startPoseStatus(
   return {label: 'OUT OF TOLERANCE', tone: 'warn'};
 }
 
+// The badge beside a step already says whether it drives or acts, so its label
+// keeps only the names: "Deadline: Drive to reef_a & Do raise" reads
+// "reef_a + raise". The tooltip has the full text.
+export function compactStepLabel(label: string): string {
+  return label
+      .replace(/^(Deadline|Parallel|Race): /, '')
+      .split(' & ')
+      .map(part => part.replace(/^(Drive to|Do) /, ''))
+      .join(' + ');
+}
+
 export function AutoPanelView(props: AutoViewProps) {
   const selectId = useId();
   const autoStageId = useId();
+  const stagingLabelId = useId();
 
   const phaseBadge = classifyAutoPhase(props.phase);
   const beforeRun = !phaseBadge.running && phaseBadge.label !== 'HOLD' &&
@@ -207,8 +219,9 @@ export function AutoPanelView(props: AutoViewProps) {
 
       {props.mismatchAlertActive && (
         <div className="panel-banner" data-tone="error" role="alert">
-          Start-pose mismatch alert active (<code>alert_warning_start_pose_mismatch</code>) —
-          align robot onto start mark before enabling autonomous.
+          <span title="alert_warning_start_pose_mismatch">
+            Robot is not on its start mark. Align it before enabling autonomous.
+          </span>
         </div>
       )}
 
@@ -227,15 +240,7 @@ export function AutoPanelView(props: AutoViewProps) {
       <div className="auto-body">
         {/* 1. Routine Selection & Sim Staging */}
         <div className="auto-section">
-          <div className="auto-section-header">
-            <h3 className="auto-section-title">Routine</h3>
-            {selected && (
-              <span className="auto-meta-chip">
-                Est. {formatDurationS(selected.estimated_duration_s)}
-              </span>
-            )}
-          </div>
-
+          <h3 className="sr-only">Routine</h3>
           {props.recorded ? (
             <div className="auto-readonly-routine">
               <span className="auto-routine-name">
@@ -302,6 +307,11 @@ export function AutoPanelView(props: AutoViewProps) {
                     Next
                   </button>
                 )}
+                {selected && (
+                  <span className="auto-meta-chip" title="Estimated time for the whole routine">
+                    Est. {formatDurationS(selected.estimated_duration_s)}
+                  </span>
+                )}
               </div>
 
               {!writesEnabled && (
@@ -330,11 +340,8 @@ export function AutoPanelView(props: AutoViewProps) {
 
           {/* Sim-only staging controls: strictly hidden unless reset_pose_available */}
           {props.resetPoseAvailable && !props.recorded && (
-            <div className="auto-sim-staging" aria-label="Simulation staging controls">
-              <div className="auto-staging-head">
-                <span className="pill" data-tone="info">SIM STAGING</span>
-                <span className="auto-hint">Teleports MuJoCo chassis &amp; seeds estimator</span>
-              </div>
+            <div className="auto-sim-staging" role="group" aria-labelledby={stagingLabelId}>
+              <span id={stagingLabelId} className="sr-only">SIM STAGING</span>
               <div className="auto-staging-actions">
                 <button
                     type="button"
@@ -398,25 +405,25 @@ export function AutoPanelView(props: AutoViewProps) {
                       props.startPoseDelta ?
                           (props.startPoseDelta.pos_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
                           ''}`}>
-                    <span className="auto-delta-label">Position Δ</span>
+                    <span className="auto-delta-label">Position</span>
                     <span className="auto-delta-val">
                       {props.startPoseDelta ?
                           `${props.startPoseDelta.distance_m.toFixed(2)} m` :
                           '—'}
                     </span>
-                    <span className="auto-delta-tol">tol ±{posTolM.toFixed(2)} m</span>
+                    <span className="auto-delta-tol" title="Allowed">±{posTolM.toFixed(2)} m</span>
                   </div>
                   <div className={`auto-delta-card${
                       props.startPoseDelta ?
                           (props.startPoseDelta.heading_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
                           ''}`}>
-                    <span className="auto-delta-label">Heading Δ</span>
+                    <span className="auto-delta-label">Heading</span>
                     <span className="auto-delta-val">
                       {props.startPoseDelta ?
                           formatSignedDeg(props.startPoseDelta.heading_err_deg) :
                           '—'}
                     </span>
-                    <span className="auto-delta-tol">tol ±{headingTolDeg.toFixed(1)}°</span>
+                    <span className="auto-delta-tol" title="Allowed">±{headingTolDeg.toFixed(1)}°</span>
                   </div>
                 </div>
 
@@ -492,8 +499,9 @@ export function AutoPanelView(props: AutoViewProps) {
                       {kind.label}
                     </span>
                     <div className="auto-step-main">
-                      <span className="auto-step-label" title={step.raw}>
-                        {step.label}
+                      <span className="auto-step-label" title={step.target_pose ?
+                          `${step.label}\n${formatPoseCompact(step.target_pose)}` : step.label}>
+                        {compactStepLabel(step.label)}
                       </span>
                       {step.target_pose && (
                         <span className="auto-step-pose">

@@ -4,6 +4,7 @@
 //
 // A first launch opens every preset in DEFAULT_PAGES as its own page, so the
 // page tabs read as a table of contents: what the robot is doing (Robot),
+// the simulation and its Driver Station (Sim), the autonomous routine (Auto),
 // where it thinks it is (Vision), how it is driving (Swerve), what each
 // mechanism is doing (Mechanisms),
 // the link to the RoboRIO (Hardware), the software graph (System), how late
@@ -43,12 +44,17 @@ export const PRESETS: WorkspacePreset[] = [
                 [2, 3])
   },
   {
-    name: 'Auto',
-    description: 'Autonomous routine and its steps, the planned path against the driven one, and the Virtual DS.',
+    name: 'Sim',
+    description: 'Run the simulation from one page: 3D view, Virtual Driver Station, and the autonomous routine.',
     layout: row([
-      column([panel('field'), panel('sim_ds')], [11, 9]),
+      column([panel('pose3d'), panel('sim_ds')], [31, 19]),
       panel('auto')
-    ], [13, 9])
+    ], [13, 7])
+  },
+  {
+    name: 'Auto',
+    description: 'Autonomous routine and its steps beside the planned path against the driven one.',
+    layout: row([panel('field'), panel('auto')], [13, 7])
   },
   {
     name: 'Vision',
@@ -96,12 +102,6 @@ export const PRESETS: WorkspacePreset[] = [
     layout: row([panel('field'), panel('pose3d')])
   },
   {
-    name: 'Sim',
-    description: '3D simulation viewport paired with the Virtual Driver Station and robot status.',
-    layout: row([panel('pose3d'), column([panel('sim_ds'), panel('robot')], [3, 2])],
-                [13, 7])
-  },
-  {
     name: 'Tools',
     description: 'The JSON-RPC agent and the offline camera frame viewer.',
     layout: row([panel('agent'), panel('frames')])
@@ -110,7 +110,7 @@ export const PRESETS: WorkspacePreset[] = [
 
 // The presets a first launch opens as pages, in tab order.
 export const DEFAULT_PAGES =
-    ['Robot', 'Auto', 'Vision', 'Swerve', 'Mechanisms', 'Hardware', 'System', 'Timing', 'Signals'];
+    ['Robot', 'Sim', 'Auto', 'Vision', 'Swerve', 'Mechanisms', 'Hardware', 'System', 'Timing', 'Signals'];
 
 export function presetByName(name: string): WorkspacePreset|undefined {
   return PRESETS.find(p => p.name === name);

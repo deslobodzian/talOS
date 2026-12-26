@@ -65,6 +65,7 @@ import {
   buildFieldSceneGroup,
   buildGeomGeometry,
   cameraPresetView,
+  robotCameraView,
   quatFromWxyz
 } from '../src/panels/pose3d/scene_geometry';
 import {
@@ -311,6 +312,12 @@ test('scene geometry transforms MuJoCo Z-up primitives and wxyz quaternions accu
   const chase = cameraPresetView('chase', [8, 4], 16, {x: 5, y: 2, z: 0.1, roll: 0, pitch: 0, yaw: 0});
   assert.ok(chase.position[0] < 5 && chase.target[0] > 5);
   assert.ok(chase.position[2] > 1.5);
+
+  // The robot view frames the origin at arm's length, whatever the field size.
+  const side = robotCameraView('side');
+  assert.deepEqual(side.target.slice(0, 2), [0, 0]);
+  assert.ok(side.position[1] < -1 && side.position[0] === 0, 'side looks along +Y');
+  assert.ok(robotCameraView('front').position[0] > 1, 'front faces the robot');
 });
 
 // REQ-DEV-56
@@ -553,6 +560,9 @@ test('Pose3dPanel renders SSR-safely with honest HUD readouts and failure states
   const scene: SimScene = parseSimScene(SAMPLE_SCENE_JSON);
   assert.deepEqual(parsePose3dConfig({}), pose3dPanel.defaultConfig);
   assert.equal(parsePose3dConfig({camera: 'invalid'}).camera, 'iso');
+  assert.equal(parsePose3dConfig({}).view, 'field');
+  assert.equal(parsePose3dConfig({view: 'robot'}).view, 'robot');
+  assert.equal(parsePose3dConfig({robotCamera: 'chase'}).robotCamera, 'iso');
 
   const renderPanel = (input: Parameters<typeof createStaticStudio>[0]) =>
       renderToStaticMarkup(createElement(StudioProvider, {
@@ -595,6 +605,23 @@ test('Pose3dPanel renders SSR-safely with honest HUD readouts and failure states
   assert.match(okHtml, /0\.82 m\/s/);
   assert.match(okHtml, /2\/3/);
   assert.match(okHtml, /Scene 4g · 1c · 3t/);
+
+  // The robot view needs no pose or field, but still says when its data is old.
+  const renderRobotView = (clock_ns: string) => renderToStaticMarkup(createElement(StudioProvider, {
+    studio: createStaticStudio({
+      frames: [makeSnapshot({})],
+      playback: {cursor_ns: '2000000000', clock_ns, connection: 'live'}
+    }),
+    children: createElement(pose3dPanel.component, {
+      config: parsePose3dConfig({view: 'robot'}),
+      setConfig: () => {},
+      instanceId: 'p3d-robot'
+    })
+  }));
+  const robotHtml = renderRobotView('2000000000');
+  assert.match(robotHtml, /Held in place/);
+  assert.doesNotMatch(robotHtml, /Pose unavailable|Robot data STALE|Field Scene|Chase/);
+  assert.match(renderRobotView('6000000000'), /Robot data STALE/);
 
   // 404 absent scene + stale pose never looks healthy.
   const absentStaleHtml = renderPanel({
@@ -815,7 +842,7 @@ test('toggling layers true -> false or clearing fieldGlb/robotGlb triggers deman
   const inv = createCoalescedInvalidator(() => { invalidateCalls++; }, 33, () => 0);
 
   const base: StructuralSceneInput = {
-    layers: {...pose3dPanel.defaultConfig.layers},
+    layers: {...pose3dPanel.defaultConfig.layers, vision: true, worldMeta: true},
     simSceneStatus: 'ready',
     hasSimScene: true,
     fieldGlbRevision: 1,

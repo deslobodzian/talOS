@@ -21,7 +21,11 @@ export const KEYBOARD_TURN_DECEL_RATE = 22.0;
 const KEYBOARD_MAX_DT_S = 0.1;
 export const SIM_DS_DISPLAY_AXIS_COUNT = 6;
 export const SIM_DS_DISPLAY_BUTTON_COUNT = 8;
-export const SIM_DS_HOLD_BUTTON_COUNT = 6;
+export const SIM_DS_HOLD_BUTTON_COUNT = 8;
+// The eight directions of a controller's D-pad, clockwise from up, and the
+// value a POV reports when nothing is pressed.
+export const SIM_DS_POV_DIRECTIONS_DEG = [0, 45, 90, 135, 180, 225, 270, 315] as const;
+export const SIM_DS_POV_NEUTRAL = -1;
 export const SIM_DS_MAX_AXES = 12;
 export const SIM_DS_MAX_POVS = 4;
 
@@ -105,6 +109,26 @@ function clampTrigger(button: BrowserGamepadButtonLike|undefined): number {
     return Object.is(clamped, -0) ? 0 : clamped;
   }
   return button.pressed ? 1 : 0;
+}
+
+// The held D-pad pad after one is pressed or released. Releasing a pad must not
+// cancel another pressed since.
+export function nextVirtualPov(
+    currentDeg: number, padDeg: number, pressed: boolean): number {
+  if (pressed) return padDeg;
+  return currentDeg === padDeg ? SIM_DS_POV_NEUTRAL : currentDeg;
+}
+
+// Whether Studio's virtual controller is plugged in. It stays plugged in, at
+// rest, the whole time Studio runs the Driver Station: robot code ignores a
+// controller until it has seen it at rest, so one that appeared only while a
+// pad was held would arrive with a button down and never be obeyed.
+export function virtualControllerConnected(input: {
+  controlling: boolean;
+  keyboardEnabled: boolean;
+  gamepadConnected: boolean;
+}): boolean {
+  return input.controlling || input.keyboardEnabled || input.gamepadConnected;
 }
 
 function sanitizePov(value: number): number {
