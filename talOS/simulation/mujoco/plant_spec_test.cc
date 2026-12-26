@@ -315,6 +315,43 @@ TEST(MakePlant, FlatCarpetFollowsTheCollisionContract) {
   }
 }
 
+// REQ-DEV-37: a grip surface answers to grip bits the field's pieces carry, and
+// to neither the piece bit nor the piece carpet; a field that offers none of
+// its bits is refused, and the flat carpet (no pieces) is not.
+TEST(MakePlant, GripSurfacesNeedAMatchingBitOnTheField) {
+  const auto robot = [](const std::string& bits) {
+    return R"(<mujoco><compiler angle="radian"/><worldbody>
+  <body name="chassis" pos="0 0 0.5"><freejoint align="false"/>
+    <geom name="roller" type="sphere" size="0.05" mass="1" )" +
+           bits + R"(/>
+  </body>
+</worldbody></mujoco>)";
+  };
+  const auto field = [](const std::string& contype) {
+    return R"(<mujoco><worldbody>
+  <body name="piece" pos="2 0 0.3"><freejoint/>
+    <geom name="piece_grip" type="sphere" size="0.05" mass="1" conaffinity="0" contype=")" +
+           contype + R"("/>
+  </body>
+</worldbody></mujoco>)";
+  };
+  const std::string grips = R"(contype="0" conaffinity="32")";
+  EXPECT_NO_THROW(Make("grip", robot(grips), {}, {}, field("32")));
+  EXPECT_NO_THROW(Make("grip", robot(grips), {}));
+  EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+      [&] { Make("grip", robot(grips), {}, {}, field("64")); },
+      {"roller", "32", "grip_robot.xml"}));
+  // With the piece bit, with the piece carpet's, and as the first of a pair.
+  for (const char* bits :
+       {R"(contype="0" conaffinity="34")", R"(contype="0" conaffinity="40")",
+        R"(contype="4" conaffinity="53")", R"(contype="0" conaffinity="16")"}) {
+    SCOPED_TRACE(bits);
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { Make("grip", robot(bits), {}, {}, field("32")); },
+        {"roller", "collision contract"}));
+  }
+}
+
 // The process handlers drop the warning every MakePlant raises by design and
 // still print MuJoCo's other warnings (here, the robot's ignored <option>).
 TEST(MakePlant, ProcessHandlersDropOnlyTheEmptyPrefixWarning) {

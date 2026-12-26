@@ -33,6 +33,13 @@ constexpr double kSleepTolerance = 1e-3;
 // visual geom's.
 constexpr int kRobotContype = 4;
 constexpr int kRobotConaffinity = 21;
+// Bits 0-4 are the contract's own. A robot's grip surface answers to the bits
+// above them, which a field gives the solids of a piece that only a grip
+// touches (a smooth cylinder inside a Coral's ring of boxes, say).
+constexpr int kContractBits = 31;
+// The bit every piece has, and the piece carpet's.
+constexpr int kPieceContype = 2;
+constexpr int kPieceCarpetContype = 8;
 
 struct SpecDeleter {
   void operator()(mjSpec* spec) const { mj_deleteSpec(spec); }
@@ -469,8 +476,40 @@ void CheckActuators(mjSpec* spec, const std::string& file,
   }
 }
 
+// A surface that pushes on a piece's grip solids: never the first of a pair
+// (contype 0), it answers to at least one grip bit, and to neither the piece
+// bit (the piece would be pushed twice) nor the piece carpet.
+bool IsGripSurface(const mjsGeom& geom) {
+  return geom.contype == 0 && geom.conaffinity > kContractBits &&
+         (geom.conaffinity & (kPieceContype | kPieceCarpetContype)) == 0;
+}
+
+// A grip bit no field geom carries would let every piece fall through the grip
+// with nothing said, so a robot with one refuses that field. The flat carpet
+// has no pieces, and takes any robot.
+void CheckGripBits(mjSpec* field, const std::string& field_file, mjSpec* robot,
+                   const std::string& robot_file) {
+  int offered = 0;
+  for (mjsElement* element = mjs_firstElement(field, mjOBJ_GEOM);
+       element != nullptr; element = mjs_nextElement(field, element)) {
+    offered |= mjs_asGeom(element)->contype;
+  }
+  for (mjsElement* element = mjs_firstElement(robot, mjOBJ_GEOM);
+       element != nullptr; element = mjs_nextElement(robot, element)) {
+    const mjsGeom* geom = mjs_asGeom(element);
+    const int missing = geom->conaffinity & ~kContractBits & ~offered;
+    if (missing != 0) {
+      Refuse(robot_file + ": " + Describe(element, mjOBJ_GEOM) +
+             " grips contype bits " + std::to_string(missing) +
+             ", which no geom of " + field_file +
+             " has; its pieces would pass through the grip");
+    }
+  }
+}
+
 // H.2: one root body, nothing else of the robot's own in its worldbody, and
-// every geom on the field's robot bits or visual. Returns the root.
+// every geom on the field's robot bits, a grip surface, or visual. Returns the
+// root.
 mjsBody* CheckRobot(mjSpec* robot, const std::string& file) {
   mjsBody* world = mjs_findBody(robot, "world");
   if (world == nullptr) Refuse(file + ": no worldbody");
@@ -501,13 +540,15 @@ mjsBody* CheckRobot(mjSpec* robot, const std::string& file) {
     const bool robot_bits = geom->contype == kRobotContype &&
                             geom->conaffinity == kRobotConaffinity;
     const bool visual = geom->contype == 0 && geom->conaffinity == 0;
-    if (!robot_bits && !visual) {
+    if (!robot_bits && !visual && !IsGripSurface(*geom)) {
       Refuse(
           file + ": " + Describe(element, mjOBJ_GEOM) + " has contype " +
           std::to_string(geom->contype) + " and conaffinity " +
           std::to_string(geom->conaffinity) +
-          "; a robot geom collides as (4, 21) or is visual (0, 0), per "
-          "the field's collision contract (fix: <default><geom contype=\"4\" "
+          "; a robot geom collides as (4, 21), grips pieces with contype 0 and "
+          "a conaffinity bit above 31 (without bits 2 and 8), or is visual "
+          "(0, 0), per the field's collision contract (fix: <default><geom "
+          "contype=\"4\" "
           "conaffinity=\"21\"/></default>)");
     }
   }
@@ -624,6 +665,9 @@ CompiledWorld CompileWorld(const PlantModel& model,
   CheckActuators(world.get(), field_file, motors);
   CheckActuators(robot.get(), robot_file, motors);
   CheckNames(world.get(), field_file, robot.get(), robot_file);
+  if (!model.field_xml.empty()) {
+    CheckGripBits(world.get(), field_file, robot.get(), robot_file);
+  }
 
   // A robot model is self-contained: it compiles on its own and names no
   // field element, so one model runs on every field and on the flat carpet.
