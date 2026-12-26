@@ -322,7 +322,8 @@ AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
   // Validate common drive timeout unconditionally before per-routine overrides.
   (void)PositiveParam(node, "drive_timeout_s", options.default_drive_timeout_s);
 
-  // Named poses for `drive_to <pose>` steps: [subsystems.<name>.pose.<id>].
+  // Named poses for `drive_to <pose>` steps: [subsystems.<name>.pose.<id>],
+  // with an optional max_linear_mps below the subsystem's own.
   for (const std::string& pname : hints.named_pose_keys) {
     const std::string x_key = "pose." + pname + ".x_m";
     const std::string y_key = "pose." + pname + ".y_m";
@@ -338,6 +339,15 @@ AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
     out.runner_assets.poses.emplace(
         pname, talos::geometry::SE2<double>{
                    yaw_rad, talos::geometry::SE2<double>::Vector2{x_m, y_m}});
+    const std::string speed_key = "pose." + pname + ".max_linear_mps";
+    if (HasSubsystemParam(*out.robot_config, node.name(), speed_key)) {
+      const double max_linear_mps =
+          PositiveParam(node, speed_key, out.drive_config.max_linear_mps);
+      if (max_linear_mps > out.drive_config.max_linear_mps) {
+        BadParameter(node, speed_key, "must not exceed max_linear_mps");
+      }
+      out.runner_assets.pose_max_linear_mps.emplace(pname, max_linear_mps);
+    }
   }
 
   const auto names = options.default_routines.empty()

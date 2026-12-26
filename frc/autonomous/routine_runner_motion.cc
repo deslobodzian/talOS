@@ -398,8 +398,13 @@ RoutineRunner::BranchStatus RoutineRunner::StepDriveTo(
   double step_dt_s = 0.0;
   if (need_replan) {
     follower_.reset();
-    const auto res = MakeStraightLine(in.pose, target, config_.straight_line,
-                                      straight_line_traj_);
+    frc::trajectory::StraightLineLimits limits = config_.straight_line;
+    if (compiled_pose.max_linear_mps.has_value()) {
+      limits.max_linear_mps =
+          std::min(limits.max_linear_mps, *compiled_pose.max_linear_mps);
+    }
+    const auto res =
+        MakeStraightLine(in.pose, target, limits, straight_line_traj_);
     if (!res) {
       straight_line_traj_.clear();
       motion_.initialized = false;

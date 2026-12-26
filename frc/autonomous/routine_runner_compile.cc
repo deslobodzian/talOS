@@ -361,6 +361,15 @@ bool CompileLeafStep(const RoutineStep& step, const RoutineAssets& assets,
       }
       detail::CompiledPose compiled_pose;
       compiled_pose.blue = blue_pose;
+      if (const auto cap = assets.pose_max_linear_mps.find(step.target);
+          cap != assets.pose_max_linear_mps.end()) {
+        if (!std::isfinite(cap->second) || cap->second <= 0.0) {
+          SetError(error, std::string{context} + ": pose '" + step.target +
+                              "' max_linear_mps must be finite and > 0");
+          return false;
+        }
+        compiled_pose.max_linear_mps = cap->second;
+      }
       if (field_dims.has_value()) {
         const std::optional<talos::geometry::SE2<double>> red_pose =
             TryFlipPose(blue_pose, assets.alliance_flip, *field_dims);

@@ -109,6 +109,9 @@ steps = [
 ]
 ```
 
+A pose may set `max_linear_mps` to have `drive_to` approach it more slowly than
+the routine's own limit, e.g. onto a game piece.
+
 Inside a `.path.json` event marker's `"action"` field, use a bare action name
 (`"collect_piece"`, equivalent to `start collect_piece`) or an explicit
 `start <action>`, `do <action> [timeout <s>]`, or `stop <target>` step.

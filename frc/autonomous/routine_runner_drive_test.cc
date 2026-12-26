@@ -231,6 +231,44 @@ TEST(RoutineRunnerDriveTest, DriveToPoseOutageReplansFromRestAndConverges) {
   EXPECT_NEAR(talos::geometry::WrapAngle(plant.pose.angle()), 0.0, kYawTolRad);
 }
 
+// REQ-CONTRACT-18: a pose's own max_linear_mps holds for the drive to it alone.
+TEST(RoutineRunnerDriveTest, PoseSpeedLimitAppliesToThatDriveOnly) {
+  constexpr double kSlowMps = 0.6;
+  constexpr double kTrackingMarginMps = 0.05;
+  ActionRegistry registry;
+  RoutineAssets assets;
+  assets.actions = &registry;
+  assets.poses["goal"] = MakePose(4.0, 2.0, 0.0);
+  assets.poses["slow_goal"] = MakePose(4.0, 2.0, 0.0);
+  assets.pose_max_linear_mps["slow_goal"] = kSlowMps;
+
+  const auto top_speed_mps = [&](const std::string& step) {
+    auto runner = RoutineRunner::Create(std::vector<RoutineSpec>{{"r", {step}}},
+                                        assets, MakeBaseMotionConfig());
+    if (!runner.has_value()) return 0.0;
+    KinematicPlant plant{.pose = MakePose(1.0, 2.0, 0.0)};
+    runner->Start(0, TickTime(0), /*alliance_red=*/false);
+    double top_mps = 0.0;
+    constexpr int kMaxTicks = 1000;
+    for (int t = 0; t < kMaxTicks; ++t) {
+      const RunnerOutput out = StepPlant(*runner, plant, t);
+      if (out.phase == RunnerPhase::kFinished) break;
+      top_mps =
+          std::max(top_mps, std::hypot(out.drive.vx_mps, out.drive.vy_mps));
+    }
+    EXPECT_NEAR(plant.pose.translation().x(), 4.0, kPosTolM);
+    return top_mps;
+  };
+  EXPECT_NEAR(top_speed_mps("drive_to slow_goal"), kSlowMps,
+              kTrackingMarginMps);
+  EXPECT_GT(top_speed_mps("drive_to goal"), 2.0 * kSlowMps);
+
+  assets.pose_max_linear_mps["slow_goal"] =
+      std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(RoutineRunner::Compile({"r", {"drive_to slow_goal"}}, assets)
+                   .has_value());
+}
+
 TEST(RoutineRunnerDriveTest,
      UnplannablePoseIsNonFatalRecoversAndBoundsByDeadline) {
   ActionRegistry registry;

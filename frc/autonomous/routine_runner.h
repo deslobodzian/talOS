@@ -45,6 +45,9 @@ struct RoutineAssets {
   std::map<std::string, frc::trajectory::SpatialPath, std::less<>> paths;
   std::map<std::string, frc::trajectory::Trajectory, std::less<>> trajectories;
   std::map<std::string, talos::geometry::SE2<double>, std::less<>> poses;
+  // Slower top speed, m/s, for `drive_to` some of `poses` (onto a game piece,
+  // say); the others use RoutineMotionConfig::straight_line's.
+  std::map<std::string, double, std::less<>> pose_max_linear_mps;
   std::optional<FieldMirror> field_mirror;
   frc::trajectory::AllianceFlip alliance_flip =
       frc::trajectory::AllianceFlip::kRotate;
@@ -164,6 +167,7 @@ struct CompiledTrajectory {
 struct CompiledPose {
   talos::geometry::SE2<double> blue;
   std::optional<talos::geometry::SE2<double>> red;
+  std::optional<double> max_linear_mps;
 };
 
 struct CompiledLeafStep {
