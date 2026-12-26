@@ -180,15 +180,17 @@ AdaptiveStepResult StepSubstepWithAdaptiveFallback(
     return result;
   }
   int max_island_trees = 0;
+  // Constraint rows of the largest island that is big enough for them to
+  // matter.
   int max_island_nefc = 0;
-  if (d->nisland > 0 && d->island_ntree != nullptr) {
+  if (d->nisland > 0 && d->island_ntree != nullptr &&
+      d->island_nefc != nullptr) {
     for (int island = 0; island < d->nisland; ++island) {
-      max_island_trees = std::max(max_island_trees, d->island_ntree[island]);
-    }
-  }
-  if (d->nisland > 0 && d->island_nefc != nullptr) {
-    for (int island = 0; island < d->nisland; ++island) {
-      max_island_nefc = std::max(max_island_nefc, d->island_nefc[island]);
+      const int trees = d->island_ntree[island];
+      max_island_trees = std::max(max_island_trees, trees);
+      if (trees >= kAdaptiveCgMinTreesForConstraints) {
+        max_island_nefc = std::max(max_island_nefc, d->island_nefc[island]);
+      }
     }
   } else {
     max_island_nefc = d->nefc;

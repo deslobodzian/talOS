@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <mujoco/mujoco.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -377,6 +378,50 @@ TEST(MujocoPlantAdaptive, DisjointSmallIslandsStayOnNewton) {
       std::memcmp(plant->data()->qpos, plant_mt->data()->qpos, qpos_bytes), 0);
   EXPECT_EQ(
       std::memcmp(plant->data()->qvel, plant_mt->data()->qvel, qvel_bytes), 0);
+}
+
+// REQ-DEV-37, REQ-RT-06: one body with many contacts, as a hollow game piece
+// standing on the carpet has, exceeds kAdaptiveCgMaxConstraints by itself. Its
+// few degrees of freedom are cheap for Newton, and one such piece must not move
+// the whole world to iteration-capped CG.
+TEST(MujocoPlantAdaptive, OneBodyWithManyContactsStaysOnNewton) {
+  constexpr int kFeetPerSide = 7;
+  constexpr double kFootPitchM = 0.05;
+  constexpr double kFootRadiusM = 0.02;
+  std::string field_xml =
+      R"(<mujoco model="many_feet"><compiler angle="radian"/><worldbody>
+    <geom name="carpet_piece" type="plane" pos="6 6 0" size="12 12 0.1"
+          contype="8" conaffinity="0" condim="6" friction="0.8 0.001 0.01"/>
+    <geom name="carpet_robot" type="plane" pos="6 6 0" size="12 12 0.1"
+          contype="16" conaffinity="0" condim="3" friction="0.8 0.005 0.0001"
+          group="3"/>
+    <body name="piece" pos="4 4 0.02"><freejoint name="piece_joint"/>)";
+  for (int i = 0; i < kFeetPerSide * kFeetPerSide; ++i) {
+    field_xml += "\n      <geom type=\"sphere\" size=\"" +
+                 std::to_string(kFootRadiusM) + "\" mass=\"0.01\" pos=\"" +
+                 std::to_string((i % kFeetPerSide) * kFootPitchM) + " " +
+                 std::to_string((i / kFeetPerSide) * kFootPitchM) +
+                 " 0\" contype=\"2\" conaffinity=\"15\" condim=\"6\"/>";
+  }
+  field_xml += "\n    </body></worldbody></mujoco>";
+  auto plant = Make("many_feet", MakeBoxRobotXml(), {},
+                    PlantModel{.start_x_m = 1.0,
+                               .start_y_m = 1.0,
+                               .sleeping = false,
+                               .solver = SolverType::kNewton,
+                               .iterations = kDefaultSolverIterations,
+                               .impratio = kDefaultImpratio},
+                    field_xml);
+  Bind(*plant, {});
+  constexpr int kSteps = 40;
+  ASSERT_TRUE(plant->Step(kSteps, {})) << plant->failure();
+  const mjData* d = plant->data();
+  int most_rows = 0;
+  for (int island = 0; island < d->nisland; ++island) {
+    most_rows = std::max(most_rows, d->island_nefc[island]);
+  }
+  ASSERT_GT(most_rows, kAdaptiveCgMaxConstraints);
+  EXPECT_EQ(plant->health_metrics().cg_fallback_steps, 0u);
 }
 
 }  // namespace

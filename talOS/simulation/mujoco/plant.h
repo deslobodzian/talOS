@@ -48,6 +48,11 @@ inline constexpr std::size_t kMujocoWarningCount = 7;
 // REQ-RT-06).
 inline constexpr int kAdaptiveCgMaxIslandTrees = 20;
 inline constexpr int kAdaptiveCgMaxConstraints = 200;
+// Newton's cost grows with an island's degrees of freedom. One hollow game
+// piece standing on the carpet has hundreds of constraint rows but six of
+// those, so the row limit applies only to islands of at least this many bodies'
+// trees.
+inline constexpr int kAdaptiveCgMinTreesForConstraints = 5;
 inline constexpr int kAdaptiveCgIterations = 35;
 inline constexpr int kMaxExplicitSolverThreads = 64;
 
