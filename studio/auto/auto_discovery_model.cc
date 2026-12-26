@@ -392,6 +392,8 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
     };
     read_limit("max_linear_mps", limits.max_linear_mps);
     read_limit("max_linear_accel_mps2", limits.max_linear_accel_mps2);
+    limits.path_max_linear_accel_mps2 = limits.max_linear_accel_mps2;
+    read_limit("path_max_linear_accel_mps2", limits.path_max_linear_accel_mps2);
     read_limit("max_angular_radps", limits.max_angular_radps);
     read_limit("max_angular_accel_radps2", limits.max_angular_accel_radps2);
     read_limit("position_tolerance_m", limits.position_tolerance_m);

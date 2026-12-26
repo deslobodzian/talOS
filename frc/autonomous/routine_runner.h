@@ -122,6 +122,9 @@ struct RunnerInput {
   std::uint64_t pose_sample_time_ns = 0;
   // Optional measured battery bus voltage in Volts forwarded to dynamic MPCC.
   std::optional<double> supply_voltage_v;
+  // Optional live acceleration limit on paths (MpccInput), such as a robot with
+  // an arm works out from where its weight is.
+  std::optional<double> max_linear_accel_mps2;
 };
 
 struct RunnerOutput {

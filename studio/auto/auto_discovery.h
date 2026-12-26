@@ -62,6 +62,9 @@ struct AutoDriveLimits {
       frc::trajectory::kDefaultAutoDriveLimits.max_linear_mps;
   double max_linear_accel_mps2 =
       frc::trajectory::kDefaultAutoDriveLimits.max_linear_accel_mps2;
+  // Paths only; straight drive_to lines keep to max_linear_accel_mps2.
+  double path_max_linear_accel_mps2 =
+      frc::trajectory::kDefaultAutoDriveLimits.max_linear_accel_mps2;
   double max_angular_radps =
       frc::trajectory::kDefaultAutoDriveLimits.max_angular_radps;
   double max_angular_accel_radps2 =

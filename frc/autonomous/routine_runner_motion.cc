@@ -189,7 +189,8 @@ RoutineRunner::BranchStatus RoutineRunner::StepMpcc(
           : 0.0;
   const MpccOutput mpcc_out =
       mpcc_.step(path, in.pose, in.vx_mps, in.vy_mps, in.omega_radps, cmd_dt_s,
-                 SpeedsFrame::kRobot, in.velocity_frame, supply_voltage_v);
+                 SpeedsFrame::kRobot, in.velocity_frame, supply_voltage_v,
+                 in.max_linear_accel_mps2.value_or(0.0));
 
   motion_.mpcc_progress_s_m =
       std::max(motion_.mpcc_progress_s_m, mpcc_out.progress_s_m);

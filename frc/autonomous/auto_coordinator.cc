@@ -635,7 +635,8 @@ bool AutoCoordinator::SelectRoutine(std::uint8_t index,
 AutoStepResult AutoCoordinator::Step(
     const talos::DriverStation& ds,
     const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now,
-    std::optional<double> supply_voltage_v) {
+    std::optional<double> supply_voltage_v,
+    std::optional<double> path_accel_mps2) {
   start_pose_mismatch_ = false;
   active_timer_.BeginTick(now);
 
@@ -741,7 +742,7 @@ AutoStepResult AutoCoordinator::Step(
     return StopResult();
   }
 
-  return StepRoutine(pose, now, supply_voltage_v);
+  return StepRoutine(pose, now, supply_voltage_v, path_accel_mps2);
 }
 
 bool AutoCoordinator::Armed() const noexcept {
@@ -860,7 +861,8 @@ void AutoCoordinator::CheckDeadline(talos::Time now) {
 
 AutoStepResult AutoCoordinator::StepRoutine(
     const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now,
-    std::optional<double> supply_voltage_v) {
+    std::optional<double> supply_voltage_v,
+    std::optional<double> path_accel_mps2) {
   if (!runner_.has_value()) {
     phase_ = ::autonomous::Phase::ABORTED;
     return StopResult();
@@ -871,6 +873,7 @@ AutoStepResult AutoCoordinator::StepRoutine(
       .now = now,
       .pose_valid = pose_valid,
       .supply_voltage_v = supply_voltage_v,
+      .max_linear_accel_mps2 = path_accel_mps2,
   };
   if (pose_valid) {
     const auto& est = *pose;

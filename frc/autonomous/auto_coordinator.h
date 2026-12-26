@@ -132,11 +132,13 @@ class AutoCoordinator {
 
   // Steps the autonomous match-safety state machine and RoutineRunner.
   // Performs zero heap allocations (REQ-RT-06) and persists updated match
-  // progress write-ahead before returning `active == true`.
+  // progress write-ahead before returning `active == true`. `path_accel_mps2`
+  // is RunnerInput::max_linear_accel_mps2.
   AutoStepResult Step(const talos::DriverStation& ds,
                       const talos::Subscription<geometry::PoseEstimate>& pose,
                       talos::Time now,
-                      std::optional<double> supply_voltage_v = std::nullopt);
+                      std::optional<double> supply_voltage_v = std::nullopt,
+                      std::optional<double> path_accel_mps2 = std::nullopt);
 
   ActionRegistry& actions() noexcept { return actions_; }
   const ActionRegistry& actions() const noexcept { return actions_; }
@@ -190,7 +192,8 @@ class AutoCoordinator {
   void CheckDeadline(talos::Time now);
   AutoStepResult StepRoutine(
       const talos::Subscription<geometry::PoseEstimate>& pose, talos::Time now,
-      std::optional<double> supply_voltage_v);
+      std::optional<double> supply_voltage_v,
+      std::optional<double> path_accel_mps2);
   void Persist() noexcept;
   AutoStepResult StopResult() noexcept;
 

@@ -1371,6 +1371,15 @@ TEST(RoutineRunnerDriveTest, MpccPredictionStepDecoupledFromControlPeriod) {
                    direct_cfg.delay_compensation_s);
   EXPECT_DOUBLE_EQ(motion_cfg.mpcc.velocity_lag_compensation_s,
                    direct_cfg.velocity_lag_compensation_s);
+
+  // Paths can take a limit of their own; drive_to lines keep the general one.
+  constexpr double kPathAccelMps2 = 6.5;
+  drive_cfg.path_max_linear_accel_mps2 = kPathAccelMps2;
+  const RoutineMotionConfig path_cfg =
+      DriveController(drive_cfg).BuildRoutineMotionConfig();
+  EXPECT_DOUBLE_EQ(path_cfg.mpcc.max_linear_accel_mps2, kPathAccelMps2);
+  EXPECT_DOUBLE_EQ(path_cfg.straight_line.max_linear_accel_mps2,
+                   drive_cfg.max_linear_accel_mps2);
 }
 
 }  // namespace

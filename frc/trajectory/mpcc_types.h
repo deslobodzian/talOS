@@ -105,6 +105,10 @@ struct MpccInput {
   // Measured battery bus voltage in Volts; <= 0 uses battery model resting /
   // sagged prediction when `config.dynamics` is set.
   double supply_voltage_v = 0.0;
+  // What the robot can accelerate at now without tipping, which on a robot with
+  // an arm changes as it moves; <= 0 leaves only the config's and path's
+  // limits.
+  double max_linear_accel_mps2 = 0.0;
 };
 
 // Result of one MpccController::step() call.

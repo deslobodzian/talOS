@@ -166,8 +166,9 @@ double FindBudgetExceededArcLength(const SpatialPathEvaluation& eval,
 SpatialPathSpec CapToAutoLimits(const WorkspaceState& state,
                                 const SpatialPathSpec& spec) {
   if (!state.auto_drive_limits) return spec;
-  return CapSpatialPathSpec(spec, state.auto_drive_limits->max_linear_mps,
-                            state.auto_drive_limits->max_linear_accel_mps2);
+  return CapSpatialPathSpec(
+      spec, state.auto_drive_limits->max_linear_mps,
+      state.auto_drive_limits->path_max_linear_accel_mps2);
 }
 
 bool ParseAllianceAndFlip(const json& req, std::string& alliance_out,

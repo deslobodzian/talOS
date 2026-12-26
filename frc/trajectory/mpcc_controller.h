@@ -65,7 +65,8 @@ class MpccController {
                   double measured_omega_radps, double cmd_dt_s,
                   SpeedsFrame frame,
                   SpeedsFrame measured_frame = SpeedsFrame::kField,
-                  double supply_voltage_v = 0.0) noexcept;
+                  double supply_voltage_v = 0.0,
+                  double max_linear_accel_mps2 = 0.0) noexcept;
 
   MpccOutput step(const SpatialPath& path, const MpccInput& input) noexcept;
 

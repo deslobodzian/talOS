@@ -47,6 +47,8 @@ DriveConfig DriveController::LoadConfig(
       PositiveParam(node, "max_angular_radps", kDefaultMaxAngularRadps);
   cfg.max_linear_accel_mps2 =
       PositiveParam(node, "max_linear_accel_mps2", kDefaultMaxLinearAccelMps2);
+  cfg.path_max_linear_accel_mps2 = PositiveParam(
+      node, "path_max_linear_accel_mps2", cfg.max_linear_accel_mps2);
   cfg.max_angular_accel_radps2 = PositiveParam(node, "max_angular_accel_radps2",
                                                kDefaultMaxAngularAccelRadps2);
   cfg.replan_step_m = PositiveParam(node, "replan_step_m", kDefaultReplanStepM);
@@ -121,7 +123,8 @@ RoutineMotionConfig DriveController::BuildRoutineMotionConfig(
   RoutineMotionConfig cfg{};
   cfg.mpcc = frc::trajectory::BuildMpccConfig(frc::trajectory::MpccDriveParams{
       .max_linear_mps = config_.max_linear_mps,
-      .max_linear_accel_mps2 = config_.max_linear_accel_mps2,
+      .max_linear_accel_mps2 = config_.path_max_linear_accel_mps2.value_or(
+          config_.max_linear_accel_mps2),
       .max_angular_radps = config_.max_angular_radps,
       .max_angular_accel_radps2 = config_.max_angular_accel_radps2,
       .position_tolerance_m = config_.position_tolerance_m,
