@@ -432,7 +432,9 @@ RoutineRunner::BranchStatus RoutineRunner::StepDriveTo(
     drive_out = {};
     return BranchStatus::kRunning;
   }
-  if (out.finished) {
+  if (out.finished && (!compiled_pose.position_tolerance_m.has_value() ||
+                       std::hypot(out.x_error_m, out.y_error_m) <=
+                           *compiled_pose.position_tolerance_m)) {
     drive_out = {};
     return BranchStatus::kSucceeded;
   }

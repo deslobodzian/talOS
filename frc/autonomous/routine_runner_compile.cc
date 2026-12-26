@@ -370,6 +370,16 @@ bool CompileLeafStep(const RoutineStep& step, const RoutineAssets& assets,
         }
         compiled_pose.max_linear_mps = cap->second;
       }
+      if (const auto tolerance =
+              assets.pose_position_tolerance_m.find(step.target);
+          tolerance != assets.pose_position_tolerance_m.end()) {
+        if (!std::isfinite(tolerance->second) || tolerance->second <= 0.0) {
+          SetError(error, std::string{context} + ": pose '" + step.target +
+                              "' position_tolerance_m must be finite and > 0");
+          return false;
+        }
+        compiled_pose.position_tolerance_m = tolerance->second;
+      }
       if (field_dims.has_value()) {
         const std::optional<talos::geometry::SE2<double>> red_pose =
             TryFlipPose(blue_pose, assets.alliance_flip, *field_dims);

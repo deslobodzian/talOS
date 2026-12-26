@@ -48,6 +48,9 @@ struct RoutineAssets {
   // Slower top speed, m/s, for `drive_to` some of `poses` (onto a game piece,
   // say); the others use RoutineMotionConfig::straight_line's.
   std::map<std::string, double, std::less<>> pose_max_linear_mps;
+  // How close, m, `drive_to` must come to some of `poses` to have arrived, when
+  // that is closer than RoutineMotionConfig::follower's position_tolerance_m.
+  std::map<std::string, double, std::less<>> pose_position_tolerance_m;
   std::optional<FieldMirror> field_mirror;
   frc::trajectory::AllianceFlip alliance_flip =
       frc::trajectory::AllianceFlip::kRotate;
@@ -168,6 +171,7 @@ struct CompiledPose {
   talos::geometry::SE2<double> blue;
   std::optional<talos::geometry::SE2<double>> red;
   std::optional<double> max_linear_mps;
+  std::optional<double> position_tolerance_m;
 };
 
 struct CompiledLeafStep {

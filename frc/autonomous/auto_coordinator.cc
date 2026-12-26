@@ -323,7 +323,8 @@ AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
   (void)PositiveParam(node, "drive_timeout_s", options.default_drive_timeout_s);
 
   // Named poses for `drive_to <pose>` steps: [subsystems.<name>.pose.<id>],
-  // with an optional max_linear_mps below the subsystem's own.
+  // with an optional max_linear_mps and position_tolerance_m below the
+  // subsystem's own.
   for (const std::string& pname : hints.named_pose_keys) {
     const std::string x_key = "pose." + pname + ".x_m";
     const std::string y_key = "pose." + pname + ".y_m";
@@ -347,6 +348,16 @@ AutoCoordinator::LoadedConfig AutoCoordinator::LoadConfig(
         BadParameter(node, speed_key, "must not exceed max_linear_mps");
       }
       out.runner_assets.pose_max_linear_mps.emplace(pname, max_linear_mps);
+    }
+    const std::string tolerance_key = "pose." + pname + ".position_tolerance_m";
+    if (HasSubsystemParam(*out.robot_config, node.name(), tolerance_key)) {
+      const double tolerance_m = PositiveParam(
+          node, tolerance_key, out.drive_config.position_tolerance_m);
+      if (tolerance_m > out.drive_config.position_tolerance_m) {
+        BadParameter(node, tolerance_key,
+                     "must not exceed position_tolerance_m");
+      }
+      out.runner_assets.pose_position_tolerance_m.emplace(pname, tolerance_m);
     }
   }
 

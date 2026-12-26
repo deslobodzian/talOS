@@ -269,6 +269,50 @@ TEST(RoutineRunnerDriveTest, PoseSpeedLimitAppliesToThatDriveOnly) {
                    .has_value());
 }
 
+// REQ-CONTRACT-18: a pose's own position_tolerance_m keeps the drive to it
+// going until it is that close.
+TEST(RoutineRunnerDriveTest, PoseToleranceHoldsTheStepUntilThatClose) {
+  constexpr double kCoarseM = 0.20;
+  constexpr double kFineM = 0.005;
+  constexpr double kGoalXM = 4.0;
+  constexpr double kShoveM = 0.10;
+  ActionRegistry registry;
+  RoutineAssets assets;
+  assets.actions = &registry;
+  assets.poses["goal"] = MakePose(kGoalXM, 2.0, 0.0);
+  assets.poses["fine_goal"] = MakePose(kGoalXM, 2.0, 0.0);
+  assets.pose_position_tolerance_m["fine_goal"] = kFineM;
+  RoutineMotionConfig motion = MakeBaseMotionConfig();
+  motion.follower.position_tolerance_m = kCoarseM;
+
+  // The error left when the step ends, after a shove just short of the pose.
+  const auto final_error_m = [&](const std::string& step) {
+    auto runner = RoutineRunner::Create(std::vector<RoutineSpec>{{"r", {step}}},
+                                        assets, motion);
+    if (!runner.has_value()) return kGoalXM;
+    KinematicPlant plant{.pose = MakePose(1.0, 2.0, 0.0)};
+    runner->Start(0, TickTime(0), /*alliance_red=*/false);
+    bool shoved = false;
+    constexpr int kMaxTicks = 1000;
+    for (int t = 0; t < kMaxTicks; ++t) {
+      const RunnerOutput out = StepPlant(*runner, plant, t);
+      const double error_m = std::abs(plant.pose.translation().x() - kGoalXM);
+      if (out.phase == RunnerPhase::kFinished) return error_m;
+      if (!shoved && error_m < kFineM) {
+        plant.pose = MakePose(kGoalXM - kShoveM, 2.0, 0.0);
+        shoved = true;
+      }
+    }
+    return kGoalXM;
+  };
+  EXPECT_GT(final_error_m("drive_to goal"), 2.0 * kFineM);
+  EXPECT_LE(final_error_m("drive_to fine_goal"), kFineM);
+
+  assets.pose_position_tolerance_m["fine_goal"] = 0.0;
+  EXPECT_FALSE(RoutineRunner::Compile({"r", {"drive_to fine_goal"}}, assets)
+                   .has_value());
+}
+
 TEST(RoutineRunnerDriveTest,
      UnplannablePoseIsNonFatalRecoversAndBoundsByDeadline) {
   ActionRegistry registry;

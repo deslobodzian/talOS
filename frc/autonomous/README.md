@@ -110,7 +110,9 @@ steps = [
 ```
 
 A pose may set `max_linear_mps` to have `drive_to` approach it more slowly than
-the routine's own limit, e.g. onto a game piece.
+the routine's own limit, e.g. onto a game piece, and `position_tolerance_m` to
+have it come closer than the routine's own tolerance before the step ends, e.g.
+where it scores.
 
 Inside a `.path.json` event marker's `"action"` field, use a bare action name
 (`"collect_piece"`, equivalent to `start collect_piece`) or an explicit
