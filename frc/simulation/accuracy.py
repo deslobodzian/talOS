@@ -291,6 +291,7 @@ def overlay_config(
     studio_tbl = overrides.get("studio")
     if isinstance(studio_tbl, dict):
         studio_tbl.pop("field_glb", None)
+        studio_tbl.pop("robot_glb", None)
         if not studio_tbl:
             overrides.pop("studio", None)
     sim_tbl = overrides.get("simulation")

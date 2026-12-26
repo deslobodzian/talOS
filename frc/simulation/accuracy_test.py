@@ -21,6 +21,7 @@ from frc.simulation.accuracy import (
     camera_health_issues,
     camera_timing,
     interpolate_truth,
+    overlay_config,
     replay_config,
     scenario_config,
     score,
@@ -304,6 +305,19 @@ class ScoringTest(unittest.TestCase):
             score([])
         with self.assertRaises(ValueError):
             summary_markdown([])
+
+    def test_overlay_drops_the_studio_meshes_with_the_physics_plant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            physics = Path(tmp) / "robot_physics_sim.toml"
+            physics.write_text(
+                'include = "robot.toml"\n'
+                "[studio]\n"
+                'field_glb = "field.glb"\n'
+                'robot_glb = "robot.glb"\n',
+                encoding="utf-8",
+            )
+            overlay = tomllib.loads(overlay_config(physics, {}))
+        self.assertNotIn("studio", overlay)
 
     def test_single_vision_node_scoring_timing_and_overlays(self):
         cams = ("front_left", "rear_right")
