@@ -492,7 +492,9 @@ void MujocoGatewayExtension::Configure(
         .body_id = pm.body_id,
         .target_ignore_body_id = pm.body_id,
         .object_class = world::ObjectClass::GamePiece,
-        .class_id = pm.class_id,
+        // From 1: a detection's 0 is "type unknown", which the world tracker
+        // lets join a track of any type.
+        .class_id = pm.class_id + 1U,
         .radius_m = target_radius_m,
     });
   }

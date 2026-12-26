@@ -784,6 +784,7 @@ export function Pose3dSceneController({
             showMeta: layers.worldMeta,
             stale: worldIsStale,
             simPiecesActive,
+            pieces,
             nowMs: isLiveSmooth ? nowSec * 1000 : undefined
           })) {
         dirty = true;
