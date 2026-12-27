@@ -1,4 +1,4 @@
-// REQ-DEV-63: RunSteppedSim CLI safety (null/empty argv, --seed overflow and
+// RunSteppedSim CLI safety (null/empty argv, --seed overflow and
 // [simulation.noise].seed propagation, --speed validation/clamping) and
 // same-tick FmsStamp delivery on /hw/state/driver_station with trailing NUL.
 
