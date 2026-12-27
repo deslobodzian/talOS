@@ -45,6 +45,7 @@ export interface RoutineTabProps {
   activeRoutineIndex: number;
   isRoutineDirty: boolean;
   isDemo: boolean;
+  isViewerMode?: boolean;
   routineValidation: RoutineValidateResponse | null;
   routineEval: RoutineEvaluateSuccessResponse | null;
   paths: ProjectPathEntry[];
@@ -66,6 +67,11 @@ export interface RoutineTabProps {
   onAddStep: (step: string) => void;
   onRequestDeleteStep: (index: number) => void;
 }
+
+// WPILib-2027 center-origin field default when authoring a new start_pose.
+const DEFAULT_START_POSE_X_M = 0;
+const DEFAULT_START_POSE_Y_M = 0;
+const DEFAULT_START_POSE_YAW_RAD = 0;
 
 interface BranchDraft {
   verb: LeafRoutineVerb;
@@ -90,6 +96,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
   activeRoutineIndex,
   isRoutineDirty,
   isDemo,
+  isViewerMode = false,
   routineValidation,
   routineEval,
   paths,
@@ -126,7 +133,12 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
     return (
       <div className="field-group">
         <p className="inspector-empty">No routines defined yet.</p>
-        <button type="button" className="btn btn-primary" onClick={onCreateRoutine}>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={isViewerMode}
+          onClick={onCreateRoutine}
+        >
           <IconPlus />
           <span>New routine</span>
         </button>
@@ -170,6 +182,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
 
   const handleAddStepSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isViewerMode) return;
     if (isCompoundVerb(newVerb)) {
       const formatted = branches
         .map(b => formatLeafDraft(b, defaultTargetForLeaf(b.verb)))
@@ -195,19 +208,21 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
   const hasValidationErrors = Boolean(
     routineValidation && !routineValidation.ok,
   );
-  const saveDisabled = isDemo || hasValidationErrors;
+  const saveDisabled = isDemo || isViewerMode || hasValidationErrors;
   const saveTitle = isDemo
     ? 'Demo mode cannot write autonomous.toml to disk.'
-    : hasValidationErrors
-      ? 'Fix routine errors before saving autonomous.toml.'
-      : 'Preview unified diff and save autonomous.toml';
+    : isViewerMode
+      ? 'Viewer mode is read-only on narrow screens.'
+      : hasValidationErrors
+        ? 'Fix routine errors before saving autonomous.toml.'
+        : 'Preview unified diff and save autonomous.toml';
 
   const sp = routine.start_pose;
   const updateStartPose = (patch: Partial<Pose2D>) =>
     onUpdateStartPose({
-      x_m: sp?.x_m ?? 1.8,
-      y_m: sp?.y_m ?? 4.1,
-      yaw_rad: sp?.yaw_rad ?? 0,
+      x_m: sp?.x_m ?? DEFAULT_START_POSE_X_M,
+      y_m: sp?.y_m ?? DEFAULT_START_POSE_Y_M,
+      yaw_rad: sp?.yaw_rad ?? DEFAULT_START_POSE_YAW_RAD,
       ...patch,
     });
 
@@ -255,9 +270,14 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           <button
             type="button"
             className="btn btn-icon"
+            disabled={isViewerMode}
             onClick={onCreateRoutine}
             aria-label="New routine"
-            title="Create new routine"
+            title={
+              isViewerMode
+                ? 'Viewer mode is read-only on narrow screens.'
+                : 'Create new routine'
+            }
             data-testid="new-routine-button"
           >
             <IconPlus size={15} />
@@ -265,31 +285,43 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           <button
             type="button"
             className="btn btn-icon"
+            disabled={isViewerMode}
             onClick={onDuplicateRoutine}
             aria-label="Duplicate active routine"
-            title="Duplicate active routine"
+            title={
+              isViewerMode
+                ? 'Viewer mode is read-only on narrow screens.'
+                : 'Duplicate active routine'
+            }
           >
             <IconCopy size={15} />
           </button>
           <button
             type="button"
             className="btn btn-icon"
+            disabled={isViewerMode}
             onClick={onRenameRoutine}
             aria-label="Rename active routine"
-            title="Rename active routine"
+            title={
+              isViewerMode
+                ? 'Viewer mode is read-only on narrow screens.'
+                : 'Rename active routine'
+            }
           >
             <IconEdit size={15} />
           </button>
           <button
             type="button"
             className="btn btn-icon btn-danger"
-            disabled={routines.length <= 1}
+            disabled={isViewerMode || routines.length <= 1}
             onClick={onDeleteRoutine}
             aria-label="Delete active routine"
             title={
-              routines.length <= 1
-                ? 'At least one routine must remain'
-                : 'Delete active routine'
+              isViewerMode
+                ? 'Viewer mode is read-only on narrow screens.'
+                : routines.length <= 1
+                  ? 'At least one routine must remain'
+                  : 'Delete active routine'
             }
             data-testid="delete-routine-button"
           >
@@ -328,10 +360,19 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
           data-testid="start-pose-toggle"
         >
           <span className="section-title">Start pose</span>
-          <span className="item-meta">
-            {sp
-              ? `${sp.x_m.toFixed(2)}, ${sp.y_m.toFixed(2)} m · ${(sp.yaw_rad * RAD_TO_DEG).toFixed(0)}°`
-              : 'Not set'}
+          <span className="inline-badges">
+            <span className="item-meta">
+              {sp
+                ? `${sp.x_m.toFixed(2)}, ${sp.y_m.toFixed(2)} m · ${(sp.yaw_rad * RAD_TO_DEG).toFixed(0)}°`
+                : 'Not set'}
+            </span>
+            <span
+              className="dyn-chevron"
+              data-open={startPoseOpen || undefined}
+              aria-hidden="true"
+            >
+              <IconChevronDown size={15} />
+            </span>
           </span>
         </button>
 
@@ -344,7 +385,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                 unit="m"
                 step="0.05"
                 value={sp?.x_m ?? ''}
-                placeholder="1.80"
+                placeholder="0.00"
+                disabled={isViewerMode}
                 onNumber={v => updateStartPose({x_m: v})}
               />
               <NumberField
@@ -353,7 +395,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                 unit="m"
                 step="0.05"
                 value={sp?.y_m ?? ''}
-                placeholder="4.10"
+                placeholder="0.00"
+                disabled={isViewerMode}
                 onNumber={v => updateStartPose({y_m: v})}
               />
               <NumberField
@@ -363,6 +406,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                 step="1"
                 value={sp ? Number((sp.yaw_rad * RAD_TO_DEG).toFixed(1)) : ''}
                 placeholder="0"
+                disabled={isViewerMode}
                 onNumber={v =>
                   updateStartPose({
                     yaw_rad: Number(wrapAngleRad(v * DEG_TO_RAD).toFixed(4)),
@@ -374,6 +418,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
               <button
                 type="button"
                 className="btn btn-compact"
+                disabled={isViewerMode}
                 onClick={onMatchFirstPathStart}
               >
                 Match 1st path start
@@ -382,6 +427,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                 <button
                   type="button"
                   className="btn btn-compact"
+                  disabled={isViewerMode}
                   onClick={() => onUpdateStartPose(undefined)}
                 >
                   Clear
@@ -422,16 +468,20 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             const human = formatHumanStep(step);
             return (
               <li
-                key={`${i}-${step}`}
+                key={i}
                 className="step-row"
                 data-selected={isSel}
                 data-invalid={Boolean(errMsg)}
                 data-warn={Boolean(!errMsg && warnMsgs && warnMsgs.length > 0)}
-                draggable
-                onDragStart={() => setDragIdx(i)}
-                onDragOver={e => e.preventDefault()}
+                draggable={!isViewerMode}
+                onDragStart={() => {
+                  if (!isViewerMode) setDragIdx(i);
+                }}
+                onDragOver={e => {
+                  if (!isViewerMode) e.preventDefault();
+                }}
                 onDrop={() => {
-                  if (dragIdx !== null && dragIdx !== i) {
+                  if (!isViewerMode && dragIdx !== null && dragIdx !== i) {
                     onReorderStep(dragIdx, i);
                   }
                   setDragIdx(null);
@@ -443,7 +493,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                   className="step-select-btn"
                   onClick={() => onSelectStep(i)}
                   aria-current={isSel ? 'true' : undefined}
-                  title={`TOML: ${step}`}
+                  title={`${human.summary} — TOML: ${step}`}
                   data-raw-step={step}
                 >
                   <span className="step-index">{i + 1}.</span>
@@ -459,7 +509,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                   )}
                 </button>
 
-                {isSel && (
+                {isSel && !isViewerMode && (
                   <div className="step-actions">
                     <button
                       type="button"
@@ -508,7 +558,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
       )}
 
       <form className="field-group add-step-form" onSubmit={handleAddStepSubmit}>
-        <span className="section-title">Add step</span>
+        <h2 className="section-title">Add step</h2>
         <div className="field-group">
           <label className="field-label" htmlFor="new-step-verb">
             <span>Step type</span>
@@ -517,6 +567,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             id="new-step-verb"
             className="select"
             value={newVerb}
+            disabled={isViewerMode}
             aria-describedby="new-step-verb-hint"
             onChange={e => {
               setNewVerb(e.target.value as RoutineVerb);
@@ -548,6 +599,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                 placeholder={defaultTargetForLeaf(br.verb)}
                 listId={datalistForVerb(br.verb)}
                 canRemove={branches.length > 2}
+                disabled={isViewerMode}
                 idPrefix="new-branch"
                 ariaPrefix="Branch"
                 onVerbChange={verb => {
@@ -574,6 +626,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
               <button
                 type="button"
                 className="btn btn-compact"
+                disabled={isViewerMode}
                 onClick={() =>
                   setBranches(prev => [...prev, {verb: 'do', target: '', extra: ''}])
                 }
@@ -592,6 +645,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
               list={datalistForVerb(newVerb)}
               placeholder={defaultTargetForLeaf(newVerb)}
               value={newTarget}
+              disabled={isViewerMode}
               onChange={setNewTarget}
               testId="new-step-arg"
             />
@@ -604,6 +658,7 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                 min="0.01"
                 placeholder="Action default"
                 value={newExtra}
+                disabled={isViewerMode}
                 onRawChange={setNewExtra}
               />
             )}
@@ -615,13 +670,19 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                 min="0"
                 placeholder="Whole trajectory"
                 value={newExtra}
+                disabled={isViewerMode}
                 onRawChange={setNewExtra}
               />
             )}
           </>
         )}
 
-        <button type="submit" className="btn" data-testid="append-step-button">
+        <button
+          type="submit"
+          className="btn"
+          disabled={isViewerMode}
+          data-testid="append-step-button"
+        >
           <IconPlus size={15} />
           <span>Add step</span>
         </button>

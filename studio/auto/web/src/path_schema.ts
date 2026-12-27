@@ -217,10 +217,17 @@ function parseEvent(value: unknown, index: number): SpatialEventMarker {
   if (sM < 0) fail(`${label}.s_m must be >= 0`);
   const name = reqString(obj, 'name', label, 64);
   const rawAction = obj.action;
+  if (
+    rawAction !== undefined &&
+    rawAction !== null &&
+    typeof rawAction !== 'string'
+  ) {
+    fail(`${label}.action must be a string when present`);
+  }
   const action =
     typeof rawAction === 'string' && rawAction.trim().length > 0
       ? rawAction.trim().slice(0, 128)
-      : name;
+      : '';
   return {
     name,
     s_m: sM,

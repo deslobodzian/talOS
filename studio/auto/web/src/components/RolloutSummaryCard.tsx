@@ -95,6 +95,7 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
             <div className="rollout-headline">
               <strong
                 className="rollout-time mono"
+                data-tone={!rollout.finished ? 'error' : undefined}
                 data-testid="rollout-duration-value"
               >
                 {rollout.duration_s.toFixed(2)} s
@@ -151,13 +152,22 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
             className="rollout-clearance-row"
             data-testid="wall-clearance-readout"
           >
-              <span>
-                {wallClearance.collided ? 'Hits by ' : 'Tightest gap '}
-                <strong className="mono">
-                  {Math.abs(wallClearance.min_clearance_m * CM_PER_M).toFixed(1)}{' '}
-                  cm
-                </strong>
-              </span>
+            <span
+              className="rollout-clearance-metric"
+              data-tone={
+                wallClearance.collided
+                  ? 'error'
+                  : wallClearance.below_margin
+                    ? 'warn'
+                    : undefined
+              }
+            >
+              {wallClearance.collided ? 'Hits by ' : 'Tightest gap '}
+              <strong className="mono">
+                {Math.abs(wallClearance.min_clearance_m * CM_PER_M).toFixed(1)}{' '}
+                cm
+              </strong>
+            </span>
             <span
               className="status-tag dyn-override-badge"
               data-tone={
@@ -221,7 +231,10 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
                 </span>
               )}
             </div>
-            <span className="item-meta dyn-summary-line">
+            <span
+              className="item-meta dyn-summary-line"
+              title={`${plantLagMs} ms lag · ${pureDelayMs} ms delay`}
+            >
               {plantLagMs} ms lag · {pureDelayMs} ms delay
             </span>
           </div>

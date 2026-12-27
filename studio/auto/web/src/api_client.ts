@@ -65,6 +65,11 @@ export interface AutoApiClient {
 export const AUTO_BUILDER_DEMO_COMMAND =
   'bazel run //studio/auto:auto_builder -- --demo';
 
+const HTTP_STATUS_OK = 200;
+const HTTP_STATUS_NOT_FOUND = 404;
+const HTTP_STATUS_INTERNAL_ERROR = 500;
+const MAX_ERROR_BODY_PREVIEW_CHARS = 180;
+
 export class BackendUnavailableError extends Error {
   readonly status: number | null;
   readonly endpoint: string;
@@ -136,26 +141,54 @@ export class HttpAutoClient implements AutoApiClient {
     const isJson = contentType.toLowerCase().includes('application/json');
 
     // Static file server without C++ backend returns 404 HTML/plain text.
-    if (res.status === 404 && !isJson) {
+    if (res.status === HTTP_STATUS_NOT_FOUND && !isJson) {
       throw new BackendUnavailableError(
         endpoint,
         `No local auto_builder API found at ${endpoint} (HTTP 404). Start demo mode with: ${AUTO_BUILDER_DEMO_COMMAND}`,
-        404,
+        HTTP_STATUS_NOT_FOUND,
         true,
       );
     }
 
+    // Structured API error JSON on HTTP 500 (e.g. `reload_failed`, disk I/O
+    // errors) should return the parsed `{ok: false, code, error}` payload
+    // rather than misclassifying the backend as offline.
     if (
-      res.status >= 500 ||
-      (res.status === 404 && endpoint === '/api/project')
+      res.status === HTTP_STATUS_INTERNAL_ERROR &&
+      isJson &&
+      endpoint !== '/api/project'
+    ) {
+      try {
+        const parsed = (await res.json()) as unknown;
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          (parsed as {ok?: unknown}).ok === false
+        ) {
+          return parsed as T;
+        }
+      } catch {
+        // Fall through to BackendUnavailableError on malformed JSON.
+      }
+      throw new BackendUnavailableError(
+        endpoint,
+        `Backend returned HTTP ${HTTP_STATUS_INTERNAL_ERROR} for ${endpoint}`,
+        res.status,
+        false,
+      );
+    }
+
+    if (
+      res.status >= HTTP_STATUS_INTERNAL_ERROR ||
+      (res.status === HTTP_STATUS_NOT_FOUND && endpoint === '/api/project')
     ) {
       let bodyMsg = '';
       try {
-        bodyMsg = (await res.text()).slice(0, 180);
+        bodyMsg = (await res.text()).slice(0, MAX_ERROR_BODY_PREVIEW_CHARS);
       } catch {
         // ignore read error
       }
-      const isStatic404 = res.status === 404;
+      const isStatic404 = res.status === HTTP_STATUS_NOT_FOUND;
       const hint = isStatic404
         ? `. Start demo mode with: ${AUTO_BUILDER_DEMO_COMMAND}`
         : '';
@@ -168,7 +201,8 @@ export class HttpAutoClient implements AutoApiClient {
     }
 
     if (!isJson) {
-      const isStaticHtml = res.status === 200 || res.status === 404;
+      const isStaticHtml =
+        res.status === HTTP_STATUS_OK || res.status === HTTP_STATUS_NOT_FOUND;
       const hint = isStaticHtml
         ? `. Start demo mode with: ${AUTO_BUILDER_DEMO_COMMAND}`
         : '';

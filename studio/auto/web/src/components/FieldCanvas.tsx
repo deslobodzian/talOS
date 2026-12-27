@@ -8,16 +8,8 @@ import {
   clamp,
   computeFieldProjection,
   nearestArcLengthForPoint,
-  snapAngleRad,
-  transformAngleForAlliance,
-  transformPointForAlliance,
-  wrapAngleRad,
 } from '../field_math';
-import {
-  insertEventSorted,
-  insertWaypointAfter,
-  updateEventSorted,
-} from '../path_helpers';
+import {updateEventSorted} from '../path_helpers';
 import {useFieldBackground} from '../useFieldBackground';
 import {
   evaluateStampEligibility,
@@ -37,7 +29,6 @@ import type {
   RolloutSuccessResponse,
   RoutineEvaluateSuccessResponse,
   Selection,
-  SpatialEventMarker,
   SpatialPathSpec,
   TelemetryConnectionState,
   ThemeMode,
@@ -46,16 +37,20 @@ import type {
 import {
   applyGateBodyDrag,
   applyGateEndpointDrag,
+  applyHeadingDrag,
+  applyObstacleDrag,
+  applyPlacementTool,
+  applyTangentDrag,
+  applyWaypointDrag,
   applyZoneHandleDrag,
-  buildPlacedGate,
-  buildPlacedZone,
+  type CanvasViewState,
+  clampPanToViewport,
+  computeWheelZoomView,
+  DRAG_DEADBAND_PX,
+  type DragTarget,
 } from './canvas_drag';
 import {drawFieldScene, readCanvasPalette} from './canvas_draw';
-import {
-  findInsertAfterIndex,
-  hitTestFieldCanvas,
-  snapBluePoint,
-} from './canvas_hit';
+import {hitTestFieldCanvas, snapBluePoint} from './canvas_hit';
 import {FieldToolbar} from './FieldToolbar';
 import {IconClose, IconStamp} from './Icons';
 
@@ -66,6 +61,7 @@ export interface FieldCanvasProps {
   spec: SpatialPathSpec;
   evaluation: EvaluateSuccessResponse | null;
   rollout?: RolloutSuccessResponse | null;
+  rolloutLoading?: boolean;
   routineEval: RoutineEvaluateSuccessResponse | null;
   routineStartPose?: Pose2D;
   robotFootprint: RobotFootprint;
@@ -114,45 +110,12 @@ export interface FieldCanvasProps {
   onRequestStampPose: () => void;
 }
 
-type DragTarget =
-  | {kind: 'waypoint'; index: number; recorded: boolean}
-  | {kind: 'tangent'; index: number; sign: 1 | -1; recorded: boolean}
-  | {kind: 'heading'; index: number; recorded: boolean}
-  | {kind: 'gate_entry'; index: number; recorded: boolean}
-  | {kind: 'gate_exit'; index: number; recorded: boolean}
-  | {
-      kind: 'gate_body';
-      index: number;
-      startBlueX: number;
-      startBlueY: number;
-      origEntryX: number;
-      origEntryY: number;
-      origExitX: number;
-      origExitY: number;
-      recorded: boolean;
-    }
-  | {kind: 'zone_start'; index: number; recorded: boolean}
-  | {kind: 'zone_end'; index: number; recorded: boolean}
-  | {kind: 'obstacle'; index: number; recorded: boolean}
-  | {
-      kind: 'event';
-      index: number;
-      events: SpatialEventMarker[];
-      recorded: boolean;
-    }
-  | {
-      kind: 'pan';
-      startX: number;
-      startY: number;
-      origPanX: number;
-      origPanY: number;
-    };
-
 export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   field,
   spec,
   evaluation,
   rollout = null,
+  rolloutLoading = false,
   routineEval,
   routineStartPose,
   robotFootprint,
@@ -200,15 +163,30 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fieldBg = useFieldBackground(field);
+
   const [size, setSize] = useState({width: 760, height: 420});
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({x: 0, y: 0});
+  const [view, setView] = useState<CanvasViewState>({
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  });
+  const [dpr, setDpr] = useState(() =>
+    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+  );
   const [hintDismissed, setHintDismissed] = useState(false);
   const [cursorField, setCursorField] = useState<{
     x_m: number;
     y_m: number;
   } | null>(null);
+  const [hoverCursor, setHoverCursor] = useState<
+    'default' | 'grab' | 'pointer'
+  >('default');
+  const [isDragging, setIsDragging] = useState(false);
 
+  const sizeRef = useRef(size);
+  sizeRef.current = size;
+  const fieldRef = useRef(field);
+  fieldRef.current = field;
   const dragRef = useRef<DragTarget | null>(null);
   const rafRef = useRef<number>(0);
 
@@ -217,9 +195,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(entries => {
       const rect = entries[0]?.contentRect;
-      if (!rect) return;
-      const w = Math.max(200, Math.floor(rect.width));
-      const h = Math.max(200, Math.floor(rect.height));
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      const w = Math.max(1, Math.floor(rect.width));
+      const h = Math.max(1, Math.floor(rect.height));
       setSize(prev =>
         prev.width === w && prev.height === h ? prev : {width: w, height: h},
       );
@@ -228,31 +206,63 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     return () => ro.disconnect();
   }, []);
 
+  // Re-render crisply when moving the window between Retina and 1x displays.
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.matchMedia !== 'function'
+    ) {
+      return;
+    }
+    let mql: MediaQueryList | null = null;
+    const onDprChange = () => {
+      listen();
+    };
+    const listen = () => {
+      const nextDpr = window.devicePixelRatio || 1;
+      setDpr(prev => (prev === nextDpr ? prev : nextDpr));
+      mql = window.matchMedia(`(resolution: ${nextDpr}dppx)`);
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', onDprChange, {once: true});
+      }
+    };
+    listen();
+    return () => {
+      if (mql && typeof mql.removeEventListener === 'function') {
+        mql.removeEventListener('change', onDprChange);
+      }
+    };
+  }, []);
+
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.round(size.width * dpr);
-    const targetH = Math.round(size.height * dpr);
+    const activeDpr =
+      typeof window !== 'undefined' ? window.devicePixelRatio || dpr : dpr;
+    const targetW = Math.round(size.width * activeDpr);
+    const targetH = Math.round(size.height * activeDpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
     }
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.scale(activeDpr, activeDpr);
     const pal = readCanvasPalette();
     const proj = computeFieldProjection(
       size.width,
       size.height,
       field,
-      zoom,
-      pan.x,
-      pan.y,
+      view.zoom,
+      view.panX,
+      view.panY,
     );
+    // Read live telemetry directly from telemetryClient so the robot reticle
+    // renders at 60 Hz in lockstep with `telemetryClient.trail`.
+    const liveTelemetry = telemetryClient.getState();
     drawFieldScene({
       ctx,
       width: size.width,
@@ -263,6 +273,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       spec,
       evaluation,
       rollout,
+      rolloutLoading,
       routineEval,
       routineStartPose,
       robotFootprint,
@@ -280,27 +291,31 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       isEvalStale,
       fieldImage: fieldBg.image,
       fieldImageMarginM: fieldBg.marginM,
+      fieldImageIsCustom: fieldBg.isCustom,
+      fieldImageDimensionsM: fieldBg.presetDimensionsM,
       theme,
       showLiveTrail,
-      telemetry,
+      telemetry: liveTelemetry,
       trail: telemetryClient.trail,
     });
     ctx.restore();
   }, [
     alliance,
     apriltags,
+    dpr,
     evaluation,
     field,
     fieldBg.image,
+    fieldBg.isCustom,
     fieldBg.marginM,
+    fieldBg.presetDimensionsM,
     fieldKeepouts,
     flip,
     gridSnapM,
     isEvalStale,
-    pan.x,
-    pan.y,
     robotFootprint,
     rollout,
+    rolloutLoading,
     routineEval,
     routineStartPose,
     scrubS,
@@ -314,9 +329,11 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     size.width,
     spec,
     telemetry,
-    telemetryClient.trail,
+    telemetryClient,
     theme,
-    zoom,
+    view.panX,
+    view.panY,
+    view.zoom,
   ]);
 
   useEffect(() => {
@@ -334,119 +351,63 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
 
   const getLocalCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    return {px: e.clientX - rect.left, py: e.clientY - rect.top};
+    return {
+      px: e.clientX - rect.left,
+      py: e.clientY - rect.top,
+      width: rect.width > 0 ? rect.width : size.width,
+      height: rect.height > 0 ? rect.height : size.height,
+    };
+  };
+
+  const clearDrag = () => {
+    dragRef.current = null;
+    setIsDragging(false);
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const {px, py} = getLocalCoords(e);
+    const {px, py, width, height} = getLocalCoords(e);
     const proj = computeFieldProjection(
-      size.width,
-      size.height,
+      width,
+      height,
       field,
-      zoom,
-      pan.x,
-      pan.y,
+      view.zoom,
+      view.panX,
+      view.panY,
     );
     const displayPt = canvasToField(px, py, proj);
     const bluePt = snapBluePoint(displayPt, alliance, flip, field, gridSnapM);
 
-    if (e.button === 1 || e.shiftKey) {
+    if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
       e.currentTarget.setPointerCapture(e.pointerId);
       dragRef.current = {
         kind: 'pan',
         startX: e.clientX,
         startY: e.clientY,
-        origPanX: pan.x,
-        origPanY: pan.y,
+        origPanX: view.panX,
+        origPanY: view.panY,
       };
+      setIsDragging(true);
       return;
     }
 
-    if (!isViewerMode && tool === 'add_waypoint') {
-      const nextIdx = spec.waypoints.length;
-      onMutateSpec(prev => ({
-        ...prev,
-        waypoints: [
-          ...prev.waypoints,
-          {x_m: bluePt.x_m, y_m: bluePt.y_m, heading_rad: 0},
-        ],
-      }));
-      onSelect({kind: 'waypoint', index: nextIdx});
-      onToolChange('select');
-      return;
-    }
+    if (e.button !== 0) return;
 
-    if (!isViewerMode && tool === 'insert_waypoint') {
-      const afterIdx = findInsertAfterIndex(spec.waypoints, bluePt);
-      const {nextSpec, insertedIndex} = insertWaypointAfter(
+    if (!isViewerMode && tool !== 'select') {
+      const placed = applyPlacementTool({
+        tool,
         spec,
-        afterIdx,
         bluePt,
-      );
-      onMutateSpec(() => nextSpec);
-      onSelect({kind: 'waypoint', index: insertedIndex});
-      onToolChange('select');
-      return;
-    }
-
-    if (!isViewerMode && tool === 'add_obstacle') {
-      const nextIdx = spec.obstacles.length;
-      onMutateSpec(prev => ({
-        ...prev,
-        obstacles: [
-          ...prev.obstacles,
-          {
-            name: `obstacle_${nextIdx + 1}`,
-            x_m: bluePt.x_m,
-            y_m: bluePt.y_m,
-            radius_m: 0.4,
-          },
-        ],
-      }));
-      onSelect({kind: 'obstacle', index: nextIdx});
-      onToolChange('select');
-      return;
-    }
-
-    if (!isViewerMode && tool === 'add_gate') {
-      const {gate, index} = buildPlacedGate(spec, bluePt, field);
-      onMutateSpec(prev => ({
-        ...prev,
-        gates: [...(prev.gates ?? []), gate],
-      }));
-      onSelect({kind: 'gate', index});
-      onToolChange('select');
-      return;
-    }
-
-    if (!isViewerMode && tool === 'add_zone') {
-      const {nextSpec, index} = buildPlacedZone(spec, displayPt, evaluation);
-      onMutateSpec(() => nextSpec);
-      onSelect({kind: 'zone', index});
-      onToolChange('select');
-      return;
-    }
-
-    if (!isViewerMode && tool === 'add_event') {
-      const samples = evaluation?.samples ?? [];
-      const nearestS = nearestArcLengthForPoint(
-        samples,
-        displayPt.x_m,
-        displayPt.y_m,
-      );
-      const newEvent: SpatialEventMarker = {
-        name: `event_${spec.events.length + 1}`,
-        s_m: Number(nearestS.toFixed(2)),
-        action: defaultActionName || 'intake_on',
-      };
-      const {index: sortedIdx} = insertEventSorted(spec.events, newEvent);
-      onMutateSpec(prev => ({
-        ...prev,
-        events: insertEventSorted(prev.events, newEvent).events,
-      }));
-      onSelect({kind: 'event', index: sortedIdx});
-      onToolChange('select');
-      return;
+        displayPt,
+        field,
+        evaluation,
+        defaultActionName,
+      });
+      if (placed) {
+        onMutateSpec(() => placed.nextSpec);
+        onSelect(placed.selection);
+        onToolChange('select');
+        return;
+      }
     }
 
     const hit = hitTestFieldCanvas({
@@ -462,26 +423,36 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       isViewerMode,
     });
 
+    const baseDrag = {
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      activated: false,
+      recorded: false,
+    };
+
     if (hit.kind === 'tangent') {
       e.currentTarget.setPointerCapture(e.pointerId);
       dragRef.current = {
         kind: 'tangent',
         index: hit.index,
         sign: hit.sign,
-        recorded: false,
+        ...baseDrag,
       };
+      setIsDragging(true);
       return;
     }
     if (hit.kind === 'heading') {
       e.currentTarget.setPointerCapture(e.pointerId);
-      dragRef.current = {kind: 'heading', index: hit.index, recorded: false};
+      dragRef.current = {kind: 'heading', index: hit.index, ...baseDrag};
+      setIsDragging(true);
       return;
     }
     if (hit.kind === 'gate_entry' || hit.kind === 'gate_exit') {
       onSelect({kind: 'gate', index: hit.index});
       if (!isViewerMode) {
         e.currentTarget.setPointerCapture(e.pointerId);
-        dragRef.current = {kind: hit.kind, index: hit.index, recorded: false};
+        dragRef.current = {kind: hit.kind, index: hit.index, ...baseDrag};
+        setIsDragging(true);
       }
       return;
     }
@@ -499,8 +470,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
           origEntryY: gate.entry_y_m,
           origExitX: gate.exit_x_m,
           origExitY: gate.exit_y_m,
-          recorded: false,
+          ...baseDrag,
         };
+        setIsDragging(true);
       }
       return;
     }
@@ -508,7 +480,8 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       onSelect({kind: 'zone', index: hit.index});
       if (!isViewerMode) {
         e.currentTarget.setPointerCapture(e.pointerId);
-        dragRef.current = {kind: hit.kind, index: hit.index, recorded: false};
+        dragRef.current = {kind: hit.kind, index: hit.index, ...baseDrag};
+        setIsDragging(true);
       }
       return;
     }
@@ -516,7 +489,8 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       onSelect({kind: 'waypoint', index: hit.index});
       if (!isViewerMode) {
         e.currentTarget.setPointerCapture(e.pointerId);
-        dragRef.current = {kind: 'waypoint', index: hit.index, recorded: false};
+        dragRef.current = {kind: 'waypoint', index: hit.index, ...baseDrag};
+        setIsDragging(true);
       }
       return;
     }
@@ -529,8 +503,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
           kind: 'event',
           index: hit.index,
           events: spec.events.slice(),
-          recorded: false,
+          ...baseDrag,
         };
+        setIsDragging(true);
       }
       return;
     }
@@ -538,7 +513,8 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
       onSelect({kind: 'obstacle', index: hit.index});
       if (!isViewerMode) {
         e.currentTarget.setPointerCapture(e.pointerId);
-        dragRef.current = {kind: 'obstacle', index: hit.index, recorded: false};
+        dragRef.current = {kind: 'obstacle', index: hit.index, ...baseDrag};
+        setIsDragging(true);
       }
       return;
     }
@@ -550,40 +526,101 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const {px, py} = getLocalCoords(e);
+    const {px, py, width, height} = getLocalCoords(e);
     const proj = computeFieldProjection(
-      size.width,
-      size.height,
+      width,
+      height,
       field,
-      zoom,
-      pan.x,
-      pan.y,
+      view.zoom,
+      view.panX,
+      view.panY,
     );
     const displayPt = canvasToField(px, py, proj);
     setCursorField(displayPt);
 
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      if (tool === 'select') {
+        const hit = hitTestFieldCanvas({
+          px,
+          py,
+          displayPt,
+          proj,
+          spec,
+          evaluation,
+          alliance,
+          flip,
+          selection,
+          isViewerMode,
+        });
+        const nextCursor =
+          hit.kind === 'none'
+            ? 'default'
+            : hit.kind === 'path' || isViewerMode
+              ? 'pointer'
+              : 'grab';
+        setHoverCursor(prev => (prev === nextCursor ? prev : nextCursor));
+      }
+      return;
+    }
+
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      clearDrag();
+      return;
+    }
 
     if (drag.kind === 'pan') {
-      setPan({
-        x: drag.origPanX + (e.clientX - drag.startX),
-        y: drag.origPanY + (e.clientY - drag.startY),
-      });
+      const clamped = clampPanToViewport(
+        drag.origPanX + (e.clientX - drag.startX),
+        drag.origPanY + (e.clientY - drag.startY),
+        width,
+        height,
+        field,
+        view.zoom,
+      );
+      setView(prev =>
+        prev.panX === clamped.x && prev.panY === clamped.y
+          ? prev
+          : {...prev, panX: clamped.x, panY: clamped.y},
+      );
       return;
     }
     if (isViewerMode) return;
 
-    const shouldRecord = !drag.recorded;
-    if (shouldRecord) drag.recorded = true;
+    // Require >= 4 px pointer movement before mutating so click-to-select
+    // tremor never snaps off-grid waypoints onto the grid.
+    if (!drag.activated) {
+      if (
+        Math.hypot(
+          e.clientX - drag.startClientX,
+          e.clientY - drag.startClientY,
+        ) < DRAG_DEADBAND_PX
+      ) {
+        return;
+      }
+      drag.activated = true;
+    }
+
+    const commitDragMutation = (
+      updater: (prev: SpatialPathSpec) => SpatialPathSpec,
+    ) => {
+      const preview = updater(spec);
+      if (preview === spec) return;
+      const shouldRecord = !drag.recorded;
+      if (shouldRecord) drag.recorded = true;
+      onMutateSpec(updater, shouldRecord);
+    };
 
     if (drag.kind === 'event') {
       const samples = evaluation?.samples ?? [];
       if (samples.length === 0) return;
       const nextS = Number(
-        nearestArcLengthForPoint(samples, displayPt.x_m, displayPt.y_m).toFixed(2),
+        nearestArcLengthForPoint(samples, displayPt.x_m, displayPt.y_m).toFixed(
+          2,
+        ),
       );
       onScrubSChange(nextS);
+      if (drag.events[drag.index]?.s_m === nextS) return;
       const {events: nextEvs, index: nextIdx} = updateEventSorted(
         drag.events,
         drag.index,
@@ -594,11 +631,14 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         drag.index = nextIdx;
         onSelect({kind: 'event', index: nextIdx});
       }
+      const shouldRecord = !drag.recorded;
+      if (shouldRecord) drag.recorded = true;
       onMutateSpec(prev => ({...prev, events: nextEvs}), shouldRecord);
       return;
     }
 
     if (drag.kind === 'zone_start' || drag.kind === 'zone_end') {
+      const zoneWhich = drag.kind;
       const samples = evaluation?.samples ?? [];
       if (samples.length === 0) return;
       const totalLen = Math.max(0, evaluation?.total_length_m ?? 0);
@@ -610,9 +650,8 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         ).toFixed(2),
       );
       onScrubSChange(nextS);
-      onMutateSpec(
-        prev => applyZoneHandleDrag(prev, drag.index, drag.kind, nextS),
-        shouldRecord,
+      commitDragMutation(prev =>
+        applyZoneHandleDrag(prev, drag.index, zoneWhich, nextS),
       );
       return;
     }
@@ -620,98 +659,75 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     const bluePt = snapBluePoint(displayPt, alliance, flip, field, gridSnapM);
 
     if (drag.kind === 'gate_entry' || drag.kind === 'gate_exit') {
-      onMutateSpec(
-        prev => applyGateEndpointDrag(prev, drag.index, drag.kind, bluePt),
-        shouldRecord,
+      const gateWhich = drag.kind;
+      commitDragMutation(prev =>
+        applyGateEndpointDrag(prev, drag.index, gateWhich, bluePt),
       );
       return;
     }
 
     if (drag.kind === 'gate_body') {
-      onMutateSpec(
-        prev => applyGateBodyDrag(prev, drag.index, drag, bluePt, field),
-        shouldRecord,
+      commitDragMutation(prev =>
+        applyGateBodyDrag(prev, drag.index, drag, bluePt, field),
       );
       return;
     }
 
     if (drag.kind === 'waypoint') {
-      onMutateSpec(prev => {
-        const nextWps = prev.waypoints.slice();
-        const cur = nextWps[drag.index];
-        if (!cur) return prev;
-        nextWps[drag.index] = {...cur, x_m: bluePt.x_m, y_m: bluePt.y_m};
-        return {...prev, waypoints: nextWps};
-      }, shouldRecord);
+      commitDragMutation(prev => applyWaypointDrag(prev, drag.index, bluePt));
     } else if (drag.kind === 'tangent') {
-      const wp = spec.waypoints[drag.index];
-      if (!wp) return;
-      const wpDisplay = transformPointForAlliance(
-        wp.x_m,
-        wp.y_m,
-        alliance,
-        flip,
+      commitDragMutation(prev =>
+        applyTangentDrag(
+          prev,
+          drag.index,
+          drag.sign,
+          displayPt,
+          alliance,
+          flip,
+          angleSnap,
+        ),
       );
-      const dx = (displayPt.x_m - wpDisplay.x_m) * drag.sign;
-      const dy = (displayPt.y_m - wpDisplay.y_m) * drag.sign;
-      const dist = Math.hypot(dx, dy);
-      const displayAngle = snapAngleRad(Math.atan2(dy, dx), angleSnap);
-      const blueAngle = transformAngleForAlliance(displayAngle, alliance, flip);
-      onMutateSpec(prev => {
-        const nextWps = prev.waypoints.slice();
-        const cur = nextWps[drag.index];
-        if (!cur) return prev;
-        nextWps[drag.index] = {
-          ...cur,
-          tangent_rad: Number(wrapAngleRad(blueAngle).toFixed(4)),
-          tangent_strength: Number(clamp(dist / 0.55, 0.25, 4.0).toFixed(3)),
-        };
-        return {...prev, waypoints: nextWps};
-      }, shouldRecord);
     } else if (drag.kind === 'heading') {
-      const wp = spec.waypoints[drag.index];
-      if (!wp) return;
-      const wpDisplay = transformPointForAlliance(
-        wp.x_m,
-        wp.y_m,
-        alliance,
-        flip,
+      commitDragMutation(prev =>
+        applyHeadingDrag(
+          prev,
+          drag.index,
+          displayPt,
+          alliance,
+          flip,
+          angleSnap,
+        ),
       );
-      const displayAngle = snapAngleRad(
-        Math.atan2(displayPt.y_m - wpDisplay.y_m, displayPt.x_m - wpDisplay.x_m),
-        angleSnap,
-      );
-      const blueAngle = transformAngleForAlliance(displayAngle, alliance, flip);
-      onMutateSpec(prev => {
-        const nextWps = prev.waypoints.slice();
-        const cur = nextWps[drag.index];
-        if (!cur) return prev;
-        nextWps[drag.index] = {
-          ...cur,
-          heading_rad: Number(wrapAngleRad(blueAngle).toFixed(4)),
-        };
-        return {...prev, waypoints: nextWps};
-      }, shouldRecord);
     } else if (drag.kind === 'obstacle') {
-      onMutateSpec(prev => {
-        const nextObs = prev.obstacles.slice();
-        const cur = nextObs[drag.index];
-        if (!cur) return prev;
-        nextObs[drag.index] = {...cur, x_m: bluePt.x_m, y_m: bluePt.y_m};
-        return {...prev, obstacles: nextObs};
-      }, shouldRecord);
+      commitDragMutation(prev => applyObstacleDrag(prev, drag.index, bluePt));
     }
   };
 
-  // Attach non-passive wheel listener directly on the canvas so zoom prevents
-  // page scroll without triggering browser passive-event-listener warnings.
+  // Attach non-passive wheel listener directly on the canvas so cursor-anchored
+  // continuous zoom prevents page scroll without passive-listener warnings.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0) return;
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      setZoom(z => clamp(Number((z * factor).toFixed(3)), 0.7, 4.5));
+      const rect = canvas.getBoundingClientRect();
+      const width = rect.width > 0 ? rect.width : sizeRef.current.width;
+      const height = rect.height > 0 ? rect.height : sizeRef.current.height;
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+      setView(prev =>
+        computeWheelZoomView(
+          prev,
+          e.deltaY,
+          e.deltaMode,
+          px,
+          py,
+          width,
+          height,
+          fieldRef.current,
+        ),
+      );
     };
     canvas.addEventListener('wheel', onWheel, {passive: false});
     return () => canvas.removeEventListener('wheel', onWheel);
@@ -726,8 +742,14 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   const isStarterPath = spec.waypoints.length <= 2;
   const showGuidanceStrip = !isViewerMode && !hintDismissed;
   const guidanceCopy = isStarterPath
-    ? 'Starter path: pick Waypoint above to add points, drag orange/blue handles to shape curves, then press Play to preview.'
-    : 'Tip: Drag waypoints or tangent handles to reshape · Shift+drag to pan · Scroll to zoom · Press Space to play.';
+    ? 'Starter path: pick Waypoint above to add points, drag grey tangent handles or the heading knob to shape curves, then press Play to preview.'
+    : 'Tip: Drag waypoints, grey tangent handles, or the heading knob to reshape · Shift+drag to pan · Scroll to zoom · Press Space to play.';
+
+  const canvasCursor = isDragging
+    ? 'grabbing'
+    : !isViewerMode && tool !== 'select'
+      ? 'crosshair'
+      : hoverCursor;
 
   return (
     <>
@@ -766,17 +788,33 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         onUndo={onUndo}
         onRedo={onRedo}
         onFitView={() => {
-          setZoom(1);
-          setPan({x: 0, y: 0});
+          setView({zoom: 1, panX: 0, panY: 0});
         }}
       />
+
+      {fieldBg.loadError && (
+        <div
+          className="canvas-tip-bar"
+          role="status"
+          data-testid="field-bg-error"
+        >
+          <span
+            className="canvas-tip-text field-hud-stale"
+            title={fieldBg.loadError}
+          >
+            {fieldBg.loadError}
+          </span>
+        </div>
+      )}
 
       {showGuidanceStrip && (
         <div
           className="canvas-tip-bar"
           data-testid="canvas-guidance-bar"
         >
-          <span className="canvas-tip-text">{guidanceCopy}</span>
+          <span className="canvas-tip-text" title={guidanceCopy}>
+            {guidanceCopy}
+          </span>
           <button
             type="button"
             className="canvas-tip-close"
@@ -793,15 +831,16 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         <canvas
           ref={canvasRef}
           className="field-canvas"
+          style={{cursor: canvasCursor}}
           aria-label={`True-scale ${alliance} alliance field canvas for path ${spec.name}`}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
-          onPointerUp={() => {
-            dragRef.current = null;
-          }}
+          onPointerUp={clearDrag}
+          onPointerCancel={clearDrag}
+          onLostPointerCapture={clearDrag}
           onPointerLeave={() => {
-            dragRef.current = null;
             setCursorField(null);
+            setHoverCursor('default');
           }}
           data-testid="field-canvas"
         />

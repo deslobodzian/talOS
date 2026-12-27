@@ -20,6 +20,7 @@ import {
   type WebSocketFactory,
   type WebSocketLike,
 } from '@shared/ws_client';
+import {lerpAngleRad} from './field_math';
 import type {LivePoseSample, TelemetryConnectionState} from './types';
 
 export {
@@ -34,6 +35,18 @@ const STATE_EMIT_THROTTLE_MS = 120;
 const FRESHNESS_WATCHDOG_MS = 150;
 const REPLAY_TICK_MS = 50;
 const DEFAULT_POSE_STD_M = 0.02;
+const REPLAY_POSE_STD_M = 0.018;
+const REPLAY_PHASE_STEP = 0.015;
+const REPLAY_JITTER_AMPLITUDE_M = 0.012;
+const DEFAULT_REPLAY_WAYPOINTS: ReadonlyArray<{
+  x_m: number;
+  y_m: number;
+  heading_rad: number;
+}> = [
+  {x_m: -6.45, y_m: 0.0, heading_rad: 0},
+  {x_m: -3.25, y_m: 1.4, heading_rad: 0.3},
+  {x_m: -0.85, y_m: 1.6, heading_rad: 0},
+];
 
 export interface PoseTrailPoint {
   x_m: number;
@@ -134,6 +147,12 @@ export function evaluateStampEligibility(
     return {
       allowed: false,
       reason: 'Robot pose contains non-finite coordinates.',
+    };
+  }
+  if (!Number.isFinite(pose.pose_std_m) || pose.pose_std_m < 0) {
+    return {
+      allowed: false,
+      reason: 'Robot pose uncertainty (pose_std_m) is non-finite or negative.',
     };
   }
   return {
@@ -237,9 +256,18 @@ export class PitTelemetryClient {
       reconnectOnConstructError: true,
       onOpen: () => {
         this.socketOpen = true;
+        this.decoder.reset();
+        const pose = this.state.latest_pose;
+        const now = this.nowFn();
+        const age = pose !== null ? Math.max(0, now - pose.received_at_ms) : null;
+        const nextStatus =
+          pose === null || (age !== null && age < POSE_STALE_THRESHOLD_MS)
+            ? 'connected'
+            : 'stale';
         this.state = {
           ...this.state,
-          status: 'connected',
+          status: nextStatus,
+          age_ms: age,
           error: null,
         };
         this.emitState(true);
@@ -289,14 +317,7 @@ export class PitTelemetryClient {
     this.stopTimersAndSocket();
     this.trail.clear();
     const startMs = this.nowFn();
-    const pts =
-      waypoints.length >= 2
-        ? waypoints
-        : [
-            {x_m: 1.8, y_m: 4.1, heading_rad: 0},
-            {x_m: 5.0, y_m: 5.5, heading_rad: 0.3},
-            {x_m: 7.4, y_m: 5.7, heading_rad: 0},
-          ];
+    const pts = waypoints.length >= 2 ? waypoints : DEFAULT_REPLAY_WAYPOINTS;
     let phase = 0;
     this.state = {
       status: 'connected',
@@ -314,19 +335,19 @@ export class PitTelemetryClient {
       if (options?.freezeAfterMs !== undefined && now - startMs > options.freezeAfterMs) {
         return;
       }
-      phase = (phase + 0.015) % (pts.length - 1);
+      phase = (phase + REPLAY_PHASE_STEP) % (pts.length - 1);
       const seg = Math.floor(phase);
       const t = phase - seg;
       const a = pts[seg];
       const b = pts[seg + 1];
-      const jitterX = Math.sin(phase * 17) * 0.012;
-      const jitterY = Math.cos(phase * 13) * 0.012;
+      const jitterX = Math.sin(phase * 17) * REPLAY_JITTER_AMPLITUDE_M;
+      const jitterY = Math.cos(phase * 13) * REPLAY_JITTER_AMPLITUDE_M;
       this.ingestPose({
         x_m: a.x_m + (b.x_m - a.x_m) * t + jitterX,
         y_m: a.y_m + (b.y_m - a.y_m) * t + jitterY,
-        yaw_rad: a.heading_rad + (b.heading_rad - a.heading_rad) * t,
+        yaw_rad: lerpAngleRad(a.heading_rad, b.heading_rad, t),
         valid: true,
-        pose_std_m: 0.018,
+        pose_std_m: REPLAY_POSE_STD_M,
         received_at_ms: now,
         source: 'replay://pit-sample',
       });
@@ -366,10 +387,19 @@ export class PitTelemetryClient {
 
   // Test & deterministic-replay hook to push a pose sample directly.
   ingestPose(sample: LivePoseSample): void {
-    if (sample.valid && Number.isFinite(sample.x_m) && Number.isFinite(sample.y_m)) {
+    const validPose =
+      sample.valid &&
+      Number.isFinite(sample.x_m) &&
+      Number.isFinite(sample.y_m) &&
+      Number.isFinite(sample.yaw_rad);
+    if (validPose) {
       this.trail.push(sample.x_m, sample.y_m, sample.yaw_rad, sample.received_at_ms);
     }
-    const age = Math.max(0, this.nowFn() - sample.received_at_ms);
+    const validStd = Number.isFinite(sample.pose_std_m) && sample.pose_std_m >= 0;
+    const normalizedSample: LivePoseSample = validStd
+      ? sample
+      : {...sample, pose_std_m: Number.NaN};
+    const age = Math.max(0, this.nowFn() - normalizedSample.received_at_ms);
     const transportReady = this.isLiveTransportReady();
     const nextStatus =
       !transportReady || age >= POSE_STALE_THRESHOLD_MS ? 'stale' : 'connected';
@@ -378,7 +408,7 @@ export class PitTelemetryClient {
       ...this.state,
       status: nextStatus,
       age_ms: age,
-      latest_pose: sample,
+      latest_pose: normalizedSample,
       error: transportReady ? null : this.state.error,
     };
     this.emitFrame();
@@ -408,7 +438,9 @@ export class PitTelemetryClient {
       status: nextStatus,
       age_ms: age,
     };
-    this.emitState(changed || nextStatus === 'stale');
+    if (changed) {
+      this.emitState(true);
+    }
   }
 
   private handleTextFrame(data: string, target: string): void {
@@ -420,16 +452,21 @@ export class PitTelemetryClient {
         typeof parsed.y_m === 'number' &&
         typeof parsed.yaw_rad === 'number'
       ) {
+        const rawPoseStd = parsed.pose_std_m;
+        const poseStdM =
+          rawPoseStd === undefined || rawPoseStd === null
+            ? DEFAULT_POSE_STD_M
+            : typeof rawPoseStd === 'number' &&
+                Number.isFinite(rawPoseStd) &&
+                rawPoseStd >= 0
+              ? rawPoseStd
+              : Number.NaN;
         this.ingestPose({
           x_m: parsed.x_m,
           y_m: parsed.y_m,
           yaw_rad: parsed.yaw_rad,
           valid: parsed.valid !== false,
-          pose_std_m:
-            typeof parsed.pose_std_m === 'number' &&
-            Number.isFinite(parsed.pose_std_m)
-              ? parsed.pose_std_m
-              : DEFAULT_POSE_STD_M,
+          pose_std_m: poseStdM,
           received_at_ms:
             typeof parsed.received_at_ms === 'number' &&
             Number.isFinite(parsed.received_at_ms)
@@ -449,14 +486,27 @@ export class PitTelemetryClient {
       const snapshots = this.decoder.decodeAll(bytes);
       const snap = snapshots.at(-1);
       if (snap) {
-        const xStd = snap.channels['pose/x_std_m'] ?? DEFAULT_POSE_STD_M;
-        const yStd = snap.channels['pose/y_std_m'] ?? DEFAULT_POSE_STD_M;
+        const rawXStd = snap.channels['pose/x_std_m'];
+        const rawYStd = snap.channels['pose/y_std_m'];
+        const xStd = rawXStd === undefined ? DEFAULT_POSE_STD_M : rawXStd;
+        const yStd = rawYStd === undefined ? DEFAULT_POSE_STD_M : rawYStd;
+        const combinedStd =
+          Number.isFinite(xStd) &&
+          xStd >= 0 &&
+          Number.isFinite(yStd) &&
+          yStd >= 0
+            ? Math.hypot(xStd, yStd) / Math.SQRT2
+            : Number.NaN;
+        const poseStdM =
+          Number.isFinite(combinedStd) && combinedStd >= 0
+            ? combinedStd
+            : Number.NaN;
         this.ingestPose({
           x_m: snap.chassis.x,
           y_m: snap.chassis.y,
           yaw_rad: snap.chassis.yaw,
           valid: poseValid(snap),
-          pose_std_m: Math.hypot(xStd, yStd) / Math.SQRT2,
+          pose_std_m: poseStdM,
           received_at_ms: now,
           source: target,
         });

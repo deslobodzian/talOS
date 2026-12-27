@@ -105,7 +105,7 @@ export const OfflineBackendNotice: React.FC<OfflineBackendNoticeProps> = ({
         ? 'Physics solving, Choreo import, and routine validation run in the local C++ auto_builder server. Start demo mode locally:'
         : 'Waiting for local auto_builder backend to become reachable… Start demo mode or a robot workspace locally:'}
     </p>
-    <pre className="code-block" data-testid="demo-server-command">
+    <pre className="code-block" tabIndex={0} data-testid="demo-server-command">
       {AUTO_BUILDER_DEMO_COMMAND}
     </pre>
     <p className="inspector-hint">

@@ -18,6 +18,7 @@ import {
   PromptDialog,
   RedStampDialog,
   SaveRoutineDialog,
+  ShortcutsHelpDialog,
 } from './Dialogs';
 
 export interface ConfirmDialogState {
@@ -52,8 +53,10 @@ export interface AutoDialogsProps {
   activeRoutine: RoutineSpec | null;
   autonomousTomlPath: string;
   routineValidation: RoutineValidateResponse | null;
+  isValidatingRoutine?: boolean;
   isSavingRoutine: boolean;
   pitDialogOpen: boolean;
+  shortcutsHelpOpen?: boolean;
   telemetry: TelemetryConnectionState;
   showLiveTrail: boolean;
   manifestResult: RobotManifestResponse | null;
@@ -72,6 +75,7 @@ export interface AutoDialogsProps {
   onCheckManifest: (target: string) => void;
   onToggleTrail: (show: boolean) => void;
   onClosePitDialog: () => void;
+  onCloseShortcutsHelp?: () => void;
 }
 
 export const AutoDialogs: React.FC<AutoDialogsProps> = ({
@@ -83,8 +87,10 @@ export const AutoDialogs: React.FC<AutoDialogsProps> = ({
   activeRoutine,
   autonomousTomlPath,
   routineValidation,
+  isValidatingRoutine = false,
   isSavingRoutine,
   pitDialogOpen,
+  shortcutsHelpOpen = false,
   telemetry,
   showLiveTrail,
   manifestResult,
@@ -103,6 +109,7 @@ export const AutoDialogs: React.FC<AutoDialogsProps> = ({
   onCheckManifest,
   onToggleTrail,
   onClosePitDialog,
+  onCloseShortcutsHelp,
 }) => (
   <>
     <ConfirmDialog
@@ -139,6 +146,9 @@ export const AutoDialogs: React.FC<AutoDialogsProps> = ({
       autonomousTomlPath={autonomousTomlPath}
       unifiedDiff={routineValidation?.unified_diff ?? ''}
       warnings={routineValidation?.warnings ?? []}
+      errors={routineValidation?.errors ?? []}
+      isValidating={isValidatingRoutine}
+      validationOk={routineValidation?.ok === true}
       isSaving={isSavingRoutine}
       onConfirm={onConfirmSaveRoutine}
       onCancel={onCancelSaveRoutine}
@@ -174,5 +184,12 @@ export const AutoDialogs: React.FC<AutoDialogsProps> = ({
       onToggleTrail={onToggleTrail}
       onClose={onClosePitDialog}
     />
+
+    {onCloseShortcutsHelp && (
+      <ShortcutsHelpDialog
+        open={shortcutsHelpOpen}
+        onClose={onCloseShortcutsHelp}
+      />
+    )}
   </>
 );

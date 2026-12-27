@@ -4,7 +4,7 @@
 //   - Primary "Add to routine" / "Add to path" actions; C++ & Python code
 //     snippet generators neatly tucked inside a native `<details>` disclosure
 
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   type ActionCatalogEntry,
   type CatalogActionKind,
@@ -14,6 +14,8 @@ import {
   generatePythonActionSnippet,
 } from '../action_catalog';
 import {IconChevronDown, IconCopy, IconFlag, IconPlus, IconSearch} from './Icons';
+
+const CLIPBOARD_FEEDBACK_MS = 1600;
 
 export type ActionFilterKind = 'all' | CatalogActionKind;
 
@@ -64,6 +66,13 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
   const [expanded, setExpanded] = useState<ExpandedSnippet | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copyStatus, setCopyStatus] = useState('');
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const countByKind = {
     python: catalog.filter(a => a.kind === 'python').length,
@@ -132,9 +141,11 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
       await navigator.clipboard.writeText(snippet);
       setCopiedKey(key);
       setCopyStatus(`Copied ${langLabel} snippet for ${entry.name}`);
-      setTimeout(() => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
         setCopiedKey(prev => (prev === key ? null : prev));
-      }, 1600);
+      }, CLIPBOARD_FEEDBACK_MS);
     } catch {
       setCopyStatus(`Showing ${langLabel} snippet for ${entry.name}`);
     }
@@ -317,8 +328,13 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                   <button
                     type="button"
                     className="btn btn-compact"
+                    disabled={isViewerMode}
                     onClick={() => onAddActionToRoutine(entry.name)}
-                    title={`Append "do ${entry.name}" to the active routine`}
+                    title={
+                      isViewerMode
+                        ? 'Viewer mode is read-only on narrow screens.'
+                        : `Append "do ${entry.name}" to the active routine`
+                    }
                   >
                     <IconPlus size={13} />
                     <span>Add to routine</span>
@@ -373,6 +389,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                     {isExpanded && (
                       <pre
                         className="code-block action-snippet"
+                        tabIndex={0}
                         data-testid={`${expandedLang}-snippet-${entry.name}`}
                       >
                         {snippet}

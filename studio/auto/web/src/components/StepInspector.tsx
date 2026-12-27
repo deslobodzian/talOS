@@ -94,6 +94,7 @@ export const BranchDraftRow: React.FC<{
   placeholder: string;
   listId?: string;
   canRemove: boolean;
+  disabled?: boolean;
   idPrefix: string;
   ariaPrefix: string;
   onVerbChange: (verb: LeafRoutineVerb) => void;
@@ -109,6 +110,7 @@ export const BranchDraftRow: React.FC<{
   placeholder,
   listId,
   canRemove,
+  disabled = false,
   idPrefix,
   ariaPrefix,
   onVerbChange,
@@ -123,6 +125,7 @@ export const BranchDraftRow: React.FC<{
         aria-label={`${ariaPrefix} ${index + 1} verb`}
         className="select"
         value={verb}
+        disabled={disabled}
         onChange={e => onVerbChange(e.target.value as LeafRoutineVerb)}
       >
         {LEAF_ROUTINE_VERBS.map(v => (
@@ -135,6 +138,7 @@ export const BranchDraftRow: React.FC<{
         <button
           type="button"
           className="btn btn-icon btn-danger"
+          disabled={disabled}
           aria-label={`Remove branch ${index + 1}`}
           onClick={onRemove}
         >
@@ -149,6 +153,7 @@ export const BranchDraftRow: React.FC<{
       list={listId}
       placeholder={placeholder}
       value={target}
+      disabled={disabled}
       onChange={e => onTargetChange(e.target.value)}
     />
     {verb === 'do' && (
@@ -168,6 +173,7 @@ export const BranchDraftRow: React.FC<{
           min="0.01"
           placeholder="Default"
           value={extra}
+          disabled={disabled}
           onChange={e => onExtraChange(e.target.value)}
         />
       </div>
@@ -189,6 +195,7 @@ export const BranchDraftRow: React.FC<{
           min="0"
           placeholder="Whole"
           value={extra}
+          disabled={disabled}
           onChange={e => onExtraChange(e.target.value)}
         />
       </div>
@@ -206,6 +213,7 @@ export interface StepInspectorProps {
   poses: NamedPose[];
   actions: ActionSummary[];
   subsystems: string[];
+  isViewerMode?: boolean;
   onUpdateStep: (index: number, nextValue: string) => void;
 }
 
@@ -222,6 +230,8 @@ export interface StepDraft {
   timeout: string;
   split: string;
   branches: LeafBranchDraft[];
+  isUnknown?: boolean;
+  rawUnknown?: string;
 }
 
 export interface DefaultTargetContext {
@@ -315,7 +325,15 @@ export function parseStepDraft(raw: string): StepDraft {
     };
   }
 
-  return {verb: 'mpcc', target: trimmed, timeout: '', split: '', branches: []};
+  return {
+    verb: 'mpcc',
+    target: '',
+    timeout: '',
+    split: '',
+    branches: [],
+    isUnknown: true,
+    rawUnknown: trimmed,
+  };
 }
 
 export function formatLeafDraftStep(leaf: LeafBranchDraft): string {
@@ -331,6 +349,9 @@ export function formatLeafDraftStep(leaf: LeafBranchDraft): string {
 }
 
 export function formatStepDraft(draft: StepDraft): string {
+  if (draft.isUnknown && draft.rawUnknown !== undefined) {
+    return draft.rawUnknown;
+  }
   if (isCompoundVerb(draft.verb)) {
     return `${draft.verb} ${draft.branches.map(formatLeafDraftStep).join(' & ')}`;
   }
@@ -368,13 +389,17 @@ export function switchStepDraftVerb(
     return {verb: nextVerb, target: '', timeout: '', split: '', branches};
   }
   const keepTarget =
-    areVerbsTargetCompatible(prev.verb, nextVerb) && prev.target.trim().length > 0;
+    !prev.isUnknown &&
+    areVerbsTargetCompatible(prev.verb, nextVerb) &&
+    prev.target.trim().length > 0;
   return {
     verb: nextVerb,
     target: keepTarget ? prev.target.trim() : defaultTargetForVerb(nextVerb, ctx),
-    timeout: prev.verb === nextVerb ? prev.timeout : '',
-    split: prev.verb === nextVerb ? prev.split : '',
+    timeout: !prev.isUnknown && prev.verb === nextVerb ? prev.timeout : '',
+    split: !prev.isUnknown && prev.verb === nextVerb ? prev.split : '',
     branches: [],
+    isUnknown: false,
+    rawUnknown: undefined,
   };
 }
 
@@ -402,6 +427,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
   poses,
   actions,
   subsystems,
+  isViewerMode = false,
   onUpdateStep,
 }) => {
   const [draft, setDraft] = useState<StepDraft>(() => parseStepDraft(rawStep));
@@ -505,18 +531,26 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
         <select
           id="step-verb"
           className="select"
-          value={draft.verb}
+          value={draft.isUnknown ? '__unknown__' : draft.verb}
+          disabled={isViewerMode}
           aria-describedby="step-verb-hint"
-          onChange={e =>
+          onChange={e => {
+            const nextVal = e.target.value;
+            if (nextVal === '__unknown__') return;
             commitDraft(
               switchStepDraftVerb(
                 draft,
-                e.target.value as RoutineVerb,
+                nextVal as RoutineVerb,
                 targetCtx,
               ),
-            )
-          }
+            );
+          }}
         >
+          {draft.isUnknown && (
+            <option value="__unknown__" disabled>
+              Unrecognized syntax
+            </option>
+          )}
           {ROUTINE_VERBS.map(v => (
             <option key={v} value={v}>
               {getVerbMetadata(v).title}
@@ -524,15 +558,27 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
           ))}
         </select>
         <p id="step-verb-hint" className="field-hint">
-          {verbMeta.hint}
+          {draft.isUnknown
+            ? 'Unrecognized step verb. Edit the raw TOML expression below or pick a step type above.'
+            : verbMeta.hint}
         </p>
       </div>
 
-      {isCompoundVerb(draft.verb) ? (
+      {draft.isUnknown ? (
+        <div
+          className="notice-box"
+          data-tone="warn"
+          data-testid="step-unknown-notice"
+        >
+          Raw step <span className="mono">{rawStep || '(empty)'}</span> does not
+          match a known verb. Edit it in Raw TOML below or choose a step type to
+          replace it.
+        </div>
+      ) : isCompoundVerb(draft.verb) ? (
         <div className="field-group">
-          <span className="section-title">
+          <h3 className="section-title">
             Branches ({draft.branches.length})
-          </span>
+          </h3>
           {draft.branches.map((br, bi) => (
             <BranchDraftRow
               key={bi}
@@ -543,6 +589,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
               placeholder={defaultTargetForVerb(br.verb, targetCtx)}
               listId={listIdFor(br.verb)}
               canRemove={draft.branches.length > 2}
+              disabled={isViewerMode}
               idPrefix="insp-branch"
               ariaPrefix="Edit branch"
               onVerbChange={nextVerb =>
@@ -574,6 +621,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
             <button
               type="button"
               className="btn btn-compact"
+              disabled={isViewerMode}
               onClick={() =>
                 commitDraft({
                   ...draft,
@@ -604,6 +652,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
             list={listIdFor(draft.verb)}
             placeholder={defaultTargetForVerb(draft.verb, targetCtx)}
             value={draft.target}
+            disabled={isViewerMode}
             onChange={target => commitDraft({...draft, target})}
           >
             {renderActionRequirements(draft.verb, draft.target)}
@@ -619,6 +668,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
               min="0.01"
               placeholder="Action default"
               value={draft.timeout}
+              disabled={isViewerMode}
               onRawChange={timeout => commitDraft({...draft, timeout})}
             />
           )}
@@ -632,6 +682,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
               min="0"
               placeholder="Whole trajectory"
               value={draft.split}
+              disabled={isViewerMode}
               onRawChange={split => commitDraft({...draft, split})}
             />
           )}
@@ -640,6 +691,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
 
       <details
         className="collapsible-box dyn-disclosure"
+        open={draft.isUnknown ? true : undefined}
         data-testid="raw-step-disclosure"
       >
         <summary className="collapsible-toggle">
@@ -654,6 +706,7 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
             label="Raw step expression"
             hint="Direct autonomous.toml syntax. Edits sync with the fields above."
             value={rawStep}
+            disabled={isViewerMode}
             onChange={val => onUpdateStep(stepIndex, val)}
           />
         </div>

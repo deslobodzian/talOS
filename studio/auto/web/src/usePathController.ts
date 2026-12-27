@@ -17,6 +17,7 @@ import {
   parsePathJson,
   pathSpecHash,
 } from './path_schema';
+import {primaryModLabel} from './useAutoKeyboardShortcuts';
 import type {
   DiskConflictDetail,
   FieldDimensions,
@@ -32,6 +33,12 @@ import type {
 const DEFAULT_GATE_HALF_SPAN_M = 0.75;
 const DEFAULT_GATE_CORRIDOR_M = 0.25;
 const GATE_FIELD_EDGE_MARGIN_M = 0.2;
+const DEFAULT_ZONE_FALLBACK_LENGTH_M = 6;
+const DEFAULT_ZONE_START_FRACTION = 0.25;
+const DEFAULT_ZONE_END_FRACTION = 0.55;
+const MIN_ZONE_SPAN_M = 0.5;
+const DEFAULT_ZONE_MAX_SPEED_MPS = 2.5;
+const HISTORY_LIMIT = 80;
 
 export interface PathDiskConflict extends DiskConflictDetail {
   kind: 'path';
@@ -40,12 +47,108 @@ export interface PathDiskConflict extends DiskConflictDetail {
   pathIndex: number;
 }
 
-const HISTORY_LIMIT = 80;
+export interface PathUndoStacks {
+  undoStack: SpatialPathSpec[];
+  redoStack: SpatialPathSpec[];
+}
+
+const EMPTY_UNDO_STACKS: PathUndoStacks = {
+  undoStack: [],
+  redoStack: [],
+};
 
 export interface PathHistoryState {
   paths: ProjectPathEntry[];
+  // Per-file_path undo/redo stacks so switching paths preserves history and
+  // deleting a path can never pop its history into a surviving neighbor.
+  historyByFilePath?: Record<string, PathUndoStacks>;
+  // Mirrors the last-mutated path's stacks for backwards compatibility with
+  // direct pure-helper callers.
   undoStack: SpatialPathSpec[];
   redoStack: SpatialPathSpec[];
+}
+
+function getStacksForEntry(
+  state: PathHistoryState,
+  filePath: string,
+): PathUndoStacks {
+  if (state.historyByFilePath) {
+    return state.historyByFilePath[filePath] ?? EMPTY_UNDO_STACKS;
+  }
+  return {undoStack: state.undoStack, redoStack: state.redoStack};
+}
+
+export function sanitizeSelectionForSpec(
+  selection: Selection,
+  spec: SpatialPathSpec | null,
+): Selection {
+  if (!selection || selection.kind === 'step') return selection;
+  if (!spec || selection.index < 0) return null;
+  const counts: Record<Exclude<NonNullable<Selection>['kind'], 'step'>, number> = {
+    waypoint: spec.waypoints.length,
+    zone: spec.zones.length,
+    gate: (spec.gates ?? []).length,
+    obstacle: spec.obstacles.length,
+    event: spec.events.length,
+  };
+  return selection.index < counts[selection.kind] ? selection : null;
+}
+
+export function remapSelectionForReverse(
+  selection: Selection,
+  prevSpec: SpatialPathSpec,
+  reversedSpec: SpatialPathSpec,
+): Selection {
+  if (!selection || selection.kind === 'step') return selection;
+  if (selection.kind === 'waypoint') {
+    const mapped = prevSpec.waypoints.length - 1 - selection.index;
+    return mapped >= 0 && mapped < reversedSpec.waypoints.length
+      ? {kind: 'waypoint', index: mapped}
+      : null;
+  }
+  if (selection.kind === 'zone') {
+    const prevZone = prevSpec.zones[selection.index];
+    const mapped = prevZone
+      ? reversedSpec.zones.findIndex(z => z.name === prevZone.name)
+      : -1;
+    return mapped >= 0 ? {kind: 'zone', index: mapped} : null;
+  }
+  if (selection.kind === 'event') {
+    const prevEv = prevSpec.events[selection.index];
+    const mapped = prevEv
+      ? reversedSpec.events.findIndex(
+          ev => ev.name === prevEv.name && ev.action === prevEv.action,
+        )
+      : -1;
+    return mapped >= 0 ? {kind: 'event', index: mapped} : null;
+  }
+  return sanitizeSelectionForSpec(selection, reversedSpec);
+}
+
+function replaceEntryWithStacks(
+  state: PathHistoryState,
+  activePathIndex: number,
+  entry: ProjectPathEntry,
+  nextSpec: SpatialPathSpec,
+  nextStacks: PathUndoStacks,
+): PathHistoryState {
+  const nextPaths = state.paths.slice();
+  nextPaths[activePathIndex] = {
+    ...entry,
+    name: nextSpec.name,
+    sha256: pathSpecHash(nextSpec),
+    canonical_json: undefined,
+    spec: nextSpec,
+  };
+  return {
+    paths: nextPaths,
+    historyByFilePath: {
+      ...(state.historyByFilePath ?? {}),
+      [entry.file_path]: nextStacks,
+    },
+    undoStack: nextStacks.undoStack,
+    redoStack: nextStacks.redoStack,
+  };
 }
 
 export function applyPathMutation(
@@ -58,21 +161,13 @@ export function applyPathMutation(
   if (!entry) return state;
   const nextSpec = updater(entry.spec);
   if (nextSpec === entry.spec) return state;
-  const nextPaths = state.paths.slice();
-  nextPaths[activePathIndex] = {
-    ...entry,
-    name: nextSpec.name,
-    sha256: pathSpecHash(nextSpec),
-    canonical_json: undefined,
-    spec: nextSpec,
-  };
-  return {
-    paths: nextPaths,
+  const curStacks = getStacksForEntry(state, entry.file_path);
+  return replaceEntryWithStacks(state, activePathIndex, entry, nextSpec, {
     undoStack: recordHistory
-      ? [...state.undoStack.slice(-HISTORY_LIMIT + 1), entry.spec]
-      : state.undoStack,
-    redoStack: recordHistory ? [] : state.redoStack,
-  };
+      ? [...curStacks.undoStack.slice(-HISTORY_LIMIT + 1), entry.spec]
+      : curStacks.undoStack,
+    redoStack: recordHistory ? [] : curStacks.redoStack,
+  });
 }
 
 export function applyPathUndo(
@@ -80,21 +175,14 @@ export function applyPathUndo(
   activePathIndex: number,
 ): PathHistoryState {
   const entry = state.paths[activePathIndex];
-  if (!entry || state.undoStack.length === 0) return state;
-  const prevSpec = state.undoStack[state.undoStack.length - 1];
-  const nextPaths = state.paths.slice();
-  nextPaths[activePathIndex] = {
-    ...entry,
-    name: prevSpec.name,
-    sha256: pathSpecHash(prevSpec),
-    canonical_json: undefined,
-    spec: prevSpec,
-  };
-  return {
-    paths: nextPaths,
-    undoStack: state.undoStack.slice(0, -1),
-    redoStack: [...state.redoStack, entry.spec],
-  };
+  if (!entry) return state;
+  const curStacks = getStacksForEntry(state, entry.file_path);
+  if (curStacks.undoStack.length === 0) return state;
+  const prevSpec = curStacks.undoStack[curStacks.undoStack.length - 1];
+  return replaceEntryWithStacks(state, activePathIndex, entry, prevSpec, {
+    undoStack: curStacks.undoStack.slice(0, -1),
+    redoStack: [...curStacks.redoStack, entry.spec],
+  });
 }
 
 export function applyPathRedo(
@@ -102,21 +190,60 @@ export function applyPathRedo(
   activePathIndex: number,
 ): PathHistoryState {
   const entry = state.paths[activePathIndex];
-  if (!entry || state.redoStack.length === 0) return state;
-  const nextSpec = state.redoStack[state.redoStack.length - 1];
-  const nextPaths = state.paths.slice();
-  nextPaths[activePathIndex] = {
-    ...entry,
-    name: nextSpec.name,
-    sha256: pathSpecHash(nextSpec),
-    canonical_json: undefined,
-    spec: nextSpec,
+  if (!entry) return state;
+  const curStacks = getStacksForEntry(state, entry.file_path);
+  if (curStacks.redoStack.length === 0) return state;
+  const nextSpec = curStacks.redoStack[curStacks.redoStack.length - 1];
+  return replaceEntryWithStacks(state, activePathIndex, entry, nextSpec, {
+    undoStack: [...curStacks.undoStack, entry.spec],
+    redoStack: curStacks.redoStack.slice(0, -1),
+  });
+}
+
+export function applyPathDelete(
+  state: PathHistoryState,
+  deleteIndex: number,
+): PathHistoryState {
+  const target = state.paths[deleteIndex];
+  if (!target) return state;
+  const nextPaths = state.paths.filter((_, i) => i !== deleteIndex);
+  const nextMap: Record<string, PathUndoStacks> = {
+    ...(state.historyByFilePath ?? {}),
   };
+  delete nextMap[target.file_path];
+  const nextActiveIdx = Math.max(0, deleteIndex - 1);
+  const surviving = nextPaths[nextActiveIdx];
+  const survivingStacks = surviving
+    ? (nextMap[surviving.file_path] ?? EMPTY_UNDO_STACKS)
+    : EMPTY_UNDO_STACKS;
   return {
     paths: nextPaths,
-    undoStack: [...state.undoStack, entry.spec],
-    redoStack: state.redoStack.slice(0, -1),
+    historyByFilePath: nextMap,
+    undoStack: survivingStacks.undoStack,
+    redoStack: survivingStacks.redoStack,
   };
+}
+
+export function migratePathHistoryOnRename(
+  historyByFilePath: Record<string, PathUndoStacks> | undefined,
+  fromFilePath: string,
+  toFilePath: string,
+  nextName: string,
+): Record<string, PathUndoStacks> {
+  const nextMap: Record<string, PathUndoStacks> = {
+    ...(historyByFilePath ?? {}),
+  };
+  const existing = nextMap[fromFilePath];
+  if (fromFilePath !== toFilePath) {
+    delete nextMap[fromFilePath];
+  }
+  if (existing) {
+    nextMap[toFilePath] = {
+      undoStack: existing.undoStack.map(s => ({...s, name: nextName})),
+      redoStack: existing.redoStack.map(s => ({...s, name: nextName})),
+    };
+  }
+  return nextMap;
 }
 
 // Computes the authoritative saved on-disk hash after `/api/path/rename`.
@@ -193,10 +320,13 @@ export interface UsePathControllerParams {
   mountedRef: React.RefObject<boolean>;
   dialogs: DialogCallbacks;
   onSelect: (sel: Selection) => void;
+  onValidateSelection?: (spec: SpatialPathSpec | null) => void;
   onResetScrub: () => void;
+  onStopPlayback?: () => void;
   onBackendError: (msg: string | null) => void;
   onConfigShaUpdate: (sha: string) => void;
   onSaveError: (msg: string | null) => void;
+  onActionError?: (msg: string | null) => void;
   onDiskConflict?: (conflict: PathDiskConflict | null) => void;
   onStatusMessage?: (msg: string) => void;
 }
@@ -208,18 +338,30 @@ export function usePathController(params: UsePathControllerParams) {
     mountedRef,
     dialogs,
     onSelect,
+    onValidateSelection,
     onResetScrub,
+    onStopPlayback,
     onBackendError,
     onConfigShaUpdate,
     onSaveError,
+    onActionError,
     onDiskConflict,
     onStatusMessage,
   } = params;
+
+  const reportActionError = useCallback(
+    (msg: string | null) => {
+      if (onActionError) onActionError(msg);
+      else onSaveError(msg);
+    },
+    [onActionError, onSaveError],
+  );
 
   // Cohesive history state updated purely so React StrictMode double-renders
   // can never push or pop duplicate undo/redo entries.
   const [history, setHistory] = useState<PathHistoryState>({
     paths: [],
+    historyByFilePath: {},
     undoStack: [],
     redoStack: [],
   });
@@ -228,11 +370,14 @@ export function usePathController(params: UsePathControllerParams) {
   const [isSaving, setIsSaving] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const {paths, undoStack, redoStack} = history;
+  const {paths} = history;
+  const historyRef = useRef(history);
+  historyRef.current = history;
   const pathsRef = useRef(paths);
   pathsRef.current = paths;
   const savedHashesRef = useRef(savedHashes);
   savedHashesRef.current = savedHashes;
+  const isSavingRef = useRef(false);
 
   const setPaths = useCallback(
     (
@@ -251,7 +396,12 @@ export function usePathController(params: UsePathControllerParams) {
 
   const initFromProject = useCallback(
     (loaded: ProjectResponse, preserveFilePath?: string) => {
-      setHistory({paths: loaded.paths, undoStack: [], redoStack: []});
+      setHistory({
+        paths: loaded.paths,
+        historyByFilePath: {},
+        undoStack: [],
+        redoStack: [],
+      });
       setSavedHashes(loaded.paths.map(p => pathSpecHash(p.spec)));
       const preservedIdx = preserveFilePath
         ? loaded.paths.findIndex(p => p.file_path === preserveFilePath)
@@ -264,6 +414,10 @@ export function usePathController(params: UsePathControllerParams) {
 
   const activeEntry = paths[activePathIndex] ?? null;
   const activeSpec = activeEntry?.spec ?? null;
+  const activeStacks = activeEntry
+    ? getStacksForEntry(history, activeEntry.file_path)
+    : EMPTY_UNDO_STACKS;
+  const isActivePathUnsaved = savedHashes[activePathIndex] === '';
 
   const currentHashes = useMemo(
     () => paths.map(p => pathSpecHash(p.spec)),
@@ -282,15 +436,12 @@ export function usePathController(params: UsePathControllerParams) {
     (idx: number, options?: {preserveSelection?: boolean}) => {
       setActivePathIndex(idx);
       if (!options?.preserveSelection) onSelect(null);
-      setHistory(prev =>
-        prev.undoStack.length === 0 && prev.redoStack.length === 0
-          ? prev
-          : {...prev, undoStack: [], redoStack: []},
-      );
+      onStopPlayback?.();
       onResetScrub();
       onSaveError(null);
+      onActionError?.(null);
     },
-    [onResetScrub, onSaveError, onSelect],
+    [onActionError, onResetScrub, onSaveError, onSelect, onStopPlayback],
   );
 
   const mutateActiveSpec = useCallback(
@@ -302,81 +453,88 @@ export function usePathController(params: UsePathControllerParams) {
         applyPathMutation(prev, activePathIndex, updater, recordHistory),
       );
       onSaveError(null);
+      onActionError?.(null);
     },
-    [activePathIndex, onSaveError],
+    [activePathIndex, onActionError, onSaveError],
   );
 
   const handleUndo = useCallback(() => {
+    const nextState = applyPathUndo(historyRef.current, activePathIndex);
     setHistory(prev => applyPathUndo(prev, activePathIndex));
-  }, [activePathIndex]);
+    if (nextState !== historyRef.current) {
+      onValidateSelection?.(nextState.paths[activePathIndex]?.spec ?? null);
+    }
+  }, [activePathIndex, onValidateSelection]);
 
   const handleRedo = useCallback(() => {
+    const nextState = applyPathRedo(historyRef.current, activePathIndex);
     setHistory(prev => applyPathRedo(prev, activePathIndex));
-  }, [activePathIndex]);
+    if (nextState !== historyRef.current) {
+      onValidateSelection?.(nextState.paths[activePathIndex]?.spec ?? null);
+    }
+  }, [activePathIndex, onValidateSelection]);
 
   const handleSavePath = useCallback(
     async (
       force = false,
-      targetOverride?: {
-        filePath: string;
-        spec: SpatialPathSpec;
-        pathIndex: number;
-      },
+      targetOverride?: {filePath: string; spec: SpatialPathSpec; pathIndex: number},
     ) => {
-      const target = targetOverride
-        ? targetOverride
-        : activeEntry
-          ? {
-              filePath: activeEntry.file_path,
-              spec: activeEntry.spec,
-              pathIndex: activePathIndex,
-            }
-          : null;
+      if (isDemo || isSavingRef.current) return;
+      const target =
+        targetOverride ??
+        (activeEntry
+          ? {filePath: activeEntry.file_path, spec: activeEntry.spec, pathIndex: activePathIndex}
+          : null);
       if (!target) return;
+      const {filePath: savedFilePath, spec: savedSpec} = target;
+      const savedSpecHash = pathSpecHash(savedSpec);
+      isSavingRef.current = true;
       setIsSaving(true);
       onSaveError(null);
       try {
         const res = await activeClient.savePath({
-          file_path: target.filePath,
-          spec: target.spec,
+          file_path: savedFilePath,
+          spec: savedSpec,
           ...(force ? {force: true} : {}),
         });
         if (!mountedRef.current) return;
         if (res.ok) {
           onDiskConflict?.(null);
           setSavedHashes(prev => {
+            const liveIdx = pathsRef.current.findIndex(p => p.file_path === savedFilePath);
+            if (liveIdx < 0 || liveIdx >= prev.length) return prev;
             const next = prev.slice();
-            if (target.pathIndex >= 0 && target.pathIndex < next.length) {
-              next[target.pathIndex] = pathSpecHash(target.spec);
-            }
+            next[liveIdx] = savedSpecHash;
             return next;
           });
           setPaths(prev => {
-            const next = prev.slice();
-            if (next[target.pathIndex]) {
-              next[target.pathIndex] = {
-                ...next[target.pathIndex],
-                sha256: res.sha256,
-                canonical_json: res.canonical_json,
-              };
+            const liveIdx = prev.findIndex(p => p.file_path === savedFilePath);
+            // Do not overwrite canonical_json/sha256 if spec mutated mid-flight.
+            if (liveIdx < 0 || pathSpecHash(prev[liveIdx].spec) !== savedSpecHash) {
+              return prev;
             }
+            const next = prev.slice();
+            next[liveIdx] = {
+              ...next[liveIdx],
+              sha256: res.sha256,
+              canonical_json: res.canonical_json,
+            };
             return next;
           });
-          if (typeof res.config_sha256 === 'string') {
-            onConfigShaUpdate(res.config_sha256);
-          }
+          if (typeof res.config_sha256 === 'string') onConfigShaUpdate(res.config_sha256);
           onBackendError(null);
-          onStatusMessage?.(`Saved path "${target.spec.name}"`);
+          onStatusMessage?.(`Saved path "${savedSpec.name}"`);
         } else if (res.code === 'disk_conflict' && onDiskConflict) {
+          const liveIdx = pathsRef.current.findIndex(p => p.file_path === savedFilePath);
           onDiskConflict({
             kind: 'path',
-            path: res.path ?? target.filePath,
+            path: res.path ?? savedFilePath,
             error: res.error,
             expected_sha256: res.expected_sha256 ?? '',
             actual_sha256: res.actual_sha256 ?? '',
-            filePath: target.filePath,
-            spec: target.spec,
-            pathIndex: target.pathIndex,
+            filePath: savedFilePath,
+            spec: savedSpec,
+            pathIndex: liveIdx >= 0 ? liveIdx : target.pathIndex,
           });
         } else {
           onSaveError(res.error);
@@ -387,59 +545,56 @@ export function usePathController(params: UsePathControllerParams) {
         onSaveError(msg);
         onBackendError(msg);
       } finally {
+        isSavingRef.current = false;
         if (mountedRef.current) setIsSaving(false);
       }
     },
     [
-      activeClient,
-      activeEntry,
-      activePathIndex,
-      mountedRef,
-      onBackendError,
-      onConfigShaUpdate,
-      onDiskConflict,
-      onSaveError,
-      onStatusMessage,
-      setPaths,
+      activeClient, activeEntry, activePathIndex, isDemo, mountedRef,
+      onBackendError, onConfigShaUpdate, onDiskConflict, onSaveError,
+      onStatusMessage, setPaths,
     ],
   );
 
-  const handleCreatePath = () => {
-    const {name, filePath} = uniqueTrajectoryFilePath(
-      `custom_path_${paths.length + 1}`,
-      paths,
-    );
-    const newSpec = createStarterPathSpec(name);
-    const nextIdx = paths.length;
-    setPaths(prev => [
-      ...prev,
-      {name, file_path: filePath, sha256: pathSpecHash(newSpec), spec: newSpec},
-    ]);
+  const appendUnsavedEntry = (entry: ProjectPathEntry, nextIdx: number) => {
+    setPaths(prev => [...prev, entry]);
     setSavedHashes(prev => [...prev, '']);
     selectPath(nextIdx);
+  };
+
+  const handleCreatePath = () => {
+    const livePaths = pathsRef.current;
+    const {name, filePath} = uniqueTrajectoryFilePath(
+      `custom_path_${livePaths.length + 1}`,
+      livePaths,
+    );
+    const newSpec = createStarterPathSpec(name);
+    appendUnsavedEntry(
+      {name, file_path: filePath, sha256: pathSpecHash(newSpec), spec: newSpec},
+      livePaths.length,
+    );
   };
 
   const handleDuplicatePath = () => {
     if (!activeSpec) return;
+    const livePaths = pathsRef.current;
     const {name, filePath} = uniqueTrajectoryFilePath(
       `${activeSpec.name}_copy`,
-      paths,
+      livePaths,
     );
     const dupSpec: SpatialPathSpec = {...structuredClone(activeSpec), name};
-    const nextIdx = paths.length;
-    setPaths(prev => [
-      ...prev,
+    appendUnsavedEntry(
       {name, file_path: filePath, sha256: pathSpecHash(dupSpec), spec: dupSpec},
-    ]);
-    setSavedHashes(prev => [...prev, '']);
-    selectPath(nextIdx);
+      livePaths.length,
+    );
   };
 
   const handleRenamePath = () => {
-    if (!activeEntry || isDemo) return;
+    if (!activeEntry) return;
     const fromEntry = activeEntry;
     const targetIdx = activePathIndex;
     const isUnsavedNew = savedHashesRef.current[targetIdx] === '';
+    if (isDemo && !isUnsavedNew) return;
     dialogs.openPrompt({
       title: 'Rename path file',
       label: 'New path name',
@@ -449,28 +604,36 @@ export function usePathController(params: UsePathControllerParams) {
         ? 'Lowercase [a-z][a-z0-9_]* — renames this unsaved path in memory before saving.'
         : `Lowercase [a-z][a-z0-9_]* — renames ${fromEntry.file_path} inside trajectories/ on disk.`,
       onSubmit: async raw => {
-        if (savedHashesRef.current[targetIdx] === '') {
-          const renamed = renameUnsavedPathEntry(pathsRef.current, targetIdx, raw);
+        const liveIdx = pathsRef.current.findIndex(p => p.file_path === fromEntry.file_path);
+        const idx = liveIdx >= 0 ? liveIdx : targetIdx;
+        if (savedHashesRef.current[idx] === '') {
+          const renamed = renameUnsavedPathEntry(pathsRef.current, idx, raw);
           if (!renamed.ok) {
-            onSaveError(renamed.error);
+            reportActionError(renamed.error);
             return;
           }
-          setPaths(renamed.paths);
-          onSaveError(null);
+          const renamedEntry = renamed.paths[idx];
+          setHistory(prev => {
+            const migrated = migratePathHistoryOnRename(
+              prev.historyByFilePath,
+              fromEntry.file_path,
+              renamedEntry.file_path,
+              renamedEntry.name,
+            );
+            const stacks = migrated[renamedEntry.file_path] ?? EMPTY_UNDO_STACKS;
+            return {paths: renamed.paths, historyByFilePath: migrated, ...stacks};
+          });
+          reportActionError(null);
           return;
         }
+        if (isDemo) return;
         const fallback = sanitizePathStem(fromEntry.spec.name, 'custom_path');
         const nextName = sanitizePathStem(raw, fallback);
         const toFilePath = `trajectories/${nextName}.path.json`;
-        if (
-          toFilePath === fromEntry.file_path &&
-          nextName === fromEntry.spec.name
-        ) {
-          return;
-        }
-        const curBefore = pathsRef.current[targetIdx];
+        if (toFilePath === fromEntry.file_path && nextName === fromEntry.spec.name) return;
+        const curBefore = pathsRef.current[idx];
         const wasDirty = curBefore
-          ? pathSpecHash(curBefore.spec) !== savedHashesRef.current[targetIdx]
+          ? pathSpecHash(curBefore.spec) !== savedHashesRef.current[idx]
           : false;
         try {
           const res = await activeClient.renamePath({
@@ -480,81 +643,103 @@ export function usePathController(params: UsePathControllerParams) {
           });
           if (!mountedRef.current) return;
           if (!res.ok) {
-            onSaveError(res.error);
+            reportActionError(`Rename failed: ${res.error}`);
             return;
           }
-          const latestCur = pathsRef.current[targetIdx];
-          const updatedSpec: SpatialPathSpec = latestCur
-            ? {...latestCur.spec, name: res.name}
-            : {...fromEntry.spec, name: res.name};
-          const nextSavedHash = computeRenamedSavedHash(
-            wasDirty,
-            updatedSpec,
-            res,
-          );
-          setPaths(prev => {
-            const next = prev.slice();
-            const cur = next[targetIdx];
-            if (!cur) return prev;
-            const nextSpec = {...cur.spec, name: res.name};
-            next[targetIdx] = {
+          const resolvedIdx = pathsRef.current.findIndex(p => p.file_path === fromEntry.file_path);
+          if (resolvedIdx < 0) return;
+          const updatedSpec: SpatialPathSpec = {
+            ...pathsRef.current[resolvedIdx].spec,
+            name: res.name,
+          };
+          const nextSavedHash = computeRenamedSavedHash(wasDirty, updatedSpec, res);
+          setHistory(prev => {
+            const curIdx = prev.paths.findIndex(p => p.file_path === fromEntry.file_path);
+            if (curIdx < 0) return prev;
+            const nextPaths = prev.paths.slice();
+            const nextSpec = {...nextPaths[curIdx].spec, name: res.name};
+            nextPaths[curIdx] = {
               name: res.name,
               file_path: res.to_file_path,
               sha256: wasDirty ? pathSpecHash(nextSpec) : res.sha256,
               canonical_json: wasDirty ? undefined : res.canonical_json,
               spec: nextSpec,
             };
-            return next;
+            const migrated = migratePathHistoryOnRename(
+              prev.historyByFilePath,
+              fromEntry.file_path,
+              res.to_file_path,
+              res.name,
+            );
+            const stacks = migrated[res.to_file_path] ?? EMPTY_UNDO_STACKS;
+            return {paths: nextPaths, historyByFilePath: migrated, ...stacks};
           });
           setSavedHashes(prev => {
+            const curIdx = pathsRef.current.findIndex(p => p.file_path === fromEntry.file_path);
+            const slot = curIdx >= 0 ? curIdx : resolvedIdx;
+            if (slot < 0 || slot >= prev.length) return prev;
             const next = prev.slice();
-            next[targetIdx] = nextSavedHash;
+            next[slot] = nextSavedHash;
             return next;
           });
-          if (typeof res.config_sha256 === 'string') {
-            onConfigShaUpdate(res.config_sha256);
-          }
+          if (typeof res.config_sha256 === 'string') onConfigShaUpdate(res.config_sha256);
+          reportActionError(null);
         } catch (err) {
-          onSaveError(err instanceof Error ? err.message : 'Rename failed');
+          if (!mountedRef.current) return;
+          reportActionError(
+            `Rename failed: ${err instanceof Error ? err.message : 'Rename failed'}`,
+          );
         }
       },
     });
   };
 
   const handleDeletePath = () => {
-    if (!activeEntry || isDemo || paths.length <= 1) return;
+    if (!activeEntry || paths.length <= 1) return;
     const targetEntry = activeEntry;
     const delIdx = activePathIndex;
+    const isUnsavedNew = savedHashesRef.current[delIdx] === '';
+    if (isDemo && !isUnsavedNew) return;
     dialogs.openConfirm({
       title: `Delete path "${targetEntry.spec.name}"`,
-      message: `Permanently delete ${targetEntry.file_path} from disk?`,
+      message: isUnsavedNew
+        ? `Remove unsaved path "${targetEntry.spec.name}" from this session?`
+        : `Permanently delete ${targetEntry.file_path} from disk?`,
       confirmLabel: 'Delete path',
       onConfirm: async () => {
-        if (savedHashes[delIdx] === '') {
-          setPaths(prev => prev.filter((_, i) => i !== delIdx));
-          setSavedHashes(prev => prev.filter((_, i) => i !== delIdx));
-          setActivePathIndex(Math.max(0, delIdx - 1));
+        const finalizeDelete = (idxToRemove: number) => {
+          setHistory(prev => applyPathDelete(prev, idxToRemove));
+          setSavedHashes(prev => prev.filter((_, i) => i !== idxToRemove));
+          setActivePathIndex(Math.max(0, idxToRemove - 1));
           onSelect(null);
+          onStopPlayback?.();
+          onResetScrub();
+          onSaveError(null);
+          onActionError?.(null);
+          onDiskConflict?.(null);
+        };
+        const liveIdx = pathsRef.current.findIndex(p => p.file_path === targetEntry.file_path);
+        const idx = liveIdx >= 0 ? liveIdx : delIdx;
+        if (savedHashesRef.current[idx] === '') {
+          finalizeDelete(idx);
           return;
         }
+        if (isDemo) return;
         try {
-          const res = await activeClient.deletePath({
-            file_path: targetEntry.file_path,
-          });
+          const res = await activeClient.deletePath({file_path: targetEntry.file_path});
           if (!mountedRef.current) return;
           if (!res.ok) {
-            onSaveError(res.error);
+            reportActionError(`Delete failed: ${res.error}`);
             return;
           }
-          setPaths(prev => prev.filter((_, i) => i !== delIdx));
-          setSavedHashes(prev => prev.filter((_, i) => i !== delIdx));
-          setActivePathIndex(Math.max(0, delIdx - 1));
-          onSelect(null);
-          if (typeof res.config_sha256 === 'string') {
-            onConfigShaUpdate(res.config_sha256);
-          }
+          const resolvedIdx = pathsRef.current.findIndex(p => p.file_path === targetEntry.file_path);
+          if (resolvedIdx >= 0) finalizeDelete(resolvedIdx);
+          if (typeof res.config_sha256 === 'string') onConfigShaUpdate(res.config_sha256);
         } catch (err) {
-          onSaveError(err instanceof Error ? err.message : 'Delete failed');
+          if (!mountedRef.current) return;
+          reportActionError(
+            `Delete failed: ${err instanceof Error ? err.message : 'Delete failed'}`,
+          );
         }
       },
     });
@@ -567,14 +752,13 @@ export function usePathController(params: UsePathControllerParams) {
       const rawStem = fileName.endsWith('.path.json')
         ? fileName.slice(0, -'.path.json'.length)
         : spec.name;
-      const {filePath} = uniqueTrajectoryFilePath(rawStem, paths);
-      const nextIdx = paths.length;
-      setPaths(prev => [
-        ...prev,
-        {name: spec.name, file_path: filePath, sha256: pathSpecHash(spec), spec},
-      ]);
-      setSavedHashes(prev => [...prev, '']);
-      selectPath(nextIdx);
+      const livePaths = pathsRef.current;
+      const {name, filePath} = uniqueTrajectoryFilePath(rawStem, livePaths);
+      const importedSpec: SpatialPathSpec = spec.name === name ? spec : {...spec, name};
+      appendUnsavedEntry(
+        {name, file_path: filePath, sha256: pathSpecHash(importedSpec), spec: importedSpec},
+        livePaths.length,
+      );
     } catch (err) {
       setImportError(
         `Import rejected (${fileName}): ${err instanceof Error ? err.message : String(err)}`,
@@ -586,31 +770,28 @@ export function usePathController(params: UsePathControllerParams) {
     setImportError(null);
     const stem = sanitizePathStem(fileName, 'choreo_path');
     try {
-      const res = await activeClient.importChoreo({
-        choreo_json: text,
-        name: stem,
-      });
+      const res = await activeClient.importChoreo({choreo_json: text, name: stem});
       if (!mountedRef.current) return;
       if (!res.ok) {
         setImportError(`Choreo import rejected (${fileName}): ${res.error}`);
         return;
       }
-      const {name, filePath} = uniqueTrajectoryFilePath(res.spec.name, paths);
-      const importedSpec: SpatialPathSpec = {...res.spec, name};
-      const nextIdx = paths.length;
-      setPaths(prev => [
-        ...prev,
+      const livePaths = pathsRef.current;
+      const {name, filePath} = uniqueTrajectoryFilePath(res.spec.name, livePaths);
+      const wasDisambiguated = name !== res.spec.name;
+      const importedSpec: SpatialPathSpec = wasDisambiguated ? {...res.spec, name} : res.spec;
+      appendUnsavedEntry(
         {
           name,
           file_path: filePath,
-          sha256: res.sha256,
-          canonical_json: res.canonical_json,
+          sha256: wasDisambiguated ? pathSpecHash(importedSpec) : res.sha256,
+          canonical_json: wasDisambiguated ? undefined : res.canonical_json,
           spec: importedSpec,
         },
-      ]);
-      setSavedHashes(prev => [...prev, '']);
-      selectPath(nextIdx);
+        livePaths.length,
+      );
     } catch (err) {
+      if (!mountedRef.current) return;
       setImportError(
         `Choreo import failed (${fileName}): ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -631,20 +812,17 @@ export function usePathController(params: UsePathControllerParams) {
   };
 
   const handleAddZone = (totalLengthM: number) => {
-    const total = totalLengthM > 0 ? totalLengthM : 6;
-    const sStart = Number((total * 0.25).toFixed(1));
-    const sEnd = Number(Math.max(sStart + 0.5, total * 0.55).toFixed(1));
+    const total = totalLengthM > 0 ? totalLengthM : DEFAULT_ZONE_FALLBACK_LENGTH_M;
+    const sStart = Number((total * DEFAULT_ZONE_START_FRACTION).toFixed(1));
+    const sEnd = Number(
+      Math.max(sStart + MIN_ZONE_SPAN_M, total * DEFAULT_ZONE_END_FRACTION).toFixed(1),
+    );
     const nextIdx = activeSpec?.zones.length ?? 0;
     mutateActiveSpec(prev => ({
       ...prev,
       zones: [
         ...prev.zones,
-        {
-          name: `zone_${nextIdx + 1}`,
-          s_start_m: sStart,
-          s_end_m: sEnd,
-          max_speed_mps: 2.5,
-        },
+        {name: `zone_${nextIdx + 1}`, s_start_m: sStart, s_end_m: sEnd, max_speed_mps: DEFAULT_ZONE_MAX_SPEED_MPS},
       ],
     }));
     onSelect({kind: 'zone', index: nextIdx});
@@ -652,31 +830,17 @@ export function usePathController(params: UsePathControllerParams) {
 
   const handleAddGate = (field: FieldDimensions) => {
     if (!activeSpec) return;
-    const existingGates = activeSpec.gates ?? [];
-    const nextIdx = existingGates.length;
+    const nextIdx = (activeSpec.gates ?? []).length;
     const wps = activeSpec.waypoints;
     const midWp =
       wps.length >= 2
-        ? {
-            x_m: 0.5 * (wps[0].x_m + wps[wps.length - 1].x_m),
-            y_m: 0.5 * (wps[0].y_m + wps[wps.length - 1].y_m),
-          }
+        ? {x_m: 0.5 * (wps[0].x_m + wps[wps.length - 1].x_m), y_m: 0.5 * (wps[0].y_m + wps[wps.length - 1].y_m)}
         : {x_m: 0, y_m: 0};
     // Entered from the Blue side: Blue drives toward -X.
     const maxX = field.length_m / 2 - GATE_FIELD_EDGE_MARGIN_M;
-    const entryX = Math.min(
-      maxX,
-      Math.max(
-        -maxX + DEFAULT_GATE_HALF_SPAN_M * 2,
-        midWp.x_m + DEFAULT_GATE_HALF_SPAN_M,
-      ),
-    );
+    const entryX = Math.min(maxX, Math.max(-maxX + DEFAULT_GATE_HALF_SPAN_M * 2, midWp.x_m + DEFAULT_GATE_HALF_SPAN_M));
     const exitX = Math.max(-maxX, entryX - DEFAULT_GATE_HALF_SPAN_M * 2);
-    const y = clampToField(
-      midWp.y_m,
-      field.width_m,
-      GATE_FIELD_EDGE_MARGIN_M,
-    );
+    const y = clampToField(midWp.y_m, field.width_m, GATE_FIELD_EDGE_MARGIN_M);
     const newGate: SpatialGate = {
       name: `gate_${nextIdx + 1}`,
       entry_x_m: Number(entryX.toFixed(3)),
@@ -688,10 +852,7 @@ export function usePathController(params: UsePathControllerParams) {
       allowed_headings_rad: [0, Math.PI],
       heading_tolerance_rad: DEFAULT_GATE_HEADING_TOLERANCE_RAD,
     };
-    mutateActiveSpec(prev => ({
-      ...prev,
-      gates: [...(prev.gates ?? []), newGate],
-    }));
+    mutateActiveSpec(prev => ({...prev, gates: [...(prev.gates ?? []), newGate]}));
     onSelect({kind: 'gate', index: nextIdx});
   };
 
@@ -699,111 +860,88 @@ export function usePathController(params: UsePathControllerParams) {
     const nextIdx = activeSpec?.waypoints.length ?? 0;
     mutateActiveSpec(prev => ({
       ...prev,
-      waypoints: [
-        ...prev.waypoints,
-        {x_m: pose.x_m, y_m: pose.y_m, heading_rad: pose.yaw_rad},
-      ],
+      waypoints: [...prev.waypoints, {x_m: pose.x_m, y_m: pose.y_m, heading_rad: pose.yaw_rad}],
     }));
     onSelect({kind: 'waypoint', index: nextIdx});
   };
 
   const handlePlaceActionOnPath = (actionName: string, scrubS: number) => {
     const existing = activeSpec?.events ?? [];
-    const newEvent = {
-      name: `${actionName}_${existing.length + 1}`,
-      s_m: Number(scrubS.toFixed(2)),
-      action: actionName,
-    };
+    const newEvent = {name: `${actionName}_${existing.length + 1}`, s_m: Number(scrubS.toFixed(2)), action: actionName};
     const {index: sortedIdx} = insertEventSorted(existing, newEvent);
-    mutateActiveSpec(prev => ({
-      ...prev,
-      events: insertEventSorted(prev.events, newEvent).events,
-    }));
+    mutateActiveSpec(prev => ({...prev, events: insertEventSorted(prev.events, newEvent).events}));
     onSelect({kind: 'event', index: sortedIdx});
   };
 
-  const requestDeletePathSelection = (sel: Exclude<Selection, null | {kind: 'step'; index: number}>) => {
+  const requestDeletePathSelection = (
+    sel: Exclude<Selection, null | {kind: 'step'; index: number}>,
+  ) => {
     if (!activeSpec) return;
+    const idx = sel.index;
+    const confirmDelete = (
+      title: string,
+      message: string,
+      confirmLabel: string,
+      updater: (prev: SpatialPathSpec) => SpatialPathSpec,
+    ) => {
+      dialogs.openConfirm({
+        title,
+        message,
+        confirmLabel,
+        onConfirm: () => {
+          mutateActiveSpec(updater);
+          onSelect(null);
+        },
+      });
+    };
+
     if (sel.kind === 'waypoint') {
       if (activeSpec.waypoints.length <= 2) return;
-      const idx = sel.index;
-      dialogs.openConfirm({
-        title: `Delete Waypoint W${idx + 1}`,
-        message: `Remove Waypoint W${idx + 1} from "${activeSpec.name}"? You can undo with Ctrl+Z.`,
-        confirmLabel: 'Delete waypoint',
-        onConfirm: () => {
-          mutateActiveSpec(prev => ({
-            ...prev,
-            waypoints: prev.waypoints.filter((_, i) => i !== idx),
-          }));
-          onSelect(null);
-        },
-      });
+      confirmDelete(
+        `Delete Waypoint W${idx + 1}`,
+        `Remove Waypoint W${idx + 1} from "${activeSpec.name}"? You can undo with ${primaryModLabel()}+Z.`,
+        'Delete waypoint',
+        prev => ({...prev, waypoints: prev.waypoints.filter((_, i) => i !== idx)}),
+      );
     } else if (sel.kind === 'zone') {
-      const idx = sel.index;
       const name = activeSpec.zones[idx]?.name ?? `zone ${idx + 1}`;
-      dialogs.openConfirm({
-        title: `Delete zone "${name}"`,
-        message: `Remove speed/corridor zone "${name}" from "${activeSpec.name}"?`,
-        confirmLabel: 'Delete zone',
-        onConfirm: () => {
-          mutateActiveSpec(prev => ({
-            ...prev,
-            zones: prev.zones.filter((_, i) => i !== idx),
-          }));
-          onSelect(null);
-        },
-      });
+      confirmDelete(
+        `Delete zone "${name}"`,
+        `Remove speed/corridor zone "${name}" from "${activeSpec.name}"?`,
+        'Delete zone',
+        prev => ({...prev, zones: prev.zones.filter((_, i) => i !== idx)}),
+      );
     } else if (sel.kind === 'gate') {
-      const idx = sel.index;
-      const gates = activeSpec.gates ?? [];
-      const name = gates[idx]?.name ?? `gate ${idx + 1}`;
-      dialogs.openConfirm({
-        title: `Delete gate "${name}"`,
-        message: `Remove spatial gate "${name}" from "${activeSpec.name}"?`,
-        confirmLabel: 'Delete gate',
-        onConfirm: () => {
-          mutateActiveSpec(prev => {
-            const nextGates = (prev.gates ?? []).filter((_, i) => i !== idx);
-            if (nextGates.length === 0) {
-              const {gates: _omitted, ...rest} = prev;
-              return rest;
-            }
-            return {...prev, gates: nextGates};
-          });
-          onSelect(null);
+      const name = (activeSpec.gates ?? [])[idx]?.name ?? `gate ${idx + 1}`;
+      confirmDelete(
+        `Delete gate "${name}"`,
+        `Remove spatial gate "${name}" from "${activeSpec.name}"?`,
+        'Delete gate',
+        prev => {
+          const nextGates = (prev.gates ?? []).filter((_, i) => i !== idx);
+          if (nextGates.length === 0) {
+            const {gates: _omitted, ...rest} = prev;
+            return rest;
+          }
+          return {...prev, gates: nextGates};
         },
-      });
+      );
     } else if (sel.kind === 'obstacle') {
-      const idx = sel.index;
       const name = activeSpec.obstacles[idx]?.name ?? `obstacle ${idx + 1}`;
-      dialogs.openConfirm({
-        title: `Delete obstacle "${name}"`,
-        message: `Remove obstacle "${name}" from "${activeSpec.name}"?`,
-        confirmLabel: 'Delete obstacle',
-        onConfirm: () => {
-          mutateActiveSpec(prev => ({
-            ...prev,
-            obstacles: prev.obstacles.filter((_, i) => i !== idx),
-          }));
-          onSelect(null);
-        },
-      });
+      confirmDelete(
+        `Delete obstacle "${name}"`,
+        `Remove obstacle "${name}" from "${activeSpec.name}"?`,
+        'Delete obstacle',
+        prev => ({...prev, obstacles: prev.obstacles.filter((_, i) => i !== idx)}),
+      );
     } else if (sel.kind === 'event') {
-      const idx = sel.index;
       const name = activeSpec.events[idx]?.name ?? `event ${idx + 1}`;
-      dialogs.openConfirm({
-        title: `Delete event "${name}"`,
-        message: `Remove spatial event trigger "${name}" from "${activeSpec.name}"?`,
-        confirmLabel: 'Delete event',
-        onConfirm: () => {
-          mutateActiveSpec(prev => ({
-            ...prev,
-            events: prev.events.filter((_, i) => i !== idx),
-          }));
-          onSelect(null);
-        },
-      });
+      confirmDelete(
+        `Delete event "${name}"`,
+        `Remove spatial event trigger "${name}" from "${activeSpec.name}"?`,
+        'Delete event',
+        prev => ({...prev, events: prev.events.filter((_, i) => i !== idx)}),
+      );
     }
   };
 
@@ -814,8 +952,9 @@ export function usePathController(params: UsePathControllerParams) {
     activeSpec,
     dirtyPathIndices,
     isActiveDirty,
-    canUndo: undoStack.length > 0,
-    canRedo: redoStack.length > 0,
+    isActivePathUnsaved,
+    canUndo: activeStacks.undoStack.length > 0,
+    canRedo: activeStacks.redoStack.length > 0,
     isSaving,
     importError,
     initFromProject,

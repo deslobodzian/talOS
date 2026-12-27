@@ -9,9 +9,11 @@ import type {
   AllianceFlip,
   Pose2D,
   RobotManifestResponse,
+  RoutineStepError,
   RoutineValidationWarning,
   TelemetryConnectionState,
 } from '../types';
+import {primaryModLabel} from '../useAutoKeyboardShortcuts';
 import {ModalDialog, TextField} from './FormFields';
 
 export interface ConfirmDialogProps {
@@ -53,6 +55,8 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         <button
           type="button"
           className={`btn ${danger ? 'btn-danger' : 'btn-primary'}`}
+          autoFocus={!danger}
+          data-autofocus={!danger ? 'true' : undefined}
           onClick={onConfirm}
           data-testid="confirm-dialog-accept"
         >
@@ -61,7 +65,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
       </>
     }
   >
-    <p style={{margin: 0, maxWidth: '65ch'}}>{message}</p>
+    <p className="dialog-lead">{message}</p>
   </ModalDialog>
 );
 
@@ -149,6 +153,9 @@ export interface SaveRoutineDialogProps {
   autonomousTomlPath: string;
   unifiedDiff: string;
   warnings: readonly RoutineValidationWarning[];
+  errors?: readonly RoutineStepError[];
+  isValidating?: boolean;
+  validationOk?: boolean;
   isSaving: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -160,41 +167,66 @@ export const SaveRoutineDialog: React.FC<SaveRoutineDialogProps> = ({
   autonomousTomlPath,
   unifiedDiff,
   warnings,
+  errors = [],
+  isValidating = false,
+  validationOk = true,
   isSaving,
   onConfirm,
   onCancel,
 }) => {
-  const diffLines = unifiedDiff.split('\n');
+  const trimmedDiff = unifiedDiff.trim();
+  const diffLines = trimmedDiff ? unifiedDiff.split('\n') : [];
+  const canConfirm = !isSaving && !isValidating && validationOk;
   return (
     <ModalDialog
       open={open}
       titleId="save-routine-title"
       title={`Save routine “${routineName}” to ${autonomousTomlPath || 'autonomous.toml'}`}
       wide
+      lightDismiss
       testId="save-routine-dialog"
       onClose={onCancel}
       footer={
         <>
-          <button type="button" className="btn" onClick={onCancel}>
+          <button
+            type="button"
+            className="btn"
+            autoFocus
+            data-autofocus="true"
+            onClick={onCancel}
+          >
             Cancel
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={isSaving}
+            disabled={!canConfirm}
             onClick={onConfirm}
             data-testid="save-routine-confirm"
           >
-            {isSaving ? 'Writing…' : 'Write autonomous.toml'}
+            {isSaving
+              ? 'Writing…'
+              : isValidating
+                ? 'Validating…'
+                : 'Write autonomous.toml'}
           </button>
         </>
       }
     >
-      <p style={{margin: 0, maxWidth: '65ch'}}>
+      <p className="dialog-lead">
         Review the comment-preserving unified diff before writing{' '}
         <span className="mono">{autonomousTomlPath || 'autonomous.toml'}</span>{' '}
         atomically to disk.
       </p>
+
+      {errors.length > 0 && (
+        <div className="notice-box" data-tone="error" role="alert">
+          <strong>
+            {errors.length} validation error{errors.length === 1 ? '' : 's'}:
+          </strong>{' '}
+          {errors.map(e => e.message).join(' · ')}
+        </div>
+      )}
 
       {warnings.length > 0 && (
         <div className="notice-box" data-tone="warn">
@@ -205,22 +237,37 @@ export const SaveRoutineDialog: React.FC<SaveRoutineDialogProps> = ({
         </div>
       )}
 
-      <pre className="code-block" data-testid="save-routine-diff-preview">
-        {diffLines.map((line, i) => {
-          const kind = line.startsWith('@@')
-            ? 'hunk'
-            : line.startsWith('+') && !line.startsWith('+++')
-              ? 'add'
-              : line.startsWith('-') && !line.startsWith('---')
-                ? 'del'
-                : 'ctx';
-          return (
-            <span key={i} className="diff-line" data-kind={kind}>
-              {line}
-            </span>
-          );
-        })}
-      </pre>
+      {isValidating ? (
+        <p className="dialog-lead dialog-lead-muted" data-testid="save-routine-validating">
+          Validating routine and computing unified diff…
+        </p>
+      ) : diffLines.length === 0 ? (
+        <p className="dialog-lead dialog-lead-muted" data-testid="save-routine-empty-diff">
+          No changes against{' '}
+          <span className="mono">{autonomousTomlPath || 'autonomous.toml'}</span>.
+        </p>
+      ) : (
+        <pre
+          className="code-block"
+          tabIndex={0}
+          data-testid="save-routine-diff-preview"
+        >
+          {diffLines.map((line, i) => {
+            const kind = line.startsWith('@@')
+              ? 'hunk'
+              : line.startsWith('+') && !line.startsWith('+++')
+                ? 'add'
+                : line.startsWith('-') && !line.startsWith('---')
+                  ? 'del'
+                  : 'ctx';
+            return (
+              <span key={i} className="diff-line" data-kind={kind}>
+                {line}
+              </span>
+            );
+          })}
+        </pre>
+      )}
     </ModalDialog>
   );
 };
@@ -254,7 +301,13 @@ export const RedStampDialog: React.FC<RedStampDialogProps> = ({
     onClose={onCancel}
     footer={
       <>
-        <button type="button" className="btn" onClick={onCancel}>
+        <button
+          type="button"
+          className="btn"
+          autoFocus
+          data-autofocus="true"
+          onClick={onCancel}
+        >
           Cancel
         </button>
         <button
@@ -268,7 +321,7 @@ export const RedStampDialog: React.FC<RedStampDialogProps> = ({
       </>
     }
   >
-    <p style={{margin: 0, maxWidth: '65ch'}}>
+    <p className="dialog-lead">
       Active perspective is{' '}
       <strong>
         Red alliance ({flip === 'mirror' ? 'mirror' : 'rotate 180°'})
@@ -286,7 +339,7 @@ export const RedStampDialog: React.FC<RedStampDialogProps> = ({
           ] as const
         ).map(([heading, pose]) => (
           <div key={heading} className="pose-compare-col">
-            <h4>{heading}</h4>
+            <h3>{heading}</h3>
             <dl className="kv-list">
               <dt>X</dt>
               <dd>{pose.x_m.toFixed(3)} m</dd>
@@ -337,13 +390,15 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
   onClose,
 }) => {
   const [target, setTarget] = useState(telemetry.target || '10.0.0.2:5800');
-  const isConnectedOrActive = telemetry.status !== 'offline';
+  const isConnected = telemetry.status === 'connected';
+  const isOffline = telemetry.status === 'offline';
 
   return (
     <ModalDialog
       open={open}
       titleId="pit-dialog-title"
       title="Pit Telemetry Overlay & Robot Manifest"
+      lightDismiss
       testId="pit-overlay-dialog"
       onClose={onClose}
       footer={
@@ -352,7 +407,7 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
         </button>
       }
     >
-      <p style={{margin: 0, maxWidth: '65ch', color: 'var(--text-secondary)'}}>
+      <p className="dialog-lead dialog-lead-muted">
         Read-only pit telemetry subscribes to{' '}
         <span className="mono">/telemetry</span> for live pose overlay and
         waypoint stamping (requires localized pose fresher than 500 ms). No
@@ -380,12 +435,13 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
         unit="host:port or ws://…"
         value={target}
         placeholder="10.0.0.2:5800"
+        autoFocus
         onChange={setTarget}
         testId="pit-target-input"
       />
 
       <div className="btn-row">
-        {!isConnectedOrActive ? (
+        {!isConnected && (
           <button
             type="button"
             className="btn btn-primary"
@@ -394,7 +450,8 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
           >
             Connect telemetry
           </button>
-        ) : (
+        )}
+        {!isOffline && (
           <button
             type="button"
             className="btn btn-danger"
@@ -423,8 +480,9 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
         </button>
       </div>
 
-      <label className="checkbox-row">
+      <label className="checkbox-row" htmlFor="pit-live-trail-checkbox">
         <input
+          id="pit-live-trail-checkbox"
           type="checkbox"
           checked={showLiveTrail}
           onChange={e => onToggleTrail(e.target.checked)}
@@ -474,9 +532,7 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
                   </dd>
                 </dl>
                 {manifestResult.reason && liveStatus !== 'matches' && (
-                  <p style={{margin: '8px 0 0 0', fontSize: 12}}>
-                    {manifestResult.reason}
-                  </p>
+                  <p className="manifest-reason">{manifestResult.reason}</p>
                 )}
               </div>
             );
@@ -486,6 +542,60 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
             Manifest check failed (Config hash unknown): {manifestResult.error}
           </div>
         ))}
+    </ModalDialog>
+  );
+};
+
+export interface ShortcutsHelpDialogProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export const ShortcutsHelpDialog: React.FC<ShortcutsHelpDialogProps> = ({
+  open,
+  onClose,
+}) => {
+  const mod = primaryModLabel();
+  return (
+    <ModalDialog
+      open={open}
+      titleId="shortcuts-help-title"
+      title="Keyboard Shortcuts"
+      lightDismiss
+      testId="shortcuts-help-dialog"
+      onClose={onClose}
+      footer={
+        <button
+          type="button"
+          className="btn btn-primary"
+          autoFocus
+          data-autofocus="true"
+          onClick={onClose}
+        >
+          Close
+        </button>
+      }
+    >
+      <dl className="kv-list">
+        <dt>{mod}+S</dt>
+        <dd>Save active spatial path</dd>
+        <dt>{mod}+Z</dt>
+        <dd>Undo active path edit</dd>
+        <dt>
+          {mod}+Shift+Z / Ctrl+Y
+        </dt>
+        <dd>Redo active path edit</dd>
+        <dt>Space</dt>
+        <dd>Play / pause trajectory preview</dd>
+        <dt>1 – 7</dt>
+        <dd>Select drawing tool (Select, Waypoint, Insert, Obstacle, Gate, Zone, Event)</dd>
+        <dt>Delete / Backspace</dt>
+        <dd>Delete selected canvas item or routine step (with confirmation)</dd>
+        <dt>Escape</dt>
+        <dd>Clear selection and return to Select tool</dd>
+        <dt>?</dt>
+        <dd>Show keyboard shortcuts</dd>
+      </dl>
     </ModalDialog>
   );
 };

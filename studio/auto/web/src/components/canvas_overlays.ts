@@ -9,6 +9,7 @@ import {
   fieldToCanvas,
   RAD_TO_DEG,
   sampleAtArcLength,
+  wrapAngleRad,
 } from '../field_math';
 import type {
   Alliance,
@@ -24,20 +25,22 @@ import type {
 import {formatStructureName} from '../path_helpers';
 import {type CanvasPalette, drawLabel, type LabelBox} from './canvas_field';
 import {
+  type BumperClearanceStatus,
   classifyTrackSampleStatus,
   computeCorridorRibbonPolygon,
   computeEnvelopeOutline,
   computeGateLaneGeometry,
   computeSweptBumperEnvelope,
-  computeZoneRibbonSlice,
   type EnvelopeOutlineEdge,
   keepoutToPolygonPoints,
   type Point2D,
   polygonCentroid,
+  sliceCorridorRibbon,
   type SweptBumperEnvelope,
 } from './canvas_geometry';
 
 const STALE_OVERLAY_ALPHA = 0.35;
+const ROLLOUT_LOADING_ALPHA = 0.45;
 const KEEPOUT_HATCH_STEP_PX = 10;
 const GATE_HANDLE_RADIUS_PX = 6.5;
 const GATE_HANDLE_SELECTED_RADIUS_PX = 8;
@@ -119,21 +122,43 @@ export function drawFieldKeepouts(params: {
   pal: CanvasPalette;
   keepouts: readonly FieldKeepout[];
   wallClearance?: WallClearanceEvaluation | null;
+  viewportWidth?: number;
+  viewportHeight?: number;
   placedLabels: LabelBox[];
 }): void {
-  const {ctx, proj, pal, keepouts, wallClearance, placedLabels} = params;
+  const {
+    ctx,
+    proj,
+    pal,
+    keepouts,
+    wallClearance,
+    viewportWidth,
+    viewportHeight,
+    placedLabels,
+  } = params;
   if (keepouts.length === 0) return;
 
   for (const ko of keepouts) {
     const pts = keepoutToPolygonPoints(ko);
     if (pts.length < 3) continue;
 
-    const isOffending =
-      wallClearance !== undefined &&
-      wallClearance !== null &&
-      wallClearance.structure_name === ko.name &&
-      (wallClearance.collided || wallClearance.below_margin);
-    const isCollided = Boolean(isOffending && wallClearance?.collided);
+    let isOffending = false;
+    let isCollided = false;
+    if (wallClearance) {
+      if (
+        wallClearance.structure_name === ko.name &&
+        (wallClearance.collided || wallClearance.below_margin)
+      ) {
+        isOffending = true;
+        if (wallClearance.collided) isCollided = true;
+      }
+      for (const span of wallClearance.low_clearance_spans) {
+        if (span.structure_name === ko.name) {
+          isOffending = true;
+          if (span.collided) isCollided = true;
+        }
+      }
+    }
 
     const canvasPts = pts.map(p => fieldToCanvas(p.x_m, p.y_m, proj));
     let minX = Infinity;
@@ -146,6 +171,14 @@ export function drawFieldKeepouts(params: {
       if (c.y < minY) minY = c.y;
       if (c.y > maxY) maxY = c.y;
     }
+    if (
+      !Number.isFinite(minX) ||
+      !Number.isFinite(maxX) ||
+      !Number.isFinite(minY) ||
+      !Number.isFinite(maxY)
+    ) {
+      continue;
+    }
 
     ctx.save();
     traceFieldPolygon(ctx, pts, proj);
@@ -156,7 +189,8 @@ export function drawFieldKeepouts(params: {
         : pal.keepoutFill;
     ctx.fill();
 
-    // Clip architectural diagonal hatch inside the keep-out footprint.
+    // Clip architectural diagonal hatch inside the keep-out footprint, clamped
+    // to visible canvas bounds so huge zoomed-in boxes stay bounded.
     ctx.save();
     ctx.clip();
     ctx.strokeStyle = isCollided
@@ -165,17 +199,38 @@ export function drawFieldKeepouts(params: {
         ? pal.envelopeWarnStroke
         : pal.keepoutHatch;
     ctx.lineWidth = 1;
-    const spanY = maxY - minY;
-    ctx.beginPath();
-    for (
-      let x = minX - spanY;
-      x <= maxX + spanY;
-      x += KEEPOUT_HATCH_STEP_PX
-    ) {
-      ctx.moveTo(x, minY);
-      ctx.lineTo(x + spanY, maxY);
+    const clampMinX =
+      viewportWidth !== undefined && Number.isFinite(viewportWidth)
+        ? Math.max(minX, 0)
+        : minX;
+    const clampMaxX =
+      viewportWidth !== undefined && Number.isFinite(viewportWidth)
+        ? Math.min(maxX, viewportWidth)
+        : maxX;
+    const clampMinY =
+      viewportHeight !== undefined && Number.isFinite(viewportHeight)
+        ? Math.max(minY, 0)
+        : minY;
+    const clampMaxY =
+      viewportHeight !== undefined && Number.isFinite(viewportHeight)
+        ? Math.min(maxY, viewportHeight)
+        : maxY;
+    if (clampMaxX > clampMinX && clampMaxY > clampMinY) {
+      const spanY = clampMaxY - clampMinY;
+      const startX =
+        Math.floor((clampMinX - spanY) / KEEPOUT_HATCH_STEP_PX) *
+        KEEPOUT_HATCH_STEP_PX;
+      ctx.beginPath();
+      for (
+        let x = startX;
+        x <= clampMaxX + spanY;
+        x += KEEPOUT_HATCH_STEP_PX
+      ) {
+        ctx.moveTo(x, clampMinY);
+        ctx.lineTo(x + spanY, clampMaxY);
+      }
+      ctx.stroke();
     }
-    ctx.stroke();
     ctx.restore();
 
     traceFieldPolygon(ctx, pts, proj);
@@ -256,11 +311,12 @@ export function drawVariableCorridorAndZones(params: {
     ctx.restore();
   }
 
-  // Highlight individual zones and draw draggable start/end handles on path.
+  // Highlight individual zones by slicing the already-computed ribbon, and draw
+  // draggable start/end handles on path.
   for (let zi = 0; zi < spec.zones.length; zi++) {
     const z = spec.zones[zi];
     const isSel = selection?.kind === 'zone' && selection.index === zi;
-    const slice = computeZoneRibbonSlice(spec, samples, z);
+    const slice = sliceCorridorRibbon(ribbon, samples, z.s_start_m, z.s_end_m);
     if (slice.left.length >= 2) {
       ctx.save();
       if (isEvalStale) ctx.globalAlpha = STALE_OVERLAY_ALPHA;
@@ -341,6 +397,7 @@ export function drawSweptBumperEnvelope(params: {
   footprintWidthM: number;
   wallClearance?: WallClearanceEvaluation | null;
   isEvalStale: boolean;
+  isRolloutLoading?: boolean;
 }): void {
   const {
     ctx,
@@ -353,6 +410,7 @@ export function drawSweptBumperEnvelope(params: {
     footprintWidthM,
     wallClearance,
     isEvalStale,
+    isRolloutLoading = false,
   } = params;
 
   const useRollout = Boolean(showRollout && rollout && rollout.samples.length >= 2);
@@ -367,7 +425,11 @@ export function drawSweptBumperEnvelope(params: {
   );
 
   ctx.save();
-  if (isEvalStale) ctx.globalAlpha = STALE_OVERLAY_ALPHA;
+  if (isEvalStale) {
+    ctx.globalAlpha = STALE_OVERLAY_ALPHA;
+  } else if (useRollout && isRolloutLoading) {
+    ctx.globalAlpha = ROLLOUT_LOADING_ALPHA;
+  }
 
   // One path per status: hulls share a winding, so the nonzero fill paints
   // their union once instead of darkening where consecutive poses overlap.
@@ -411,40 +473,63 @@ export function drawSweptBumperEnvelope(params: {
 }
 
 // Draws the solid closed-loop MPCC rollout track on top of the dashed ideal
-// centerline, tinting segments amber/red where wall clearance is low or collided.
+// centerline, batching consecutive same-status runs for clean stroke joins.
 export function drawRolloutTrack(params: {
   ctx: CanvasRenderingContext2D;
   proj: CanvasProjection;
   pal: CanvasPalette;
   rollout: RolloutSuccessResponse;
   isEvalStale: boolean;
+  isRolloutLoading?: boolean;
 }): void {
-  const {ctx, proj, pal, rollout, isEvalStale} = params;
+  const {
+    ctx,
+    proj,
+    pal,
+    rollout,
+    isEvalStale,
+    isRolloutLoading = false,
+  } = params;
   const samples = rollout.samples;
   if (samples.length < 2) return;
 
   ctx.save();
-  if (isEvalStale) ctx.globalAlpha = STALE_OVERLAY_ALPHA;
+  if (isEvalStale) {
+    ctx.globalAlpha = STALE_OVERLAY_ALPHA;
+  } else if (isRolloutLoading) {
+    ctx.globalAlpha = ROLLOUT_LOADING_ALPHA;
+  }
   ctx.setLineDash([]);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
   ctx.lineWidth = 2.75;
 
-  for (let i = 1; i < samples.length; i++) {
-    const prev = samples[i - 1];
-    const cur = samples[i];
-    const status = classifyTrackSampleStatus(i, cur, rollout.wall_clearance);
-    const p0 = fieldToCanvas(prev.x_m, prev.y_m, proj);
-    const p1 = fieldToCanvas(cur.x_m, cur.y_m, proj);
-    ctx.strokeStyle =
-      status === 'collided'
-        ? pal.rolloutError
-        : status === 'below_margin'
-          ? pal.rolloutWarn
-          : pal.rolloutTrack;
+  const statusColor = (status: BumperClearanceStatus) =>
+    status === 'collided'
+      ? pal.rolloutError
+      : status === 'below_margin'
+        ? pal.rolloutWarn
+        : pal.rolloutTrack;
+
+  for (let i = 1; i < samples.length; ) {
+    const color = statusColor(
+      classifyTrackSampleStatus(i, samples[i], rollout.wall_clearance),
+    );
+    const p0 = fieldToCanvas(samples[i - 1].x_m, samples[i - 1].y_m, proj);
+    ctx.strokeStyle = color;
     ctx.beginPath();
     ctx.moveTo(p0.x, p0.y);
-    ctx.lineTo(p1.x, p1.y);
+    for (
+      ;
+      i < samples.length &&
+      statusColor(
+        classifyTrackSampleStatus(i, samples[i], rollout.wall_clearance),
+      ) === color;
+      i++
+    ) {
+      const p = fieldToCanvas(samples[i].x_m, samples[i].y_m, proj);
+      ctx.lineTo(p.x, p.y);
+    }
     ctx.stroke();
   }
   ctx.restore();
@@ -459,6 +544,8 @@ export function drawWorstWallClearanceMarker(params: {
   wallClearance: WallClearanceEvaluation | null | undefined;
   footprintLengthM: number;
   footprintWidthM: number;
+  isEvalStale?: boolean;
+  isRolloutLoading?: boolean;
   placedLabels: LabelBox[];
 }): void {
   const {
@@ -468,6 +555,8 @@ export function drawWorstWallClearanceMarker(params: {
     wallClearance,
     footprintLengthM,
     footprintWidthM,
+    isEvalStale = false,
+    isRolloutLoading = false,
     placedLabels,
   } = params;
   if (!wallClearance || !Number.isFinite(wallClearance.min_clearance_m)) return;
@@ -493,6 +582,11 @@ export function drawWorstWallClearanceMarker(params: {
       : pal.envelopeWarnStroke;
 
   ctx.save();
+  if (isEvalStale) {
+    ctx.globalAlpha = STALE_OVERLAY_ALPHA;
+  } else if (isRolloutLoading) {
+    ctx.globalAlpha = ROLLOUT_LOADING_ALPHA;
+  }
   traceFieldPolygon(ctx, corners, proj);
   if (!isClear) {
     ctx.fillStyle = wallClearance.collided
@@ -669,9 +763,13 @@ export function drawSpatialGates(params: {
     ctx.restore();
 
     const traversal = gateTraversals.find(tr => tr.gate_index === i);
-    const trSuffix = traversal
-      ? ` (${Math.round(traversal.selected_heading_rad * RAD_TO_DEG)}°)`
-      : '';
+    const wrappedDeg =
+      traversal && Number.isFinite(traversal.selected_heading_rad)
+        ? Math.round(wrapAngleRad(traversal.selected_heading_rad) * RAD_TO_DEG)
+        : null;
+    const normalizedDeg =
+      wrappedDeg === null ? null : Object.is(wrappedDeg, -0) ? 0 : wrappedDeg;
+    const trSuffix = normalizedDeg !== null ? ` (${normalizedDeg}°)` : '';
     drawLabel(
       ctx,
       pal,

@@ -34,7 +34,10 @@ import type {
   ThemeMode,
   ToolMode,
 } from '../types';
-import type {usePathController} from '../usePathController';
+import {
+  remapSelectionForReverse,
+  type usePathController,
+} from '../usePathController';
 import type {useRoutineController} from '../useRoutineController';
 import {FieldCanvas} from './FieldCanvas';
 import {LeftRail} from './LeftRail';
@@ -171,6 +174,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       paths={pathCtrl.paths}
       activePathIndex={pathCtrl.activePathIndex}
       dirtyPathIndices={pathCtrl.dirtyPathIndices}
+      isActivePathUnsaved={pathCtrl.isActivePathUnsaved}
       zones={activeSpec.zones}
       gates={activeSpec.gates ?? []}
       poses={project.poses}
@@ -185,13 +189,27 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         routineCtrl.setActiveRoutineIndex(idx);
         onSelect(null);
       }}
-      onCreateRoutine={routineCtrl.handleCreateRoutine}
-      onDuplicateRoutine={routineCtrl.handleDuplicateRoutine}
-      onRenameRoutine={routineCtrl.handleRenameRoutine}
-      onDeleteRoutine={routineCtrl.handleDeleteRoutine}
-      onSaveRoutine={() => routineCtrl.setSaveDialogOpen(true)}
-      onUpdateStartPose={routineCtrl.handleUpdateStartPose}
-      onMatchFirstPathStart={routineCtrl.handleMatchFirstPathStart}
+      onCreateRoutine={() => {
+        if (!isViewerMode) routineCtrl.handleCreateRoutine();
+      }}
+      onDuplicateRoutine={() => {
+        if (!isViewerMode) routineCtrl.handleDuplicateRoutine();
+      }}
+      onRenameRoutine={() => {
+        if (!isViewerMode) routineCtrl.handleRenameRoutine();
+      }}
+      onDeleteRoutine={() => {
+        if (!isViewerMode) routineCtrl.handleDeleteRoutine();
+      }}
+      onSaveRoutine={() => {
+        if (!isViewerMode) routineCtrl.setSaveDialogOpen(true);
+      }}
+      onUpdateStartPose={pose => {
+        if (!isViewerMode) routineCtrl.handleUpdateStartPose(pose);
+      }}
+      onMatchFirstPathStart={() => {
+        if (!isViewerMode) routineCtrl.handleMatchFirstPathStart();
+      }}
       onSelectStep={idx => {
         const rawStep = routineCtrl.activeRoutine?.steps[idx];
         if (rawStep) {
@@ -207,35 +225,58 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         }
         onSelect({kind: 'step', index: idx});
       }}
-      onReorderStep={routineCtrl.handleReorderStep}
-      onAddStep={routineCtrl.handleAddStep}
-      onRequestDeleteStep={routineCtrl.requestDeleteStep}
+      onReorderStep={(fromIdx, toIdx) => {
+        if (!isViewerMode) routineCtrl.handleReorderStep(fromIdx, toIdx);
+      }}
+      onAddStep={step => {
+        if (!isViewerMode) routineCtrl.handleAddStep(step);
+      }}
+      onRequestDeleteStep={idx => {
+        if (!isViewerMode) routineCtrl.requestDeleteStep(idx);
+      }}
       onSelectPath={pathCtrl.selectPath}
-      onCreatePath={pathCtrl.handleCreatePath}
-      onDuplicatePath={pathCtrl.handleDuplicatePath}
-      onRenamePath={pathCtrl.handleRenamePath}
-      onDeletePath={pathCtrl.handleDeletePath}
-      onImportPathText={pathCtrl.handleImportPathText}
-      onImportChoreoText={(text, fname) =>
-        void pathCtrl.handleImportChoreoText(text, fname)
-      }
+      onCreatePath={() => {
+        if (!isViewerMode) pathCtrl.handleCreatePath();
+      }}
+      onDuplicatePath={() => {
+        if (!isViewerMode) pathCtrl.handleDuplicatePath();
+      }}
+      onRenamePath={() => {
+        if (!isViewerMode) pathCtrl.handleRenamePath();
+      }}
+      onDeletePath={() => {
+        if (!isViewerMode) pathCtrl.handleDeletePath();
+      }}
+      onImportPathText={(text, fname) => {
+        if (!isViewerMode) pathCtrl.handleImportPathText(text, fname);
+      }}
+      onImportChoreoText={(text, fname) => {
+        if (!isViewerMode) void pathCtrl.handleImportChoreoText(text, fname);
+      }}
       onExportActivePath={pathCtrl.handleExportActivePath}
       onSelectZone={idx => onSelect({kind: 'zone', index: idx})}
-      onAddZone={() =>
-        pathCtrl.handleAddZone(
-          evaluation?.total_length_m ?? DEFAULT_ZONE_FALLBACK_LENGTH_M,
-        )
-      }
+      onAddZone={() => {
+        if (!isViewerMode) {
+          pathCtrl.handleAddZone(
+            evaluation?.total_length_m ?? DEFAULT_ZONE_FALLBACK_LENGTH_M,
+          );
+        }
+      }}
       onSelectGate={idx => onSelect({kind: 'gate', index: idx})}
-      onAddGate={() => pathCtrl.handleAddGate(project.field)}
-      onAppendPoseWaypoint={pathCtrl.handleAppendPoseWaypoint}
+      onAddGate={() => {
+        if (!isViewerMode) pathCtrl.handleAddGate(project.field);
+      }}
+      onAppendPoseWaypoint={pose => {
+        if (!isViewerMode) pathCtrl.handleAppendPoseWaypoint(pose);
+      }}
       onAddActionToRoutine={actionName => {
+        if (isViewerMode) return;
         routineCtrl.handleAddStep(`do ${actionName}`);
         onLeftTabChange('routine');
       }}
-      onPlaceActionOnPath={actionName =>
-        pathCtrl.handlePlaceActionOnPath(actionName, scrubS)
-      }
+      onPlaceActionOnPath={actionName => {
+        if (!isViewerMode) pathCtrl.handlePlaceActionOnPath(actionName, scrubS);
+      }}
     />
 
     <main className="stage-main">
@@ -244,6 +285,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         spec={activeSpec}
         evaluation={evaluation}
         rollout={rollout}
+        rolloutLoading={rolloutLoading}
         routineEval={routineEval}
         routineStartPose={routineCtrl.activeRoutine?.start_pose}
         robotFootprint={effectiveRobotFootprint}
@@ -283,8 +325,11 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         onToggleSweptEnvelope={onToggleSweptEnvelope}
         onToggleKeepouts={onToggleKeepouts}
         onReversePath={() => {
+          if (isViewerMode) return;
           const len = evaluation?.total_length_m ?? 0;
+          const reversed = reversePathSpec(activeSpec, len);
           pathCtrl.mutateActiveSpec(prev => reversePathSpec(prev, len));
+          onSelect(remapSelectionForReverse(selection, activeSpec, reversed));
         }}
         onUndo={pathCtrl.handleUndo}
         onRedo={pathCtrl.handleRedo}

@@ -6,7 +6,6 @@
 import {
   type CanvasProjection,
   fieldToCanvas,
-  transformAngleForAlliance,
   transformPointForAlliance,
 } from '../field_math';
 import type {
@@ -19,7 +18,6 @@ import type {
   Selection,
   SpatialPathSpec,
   ThemeMode,
-  EvaluatedSample,
 } from '../types';
 
 export interface CanvasPalette {
@@ -152,8 +150,6 @@ const GRID_OVERLAY_ALPHA = 0.38;
 const SNAP_DOT_MIN_SPACING_PX = 12;
 const ALLIANCE_WALL_WIDTH_PX = 4;
 const AXIS_LABEL_OFFSET_PX = 7;
-const STALE_CORRIDOR_ALPHA = 0.35;
-const MIN_CORRIDOR_WIDTH_PX = 4;
 const MIN_OBSTACLE_RADIUS_PX = 6;
 
 function fillRoundedRect(
@@ -268,6 +264,8 @@ export function drawFieldBackground(params: {
   flip: AllianceFlip;
   fieldImage: HTMLImageElement | null;
   fieldImageMarginM: number;
+  fieldImageIsCustom?: boolean;
+  fieldImageDimensionsM?: FieldDimensions | null;
   theme: ThemeMode;
 }): FieldRect {
   const {
@@ -282,6 +280,8 @@ export function drawFieldBackground(params: {
     flip,
     fieldImage,
     fieldImageMarginM,
+    fieldImageIsCustom = false,
+    fieldImageDimensionsM = null,
     theme,
   } = params;
 
@@ -300,27 +300,57 @@ export function drawFieldBackground(params: {
 
   // 1b. Official FRC season year (or custom) field image aligned by `margin_m`
   if (fieldImage && fieldImage.complete && fieldImage.naturalWidth > 0) {
-    // The images show Blue on the left; the field frame has it at +X, on the
-    // right, so they are drawn turned half way round the field centre.
     const centre = fieldToCanvas(0, 0, proj);
-    const imageW = (field.length_m + 2 * fieldImageMarginM) * proj.scale;
-    const imageH = (field.width_m + 2 * fieldImageMarginM) * proj.scale;
-    ctx.save();
-    ctx.translate(centre.x, centre.y);
-    ctx.rotate(Math.PI);
-    ctx.globalAlpha =
+    const alpha =
       theme === 'dark' ? FIELD_IMAGE_ALPHA_DARK : FIELD_IMAGE_ALPHA_LIGHT;
-    ctx.drawImage(
-      fieldImage,
-      -imageW / 2,
-      -imageH / 2,
-      imageW,
-      imageH,
-    );
-    ctx.restore();
+    if (fieldImageIsCustom) {
+      // Keep user-uploaded images upright and preserve their natural aspect ratio.
+      const boxW = (field.length_m + 2 * fieldImageMarginM) * proj.scale;
+      const boxH = (field.width_m + 2 * fieldImageMarginM) * proj.scale;
+      let drawW = boxW;
+      let drawH = boxH;
+      if (fieldImage.naturalHeight > 0 && boxH > 0) {
+        const imgAspect = fieldImage.naturalWidth / fieldImage.naturalHeight;
+        const boxAspect = boxW / boxH;
+        if (imgAspect > boxAspect) {
+          drawH = boxW / imgAspect;
+        } else {
+          drawW = boxH * imgAspect;
+        }
+      }
+      ctx.save();
+      ctx.translate(centre.x, centre.y);
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(fieldImage, -drawW / 2, -drawH / 2, drawW, drawH);
+      ctx.restore();
+    } else {
+      // Built-in season PNGs show Blue on the left; the center-origin field
+      // frame puts Blue at +X on the right, so built-in presets rotate 180 deg
+      // around the field centre and render at their native metric dimensions.
+      const baseLenM =
+        fieldImageDimensionsM &&
+        Number.isFinite(fieldImageDimensionsM.length_m) &&
+        fieldImageDimensionsM.length_m > 0
+          ? fieldImageDimensionsM.length_m
+          : field.length_m;
+      const baseWidM =
+        fieldImageDimensionsM &&
+        Number.isFinite(fieldImageDimensionsM.width_m) &&
+        fieldImageDimensionsM.width_m > 0
+          ? fieldImageDimensionsM.width_m
+          : field.width_m;
+      const imageW = (baseLenM + 2 * fieldImageMarginM) * proj.scale;
+      const imageH = (baseWidM + 2 * fieldImageMarginM) * proj.scale;
+      ctx.save();
+      ctx.translate(centre.x, centre.y);
+      ctx.rotate(Math.PI);
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(fieldImage, -imageW / 2, -imageH / 2, imageW, imageH);
+      ctx.restore();
+    }
   }
 
-  // 2. Metric grid (1 m minor, 2 m major) + snap grid dots when enabled
+  // 2. Metric grid (1 m minor, 2 m major) + viewport-culled snap grid dots
   ctx.save();
   if (fieldImage) ctx.globalAlpha = GRID_OVERLAY_ALPHA;
   ctx.lineWidth = 1;
@@ -345,12 +375,19 @@ export function drawFieldBackground(params: {
   if (gridSnapM > 0 && gridSnapM * proj.scale >= SNAP_DOT_MIN_SPACING_PX) {
     ctx.fillStyle = pal.snapDot;
     const step = gridSnapM;
-    const stepsX = Math.floor(halfLengthM / step);
-    const stepsY = Math.floor(halfWidthM / step);
-    for (let ix = -stepsX; ix <= stepsX; ix++) {
-      for (let iy = -stepsY; iy <= stepsY; iy++) {
-        const p = fieldToCanvas(ix * step, iy * step, proj);
-        ctx.fillRect(p.x - 1, p.y - 1, 2, 2);
+    const minVisX = Math.max(-halfLengthM, (0 - proj.originX) / proj.scale);
+    const maxVisX = Math.min(halfLengthM, (width - proj.originX) / proj.scale);
+    const minVisY = Math.max(-halfWidthM, (proj.originY - height) / proj.scale);
+    const maxVisY = Math.min(halfWidthM, (proj.originY - 0) / proj.scale);
+    const ixMin = Math.ceil(minVisX / step);
+    const ixMax = Math.floor(maxVisX / step);
+    const iyMin = Math.ceil(minVisY / step);
+    const iyMax = Math.floor(maxVisY / step);
+    for (let ix = ixMin; ix <= ixMax; ix++) {
+      const px = proj.originX + ix * step * proj.scale;
+      for (let iy = iyMin; iy <= iyMax; iy++) {
+        const py = proj.originY - iy * step * proj.scale;
+        ctx.fillRect(px - 1, py - 1, 2, 2);
       }
     }
   }
@@ -382,44 +419,52 @@ export function drawFieldBackground(params: {
   ctx.lineWidth = 1.5;
   ctx.strokeRect(topLeft.x, topLeft.y, fieldW, fieldH);
 
-  // Axis annotations
-  ctx.font = `11px ${pal.fontMono}`;
-  ctx.fillStyle = pal.axisLabel;
-  ctx.textAlign = 'left';
-  ctx.fillText(
+  // Backed axis annotations stay legible over season PNG outer margins.
+  drawLabel(
+    ctx,
+    pal,
     alliance === 'blue'
       ? 'BLUE PATH · BLUE WALL +X'
       : `RED PATH (${flip === 'mirror' ? 'mirror' : 'rotate 180°'}) · BLUE WALL +X`,
     topLeft.x,
     topLeft.y - AXIS_LABEL_OFFSET_PX,
+    pal.axisLabel,
+    'left',
   );
-  ctx.textAlign = 'right';
-  ctx.fillText(
+  drawLabel(
+    ctx,
+    pal,
     `${field.length_m.toFixed(1)} m × ${field.width_m.toFixed(1)} m`,
     topLeft.x + fieldW,
     topLeft.y - AXIS_LABEL_OFFSET_PX,
+    pal.axisLabel,
+    'right',
   );
-  ctx.textAlign = 'left';
 
   return {topLeftX: topLeft.x, topLeftY: topLeft.y, fieldW, fieldH};
 }
 
+// Physical AprilTags are fixed to the physical field frame on both alliances.
 export function drawAprilTags(params: {
   ctx: CanvasRenderingContext2D;
   proj: CanvasProjection;
   pal: CanvasPalette;
   apriltags: readonly AprilTagMarker[];
-  alliance: Alliance;
-  flip: AllianceFlip;
+  placedLabels?: LabelBox[];
 }): void {
-  const {ctx, proj, pal, apriltags, alliance, flip} = params;
+  const {ctx, proj, pal, apriltags, placedLabels} = params;
   for (const tag of apriltags) {
-    const pt = transformPointForAlliance(tag.x_m, tag.y_m, alliance, flip);
-    const yaw = transformAngleForAlliance(tag.yaw_rad, alliance, flip);
-    const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
+    if (
+      !Number.isFinite(tag.x_m) ||
+      !Number.isFinite(tag.y_m) ||
+      !Number.isFinite(tag.yaw_rad)
+    ) {
+      continue;
+    }
+    const c = fieldToCanvas(tag.x_m, tag.y_m, proj);
     ctx.save();
     ctx.translate(c.x, c.y);
-    ctx.rotate(-yaw);
+    ctx.rotate(-tag.yaw_rad);
     ctx.fillStyle = pal.apriltag;
     ctx.strokeStyle = pal.apriltag;
     ctx.lineWidth = 2;
@@ -429,59 +474,17 @@ export function drawAprilTags(params: {
     ctx.lineTo(12, 0);
     ctx.stroke();
     ctx.restore();
-    drawLabel(ctx, pal, `#${tag.id}`, c.x, c.y - 9, pal.apriltag, 'center');
-  }
-}
-
-export function drawPathCorridorAndZones(params: {
-  ctx: CanvasRenderingContext2D;
-  proj: CanvasProjection;
-  pal: CanvasPalette;
-  spec: SpatialPathSpec;
-  samples: readonly EvaluatedSample[];
-  selection: Selection;
-  isEvalStale: boolean;
-}): void {
-  const {ctx, proj, pal, spec, samples, selection, isEvalStale} = params;
-  ctx.save();
-  if (isEvalStale) ctx.globalAlpha = STALE_CORRIDOR_ALPHA;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.strokeStyle = pal.corridor;
-  ctx.lineWidth = Math.max(
-    MIN_CORRIDOR_WIDTH_PX,
-    spec.default_corridor_m * 2 * proj.scale,
-  );
-  ctx.beginPath();
-  samples.forEach((s, idx) => {
-    const pt = fieldToCanvas(s.x_m, s.y_m, proj);
-    if (idx === 0) ctx.moveTo(pt.x, pt.y);
-    else ctx.lineTo(pt.x, pt.y);
-  });
-  ctx.stroke();
-
-  for (let zi = 0; zi < spec.zones.length; zi++) {
-    const z = spec.zones[zi];
-    const isSel = selection?.kind === 'zone' && selection.index === zi;
-    const zonePts = samples.filter(
-      s => s.s_m >= z.s_start_m && s.s_m <= z.s_end_m,
+    drawLabel(
+      ctx,
+      pal,
+      `#${tag.id}`,
+      c.x,
+      c.y - 9,
+      pal.apriltag,
+      'center',
+      placedLabels,
     );
-    if (zonePts.length >= 2) {
-      ctx.strokeStyle = isSel ? pal.pathClamped : pal.corridorStroke;
-      ctx.lineWidth = Math.max(
-        MIN_CORRIDOR_WIDTH_PX,
-        (z.corridor_m ?? spec.default_corridor_m) * 2 * proj.scale,
-      );
-      ctx.beginPath();
-      zonePts.forEach((s, idx) => {
-        const pt = fieldToCanvas(s.x_m, s.y_m, proj);
-        if (idx === 0) ctx.moveTo(pt.x, pt.y);
-        else ctx.lineTo(pt.x, pt.y);
-      });
-      ctx.stroke();
-    }
   }
-  ctx.restore();
 }
 
 export function drawObstacles(params: {

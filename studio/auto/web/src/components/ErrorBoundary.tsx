@@ -2,6 +2,7 @@
 // rendering faults fail safely into a recoverable UI instead of a blank page.
 
 import React from 'react';
+import {IconChevronDown} from './Icons';
 
 export interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -59,9 +60,10 @@ export class ErrorBoundary extends React.Component<
           <details className="collapsible-box error-boundary-details">
             <summary className="collapsible-toggle">
               <span className="section-title">Error details</span>
+              <IconChevronDown size={14} />
             </summary>
             <div className="collapsible-body">
-              <pre className="code-block">
+              <pre className="code-block" tabIndex={0}>
                 {error.message || String(error)}
               </pre>
             </div>

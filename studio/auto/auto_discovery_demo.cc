@@ -34,6 +34,18 @@ constexpr double kDemoNonDriveCurrent_a = 18.0;
 constexpr double kDemoArmTimeout_s = 0.6;
 constexpr double kDemoLaunchTimeout_s = 1.2;
 
+// Center-origin demo coordinates (field spans [-8.25, +8.25] x [-4.1, +4.1] m;
+// all waypoints stay well inside [-7.5, +7.5] x [-3.5, +3.5] m for positive
+// oriented-bumper wall clearance on both Blue and Red alliances).
+constexpr double kCycleStartX_m = -6.45;
+constexpr double kCycleStartY_m = 0.0;
+constexpr double kCyclePickupX_m = 0.35;
+constexpr double kCyclePickupY_m = 2.1;
+constexpr double kCycleScoreX_m = -6.15;
+constexpr double kCycleScoreY_m = -1.9;
+constexpr double kSprintStartX_m = -6.55;
+constexpr double kSprintStartY_m = 2.5;
+
 SpatialPathSpec BuildDemoCycleSpec() {
   SpatialPathSpec spec;
   spec.name = "center_cycle";
@@ -42,23 +54,25 @@ SpatialPathSpec BuildDemoCycleSpec() {
   spec.default_max_speed_mps = 3.2;
   spec.default_max_accel_mps2 = 3.0;
   spec.waypoints = {
-      {1.8, 4.1, 0.0, std::nullopt, 0.55, 1.5, true, 0.35, std::nullopt},
-      {4.8, 6.1, 0.15, std::nullopt, 0.18, 1.6, false, std::nullopt,
+      {kCycleStartX_m, kCycleStartY_m, 0.0, std::nullopt, 0.55, 1.5, true, 0.35,
        std::nullopt},
-      {8.6, 6.2, 0.0, std::nullopt, -0.35, 1.6, true, 0.45, std::nullopt},
-      {11.4, 3.9, -1.8, std::nullopt, -1.85, 1.6, false, std::nullopt,
+      {-3.45, 2.0, 0.15, std::nullopt, 0.18, 1.6, false, std::nullopt,
        std::nullopt},
-      {7.4, 1.9, std::numbers::pi, std::nullopt, 2.95, 1.7, false, std::nullopt,
+      {kCyclePickupX_m, kCyclePickupY_m, 0.0, std::nullopt, -0.35, 1.6, true,
+       0.45, std::nullopt},
+      {3.15, -0.2, -1.8, std::nullopt, -1.85, 1.6, false, std::nullopt,
        std::nullopt},
-      {2.1, 2.2, std::numbers::pi, std::nullopt, std::numbers::pi, 1.4, true,
-       0.40, std::nullopt},
+      {-0.85, -2.2, std::numbers::pi, std::nullopt, 2.95, 1.7, false,
+       std::nullopt, std::nullopt},
+      {kCycleScoreX_m, kCycleScoreY_m, std::numbers::pi, std::nullopt,
+       std::numbers::pi, 1.4, true, 0.40, std::nullopt},
   };
   spec.zones = {
       {"pickup_approach", 5.5, 8.2, 2.2, std::nullopt, 0.28},
   };
   spec.obstacles = {
-      {6.1, 4.1, 0.48, "center_pillar"},
-      {9.0, 4.1, 0.42, "mid_barrier"},
+      {-2.15, 0.0, 0.48, "center_pillar"},
+      {0.75, 0.0, 0.42, "mid_barrier"},
   };
   spec.events = {
       {"intake_deploy", 2.2, "intake_on"},
@@ -76,16 +90,17 @@ SpatialPathSpec BuildDemoSprintSpec() {
   spec.default_max_speed_mps = 4.8;
   spec.default_max_accel_mps2 = 6.0;
   spec.waypoints = {
-      {1.7, 6.6, 0.0, std::nullopt, 0.0, 1.3, true, 0.15, std::nullopt},
-      {5.8, 6.8, 0.0, std::nullopt, -0.1, 1.2, false, std::nullopt,
+      {kSprintStartX_m, kSprintStartY_m, 0.0, std::nullopt, 0.0, 1.3, true,
+       0.15, std::nullopt},
+      {-2.45, 2.7, 0.0, std::nullopt, -0.1, 1.2, false, std::nullopt,
        std::nullopt},
-      {6.7, 5.2, -1.4, std::nullopt, -1.6, 0.85, false, std::nullopt,
+      {-1.55, 1.1, -1.4, std::nullopt, -1.6, 0.85, false, std::nullopt,
        std::nullopt},
-      {4.4, 4.7, std::numbers::pi, std::nullopt, std::numbers::pi, 1.1, true,
+      {-3.85, 0.6, std::numbers::pi, std::nullopt, std::numbers::pi, 1.1, true,
        0.30, std::nullopt},
   };
   spec.obstacles = {
-      {5.6, 5.6, 0.42, "center_pillar"},
+      {-3.05, 1.70, 0.42, "center_pillar"},
   };
   spec.events = {
       {"intake_open", 2.2, "intake_on"},
@@ -123,7 +138,8 @@ void InitDemoWorkspace(WorkspaceState& state) {
   state.dynamics.battery.nominal_voltage_v = kDemoNominalVoltage_v;
   state.dynamics.battery.internal_resistance_ohm = kDemoInternalRes_ohm;
   state.dynamics.battery.non_drive_current_a = kDemoNonDriveCurrent_a;
-  state.non_drive_current_a = kDemoNonDriveCurrent_a;
+  state.non_drive_current_a =
+      state.dynamics.battery.total_non_drive_current_a();
   state.dynamics.Validate();
   state.robot_footprint = ComputeRobotFootprint(state.dynamics, {}, nullptr);
   state.subsystems = {"arm", "autonomous", "drivetrain", "intake", "launcher"};
@@ -146,21 +162,21 @@ void InitDemoWorkspace(WorkspaceState& state) {
        {"start intake_on", "mpcc center_cycle", "do launch_piece",
         "stop intake_on"},
        true,
-       1.8,
-       4.1,
+       kCycleStartX_m,
+       kCycleStartY_m,
        0.0},
       {"side_fast_lane",
        {"mpcc side_sprint", "wait 0.25", "do launch_piece"},
        true,
-       1.7,
-       6.6,
+       kSprintStartX_m,
+       kSprintStartY_m,
        0.0},
   };
   state.poses = {
-      {"start_center", 1.8, 4.1, 0.0},
-      {"start_north", 1.7, 6.6, 0.0},
-      {"pickup_north", 8.6, 6.2, 0.0},
-      {"score_south", 2.1, 2.2, std::numbers::pi},
+      {"start_center", kCycleStartX_m, kCycleStartY_m, 0.0},
+      {"start_north", kSprintStartX_m, kSprintStartY_m, 0.0},
+      {"pickup_north", kCyclePickupX_m, kCyclePickupY_m, 0.0},
+      {"score_south", kCycleScoreX_m, kCycleScoreY_m, std::numbers::pi},
   };
   state.actions = {
       {"intake_on",
@@ -214,8 +230,8 @@ void InitDemoWorkspace(WorkspaceState& state) {
       "default_routine = \"center_two_cycle\"\n"
       "routines = [\"center_two_cycle\", \"side_fast_lane\"]\n\n"
       "[subsystem.routine.center_two_cycle]\n"
-      "start_x_m = 1.800\n"
-      "start_y_m = 4.100\n"
+      "start_x_m = -6.450\n"
+      "start_y_m = 0.000\n"
       "start_yaw_rad = 0.0000\n"
       "steps = [\n"
       "  \"start intake_on\",\n"
@@ -224,8 +240,8 @@ void InitDemoWorkspace(WorkspaceState& state) {
       "  \"stop intake_on\",\n"
       "]\n\n"
       "[subsystem.routine.side_fast_lane]\n"
-      "start_x_m = 1.700\n"
-      "start_y_m = 6.600\n"
+      "start_x_m = -6.550\n"
+      "start_y_m = 2.500\n"
       "start_yaw_rad = 0.0000\n"
       "steps = [\n"
       "  \"mpcc side_sprint\",\n"

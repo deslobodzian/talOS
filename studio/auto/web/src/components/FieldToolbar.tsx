@@ -11,6 +11,10 @@ import type {
   ToolMode,
 } from '../types';
 import {
+  hasOpenNativeDialog,
+  primaryModLabel,
+} from '../useAutoKeyboardShortcuts';
+import {
   IconCursor,
   IconFit,
   IconFlag,
@@ -78,46 +82,46 @@ const TOOL_BUTTONS: ReadonlyArray<{
   {
     id: 'select',
     label: 'Select',
-    title: 'Select and drag waypoints, event markers, or obstacles',
+    title: 'Select and drag waypoints, event markers, or obstacles (1)',
     icon: IconCursor,
   },
   {
     id: 'add_waypoint',
     label: 'Waypoint',
-    title: 'Click on field to append a waypoint',
+    title: 'Click on field to append a waypoint (2)',
     icon: IconWaypoint,
   },
   {
     id: 'insert_waypoint',
     label: 'Insert',
-    title: 'Click on a path segment to insert a waypoint mid-path',
+    title: 'Click on a path segment to insert a waypoint mid-path (3)',
     icon: IconInsert,
     testId: 'insert-waypoint-tool',
   },
   {
     id: 'add_obstacle',
     label: 'Obstacle',
-    title: 'Click on field to place an obstacle',
+    title: 'Click on field to place an obstacle (4)',
     icon: IconObstacle,
   },
   {
     id: 'add_gate',
     label: 'Gate',
-    title: 'Click or drag on field to place a corridor/heading gate',
+    title: 'Click or drag on field to place a corridor/heading gate (5)',
     icon: IconGate,
     testId: 'add-gate-tool',
   },
   {
     id: 'add_zone',
     label: 'Zone',
-    title: 'Click near path to place a draggable speed/corridor zone',
+    title: 'Click near path to place a draggable speed/corridor zone (6)',
     icon: IconZone,
     testId: 'add-zone-tool',
   },
   {
     id: 'add_event',
     label: 'Event',
-    title: 'Click near path to add a draggable action marker',
+    title: 'Click near path to add a draggable action marker (7)',
     icon: IconFlag,
   },
 ];
@@ -171,18 +175,22 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
     };
     const closeOnEscape = (e: KeyboardEvent) => {
       const el = popoverRef.current;
-      if (el && el.open && e.key === 'Escape') {
+      if (el && el.open && e.key === 'Escape' && !hasOpenNativeDialog()) {
+        e.preventDefault();
+        e.stopPropagation();
         el.open = false;
+        el.querySelector('summary')?.focus();
       }
     };
     document.addEventListener('pointerdown', closeOnOutsideClick);
-    document.addEventListener('keydown', closeOnEscape);
+    document.addEventListener('keydown', closeOnEscape, true);
     return () => {
       document.removeEventListener('pointerdown', closeOnOutsideClick);
-      document.removeEventListener('keydown', closeOnEscape);
+      document.removeEventListener('keydown', closeOnEscape, true);
     };
   }, []);
 
+  const modKey = primaryModLabel();
   const hasActiveFieldSettings = gridSnapM > 0 || angleSnap;
   const safeMaxLen =
     Number.isFinite(totalLengthM) && totalLengthM > 0 ? totalLengthM : 0;
@@ -261,9 +269,14 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
           </select>
 
           {safeMaxLen > 0 && (
-            <label className="toolbar-scrubber-wrap" title="Scrub path preview">
+            <label
+              className="toolbar-scrubber-wrap"
+              htmlFor="toolbar-scrubber-input"
+              title="Scrub path preview"
+            >
               <span className="sr-only">Preview timeline distance</span>
               <input
+                id="toolbar-scrubber-input"
                 type="range"
                 className="toolbar-scrubber"
                 min={0}
@@ -294,7 +307,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                 onClick={onUndo}
                 disabled={!canUndo}
                 aria-label="Undo"
-                title="Undo (Ctrl+Z)"
+                title={`Undo (${modKey}+Z)`}
               >
                 <IconUndo size={15} />
               </button>
@@ -304,7 +317,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                 onClick={onRedo}
                 disabled={!canRedo}
                 aria-label="Redo"
-                title="Redo (Ctrl+Shift+Z)"
+                title={`Redo (${modKey}+Shift+Z)`}
               >
                 <IconRedo size={15} />
               </button>
@@ -328,7 +341,11 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
           >
             <summary
               className="btn btn-compact toolbar-popover-trigger"
-              aria-label="Field &amp; Snap"
+              aria-label={
+                hasActiveFieldSettings
+                  ? 'Field & Snap (snap active)'
+                  : 'Field & Snap'
+              }
               title="Field background, grid snap, angle snap, AprilTags, and path reversal"
               data-testid="field-snap-trigger"
             >
@@ -414,7 +431,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                       type="button"
                       className={`btn btn-compact ${angleSnap ? 'btn-active' : ''}`}
                       aria-pressed={angleSnap}
-                      aria-label="15 degree angle snap"
+                      aria-label="15° Angle snap"
                       onClick={onToggleAngleSnap}
                       title="Snap heading & tangent drags to 15° increments"
                       data-testid="angle-snap-toggle"
@@ -443,7 +460,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                   type="button"
                   className={`btn btn-compact ${showAprilTags ? 'btn-active' : ''}`}
                   aria-pressed={showAprilTags}
-                  aria-label="Toggle AprilTag overlay"
+                  aria-label={`AprilTags (${apriltags.length}) overlay`}
                   onClick={onToggleAprilTags}
                   title={`Toggle AprilTag field overlay (${apriltags.length} tags)`}
                   data-testid="apriltag-toggle"
@@ -457,8 +474,12 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                 <div className="field-group">
                   <span className="field-label">Canvas layers</span>
                   {onToggleRollout && (
-                    <label className="checkbox-row">
+                    <label
+                      className="checkbox-row"
+                      htmlFor="layer-rollout-checkbox"
+                    >
                       <input
+                        id="layer-rollout-checkbox"
                         type="checkbox"
                         checked={showRollout}
                         onChange={onToggleRollout}
@@ -468,8 +489,12 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                     </label>
                   )}
                   {onToggleSweptEnvelope && (
-                    <label className="checkbox-row">
+                    <label
+                      className="checkbox-row"
+                      htmlFor="layer-envelope-checkbox"
+                    >
                       <input
+                        id="layer-envelope-checkbox"
                         type="checkbox"
                         checked={showSweptEnvelope}
                         onChange={onToggleSweptEnvelope}
@@ -479,8 +504,12 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                     </label>
                   )}
                   {hasKeepouts && onToggleKeepouts && (
-                    <label className="checkbox-row">
+                    <label
+                      className="checkbox-row"
+                      htmlFor="layer-keepouts-checkbox"
+                    >
                       <input
+                        id="layer-keepouts-checkbox"
                         type="checkbox"
                         checked={showKeepouts}
                         onChange={onToggleKeepouts}

@@ -87,8 +87,10 @@ export interface UseAutoProjectLifecycleParams {
   onProjectChange: (next: ProjectResponse | null) => void;
   onSelect: (sel: Selection) => void;
   onResetScrub: () => void;
+  onStopPlayback?: () => void;
   onBackendError: (msg: string | null) => void;
   onSaveError: (msg: string | null) => void;
+  onActionError?: (msg: string | null) => void;
   onDiskConflict: (
     conflict: PathDiskConflict | RoutineDiskConflict | null,
   ) => void;
@@ -106,8 +108,10 @@ export function useAutoProjectLifecycle({
   onProjectChange,
   onSelect,
   onResetScrub,
+  onStopPlayback,
   onBackendError,
   onSaveError,
+  onActionError,
   onDiskConflict,
 }: UseAutoProjectLifecycleParams) {
   const [isStaticPreview, setIsStaticPreview] = useState(false);
@@ -120,6 +124,15 @@ export function useAutoProjectLifecycle({
 
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prevBackendErrorRef = useRef<string | null>(null);
+  const loadGenRef = useRef(0);
+
+  const reportActionError = useCallback(
+    (msg: string | null) => {
+      if (onActionError) onActionError(msg);
+      else onSaveError(msg);
+    },
+    [onActionError, onSaveError],
+  );
 
   // Increment `reconnectEpoch` whenever `backendError` clears so evaluators
   // immediately re-run with current alliance, flip, spec, and routine state.
@@ -132,6 +145,7 @@ export function useAutoProjectLifecycle({
 
   useEffect(() => {
     return () => {
+      loadGenRef.current += 1;
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
     };
   }, []);
@@ -141,6 +155,7 @@ export function useAutoProjectLifecycle({
       loaded: ProjectResponse,
       preserve?: {filePath?: string; routineName?: string},
     ) => {
+      onStopPlayback?.();
       onProjectChange(loaded);
       pathCtrl.initFromProject(loaded, preserve?.filePath);
       routineCtrl.initFromProject(loaded, preserve?.routineName);
@@ -150,28 +165,34 @@ export function useAutoProjectLifecycle({
       setIsStaticPreview(false);
       onDiskConflict(null);
       onSaveError(null);
+      onActionError?.(null);
       setReconnectAttempt(0);
     },
     [
+      onActionError,
       onBackendError,
       onDiskConflict,
       onProjectChange,
       onResetScrub,
       onSaveError,
       onSelect,
+      onStopPlayback,
       pathCtrl.initFromProject,
       routineCtrl.initFromProject,
     ],
   );
 
   const performReloadFromDisk = useCallback(async () => {
+    const gen = ++loadGenRef.current;
+    onStopPlayback?.();
     setIsReloading(true);
     onSaveError(null);
+    onActionError?.(null);
     try {
       const res = await activeClient.reload();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
       if (!res.ok) {
-        onSaveError(res.error);
+        reportActionError(`Reload failed: ${res.error}`);
         return;
       }
       applyLoadedProject(res, {
@@ -180,10 +201,12 @@ export function useAutoProjectLifecycle({
       });
       setReconnectEpoch(e => e + 1);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
       const msg = err instanceof Error ? err.message : 'Reload failed';
-      onSaveError(msg);
-      onBackendError(msg);
+      reportActionError(`Reload failed: ${msg}`);
+      if (err instanceof BackendUnavailableError) {
+        onBackendError(msg);
+      }
     } finally {
       if (mountedRef.current) setIsReloading(false);
     }
@@ -191,9 +214,12 @@ export function useAutoProjectLifecycle({
     activeClient,
     applyLoadedProject,
     mountedRef,
+    onActionError,
     onBackendError,
     onSaveError,
+    onStopPlayback,
     pathCtrl.activeEntry?.file_path,
+    reportActionError,
     routineCtrl.activeRoutine?.name,
   ]);
 
@@ -260,15 +286,15 @@ export function useAutoProjectLifecycle({
   const handleOverwriteConflict = useCallback(() => {
     if (!diskConflict) return;
     if (diskConflict.kind === 'path') {
-      const currentEntry = pathCtrl.paths[diskConflict.pathIndex];
-      const latestSpec =
-        currentEntry && currentEntry.file_path === diskConflict.filePath
-          ? currentEntry.spec
-          : diskConflict.spec;
+      const liveIdx = pathCtrl.paths.findIndex(
+        p => p.file_path === diskConflict.filePath,
+      );
+      const currentEntry = liveIdx >= 0 ? pathCtrl.paths[liveIdx] : null;
+      const latestSpec = currentEntry ? currentEntry.spec : diskConflict.spec;
       void pathCtrl.handleSavePath(true, {
         filePath: diskConflict.filePath,
         spec: latestSpec,
-        pathIndex: diskConflict.pathIndex,
+        pathIndex: liveIdx >= 0 ? liveIdx : diskConflict.pathIndex,
       });
     } else {
       void routineCtrl.retryRoutineSaveWithForce(diskConflict);
@@ -277,12 +303,13 @@ export function useAutoProjectLifecycle({
 
   const loadProject = useCallback(
     async (clientToUse: AutoApiClient) => {
+      const gen = ++loadGenRef.current;
       try {
         const loaded = await clientToUse.getProject();
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || gen !== loadGenRef.current) return;
         applyLoadedProject(loaded);
       } catch (err) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || gen !== loadGenRef.current) return;
         const staticNotFound =
           err instanceof BackendUnavailableError && err.isStaticNotFound;
         setIsStaticPreview(staticNotFound);
@@ -306,18 +333,33 @@ export function useAutoProjectLifecycle({
       RECONNECT_MAX_DELAY_MS,
       RECONNECT_INITIAL_DELAY_MS + reconnectAttempt * RECONNECT_BACKOFF_STEP_MS,
     );
+    const gen = ++loadGenRef.current;
     reconnectTimerRef.current = setTimeout(async () => {
       try {
         const loaded = await activeClient.getProject();
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || gen !== loadGenRef.current) return;
         onBackendError(null);
         setIsStaticPreview(false);
         setReconnectAttempt(0);
-        if (!project) {
-          applyLoadedProject(loaded);
+        const unsaved = collectUnsavedWorkspaceSummary(
+          pathCtrl.paths,
+          pathCtrl.dirtyPathIndices,
+          routineCtrl.routines,
+          routineCtrl.dirtyRoutineNames,
+        );
+        if (!project || !unsaved.hasAny) {
+          applyLoadedProject(loaded, {
+            filePath: pathCtrl.activeEntry?.file_path,
+            routineName: routineCtrl.activeRoutine?.name,
+          });
         }
-      } catch {
-        if (mountedRef.current) setReconnectAttempt(prev => prev + 1);
+      } catch (err) {
+        if (!mountedRef.current || gen !== loadGenRef.current) return;
+        if (err instanceof BackendUnavailableError && err.isStaticNotFound) {
+          setIsStaticPreview(true);
+          return;
+        }
+        setReconnectAttempt(prev => prev + 1);
       }
     }, delayMs);
     return () => {
@@ -333,8 +375,14 @@ export function useAutoProjectLifecycle({
     isStaticPreview,
     mountedRef,
     onBackendError,
+    pathCtrl.activeEntry?.file_path,
+    pathCtrl.dirtyPathIndices,
+    pathCtrl.paths,
     project,
     reconnectAttempt,
+    routineCtrl.activeRoutine?.name,
+    routineCtrl.dirtyRoutineNames,
+    routineCtrl.routines,
   ]);
 
   const handleCheckManifest = useCallback(

@@ -13,6 +13,7 @@ import {
   installDomShim,
   ShimEvent,
   ShimKeyboardEvent,
+  ShimMouseEvent,
   type ShimHTMLElement,
 } from '../../tests/dom_shim';
 import {buildActionCatalog} from '../web/src/action_catalog';
@@ -20,11 +21,21 @@ import {ActionsTab} from '../web/src/components/ActionsTab';
 import {AutoDialogs} from '../web/src/components/AutoDialogs';
 import {DiskConflictBanner} from '../web/src/components/ConflictBanner';
 import {ErrorBoundary} from '../web/src/components/ErrorBoundary';
+import {
+  ModalDialog,
+  NumberField,
+  parseFiniteInput,
+} from '../web/src/components/FormFields';
 import {HeaderBar} from '../web/src/components/HeaderBar';
 import {PathSettingsInspector} from '../web/src/components/PathSettingsInspector';
 import {PathsTab} from '../web/src/components/PathsTab';
+import {RightInspector} from '../web/src/components/RightInspector';
 import {RoutineTab} from '../web/src/components/RoutineTab';
-import {StepInspector} from '../web/src/components/StepInspector';
+import {
+  parseStepDraft,
+  StepInspector,
+} from '../web/src/components/StepInspector';
+import {TomlTab} from '../web/src/components/TomlTab';
 import {
   computeFiniteVMax,
   TractionStrip,
@@ -1069,6 +1080,329 @@ test('useAutoEvaluators forwards robot_footprint length/width overrides to path 
   } finally {
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-13, REQ-DEV-14: NumberField and parseFiniteInput allow clearing,
+// negatives, and decimals without teleporting to 0 or snapping back.
+test('NumberField preserves draft while clearing, typing negatives, and decimals without teleporting to 0', () => {
+  assert.equal(parseFiniteInput(''), null);
+  assert.equal(parseFiniteInput('   '), null);
+  assert.equal(parseFiniteInput('-'), null);
+  assert.equal(parseFiniteInput('0'), 0);
+  assert.equal(parseFiniteInput('-2.5'), -2.5);
+  assert.equal(parseFiniteInput('0.18'), 0.18);
+
+  const commits: number[] = [];
+  const Harness: React.FC = () => {
+    const [x, setX] = React.useState(1.8);
+    const [corridor, setCorridor] = React.useState(0.25);
+    return (
+      <div>
+        <NumberField
+          id="test-x"
+          label="X"
+          step="0.05"
+          value={x}
+          onNumber={v => {
+            commits.push(v);
+            setX(v);
+          }}
+        />
+        <NumberField
+          id="test-corridor"
+          label="Corridor"
+          step="0.02"
+          min="0.02"
+          value={corridor}
+          onNumber={v => setCorridor(v)}
+        />
+      </div>
+    );
+  };
+
+  const mounted = mountTest(() => <Harness />);
+  try {
+    const xInput = mounted.container.querySelector('#test-x') as ShimHTMLElement;
+    const corInput = mounted.container.querySelector('#test-corridor') as ShimHTMLElement;
+    assert.ok(xInput && corInput);
+
+    // Clearing a focused NumberField must NOT call onNumber(0) and must keep "".
+    act(() => {
+      xInput.focus();
+      changeControlValue(xInput, '');
+    });
+    assert.deepEqual(commits, []);
+    assert.equal(xInput.value, '');
+
+    // Typing a negative number commits -2.5 cleanly.
+    act(() => {
+      changeControlValue(xInput, '-2.5');
+    });
+    assert.deepEqual(commits, [-2.5]);
+    assert.equal(xInput.value, '-2.5');
+
+    // Blurring an empty required field reverts cleanly to the last valid value.
+    act(() => {
+      changeControlValue(xInput, '');
+      xInput.blur();
+    });
+    assert.equal(xInput.value, '-2.5');
+
+    // Positive-min field holds "0" while typing "0.18" instead of snapping back to "0.25".
+    act(() => {
+      corInput.focus();
+      changeControlValue(corInput, '0');
+    });
+    assert.equal(corInput.value, '0');
+    act(() => {
+      changeControlValue(corInput, '0.18');
+      corInput.blur();
+    });
+    assert.equal(corInput.value, '0.18');
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-14: #path-name-input allows clearing and retyping without snapping back,
+// and reverts on blur if left empty.
+test('PathSettingsInspector #path-name-input supports clearing while focused and reverts on empty blur', () => {
+  const project = createMockProject();
+  const Harness: React.FC = () => {
+    const [spec, setSpec] = React.useState(project.paths[0].spec);
+    const [dyn, setDyn] = React.useState<Record<string, number>>({});
+    return (
+      <PathSettingsInspector
+        spec={spec}
+        evaluation={createMockPathEvaluation(spec)}
+        baseDynamics={project.dynamics}
+        dynamicsOverride={dyn}
+        autonomousPeriodS={project.autonomous_period_s}
+        isViewerMode={false}
+        onMutateSpec={updater => setSpec(prev => updater(prev))}
+        onDynamicsOverrideChange={next => setDyn(next as Record<string, number>)}
+      />
+    );
+  };
+
+  const mounted = mountTest(() => <Harness />);
+  try {
+    const nameInput = mounted.container.querySelector('#path-name-input') as ShimHTMLElement;
+    const muInput = mounted.container.querySelector('#dyn-mu') as ShimHTMLElement;
+    assert.ok(nameInput && muInput);
+    const originalName = nameInput.value;
+
+    // Clear while focused -> stays empty so user can retype from scratch.
+    act(() => {
+      nameInput.focus();
+      changeControlValue(nameInput, '');
+    });
+    assert.equal(nameInput.value, '');
+
+    // Blurring while blank reverts to previous non-empty name.
+    act(() => {
+      nameInput.blur();
+    });
+    assert.equal(nameInput.value, originalName);
+
+    // Clearing then retyping commits the new path name.
+    act(() => {
+      nameInput.focus();
+      changeControlValue(nameInput, '');
+      changeControlValue(nameInput, 'fresh_auto_path');
+      nameInput.blur();
+    });
+    assert.equal(nameInput.value, 'fresh_auto_path');
+
+    // Typing "0" then "0.8" into an empty #dyn-mu override input succeeds.
+    act(() => {
+      muInput.focus();
+      changeControlValue(muInput, '0');
+    });
+    assert.equal(muInput.value, '0');
+    act(() => {
+      changeControlValue(muInput, '0.8');
+      muInput.blur();
+    });
+    assert.equal(muInput.value, '0.8');
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-14: ModalDialog syncs native `close` events and supports opt-in backdrop light-dismiss.
+test('ModalDialog syncs native close event to React and light-dismisses only on outside pointerdown+pointerup', () => {
+  let closeCalls = 0;
+  let openState = true;
+  const renderDialog = (open: boolean, lightDismiss: boolean) => (
+    <ModalDialog
+      open={open}
+      lightDismiss={lightDismiss}
+      titleId="test-modal-title"
+      title="Test Modal"
+      testId="test-modal"
+      onClose={() => {
+        closeCalls += 1;
+        openState = false;
+      }}
+      footer={<button type="button">Done</button>}
+    >
+      <p>Body</p>
+    </ModalDialog>
+  );
+
+  const mounted = mountTest(() => renderDialog(true, true));
+  try {
+    const dialog = mounted.container.querySelector('[data-testid="test-modal"]') as ShimHTMLElement;
+    assert.ok(dialog);
+    assert.equal(dialog.getAttribute('closedby'), 'any');
+    dialog.getBoundingClientRect = () =>
+      ({
+        x: 100,
+        y: 100,
+        width: 400,
+        height: 300,
+        top: 100,
+        left: 100,
+        right: 500,
+        bottom: 400,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    // Drag starting inside dialog and releasing outside must NOT dismiss.
+    act(() => {
+      dialog.dispatchEvent(new ShimMouseEvent('pointerdown', {clientX: 200, clientY: 200, button: 0}));
+      dialog.dispatchEvent(new ShimMouseEvent('pointerup', {clientX: 20, clientY: 20, button: 0}));
+    });
+    assert.equal(closeCalls, 0);
+
+    // Click starting and ending outside rect dismisses lightDismiss dialog.
+    act(() => {
+      dialog.dispatchEvent(new ShimMouseEvent('pointerdown', {clientX: 20, clientY: 20, button: 0}));
+      dialog.dispatchEvent(new ShimMouseEvent('pointerup', {clientX: 20, clientY: 20, button: 0}));
+    });
+    assert.equal(closeCalls, 1);
+
+    // Native `close` event while open syncs React state.
+    openState = true;
+    mounted.rerender(() => renderDialog(true, false));
+    assert.equal(dialog.getAttribute('closedby'), 'closerequest');
+    act(() => {
+      dialog.dispatchEvent(new ShimEvent('close'));
+    });
+    assert.equal(closeCalls, 2);
+    assert.equal(openState, false);
+
+    // Non-lightDismiss modal ignores outside backdrop clicks.
+    mounted.rerender(() => renderDialog(true, false));
+    act(() => {
+      dialog.dispatchEvent(new ShimMouseEvent('pointerdown', {clientX: 10, clientY: 10, button: 0}));
+      dialog.dispatchEvent(new ShimMouseEvent('pointerup', {clientX: 10, clientY: 10, button: 0}));
+    });
+    assert.equal(closeCalls, 2);
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-14: RightInspector guards dangling selections, preserves unrecognized steps,
+// and Tabs enforce read-only Viewer mode.
+test('RightInspector falls back on dangling selection, StepInspector flags unknown syntax, and Tabs enforce Viewer mode', () => {
+  const project = createMockProject();
+  const unknownDraft = parseStepDraft('mystery_verb foo');
+  assert.equal(unknownDraft.isUnknown, true);
+  assert.equal(unknownDraft.rawUnknown, 'mystery_verb foo');
+
+  const mounted = mountTest(() => (
+    <div>
+      <RightInspector
+        spec={project.paths[0].spec}
+        evaluation={createMockPathEvaluation(project.paths[0].spec)}
+        routine={project.routines[0]}
+        routineValidation={null}
+        routineEval={null}
+        paths={project.paths}
+        poses={project.poses}
+        actions={project.actions}
+        subsystems={project.subsystems}
+        baseDynamics={project.dynamics}
+        dynamicsOverride={{}}
+        alliance="blue"
+        selection={{kind: 'waypoint', index: 99}}
+        isViewerMode={false}
+        onMutateSpec={noop}
+        onDynamicsOverrideChange={noop}
+        onInsertWaypointAfter={noop}
+        onUpdateStep={noop}
+        onRequestDeleteSelection={noop}
+      />
+      <PathsTab
+        paths={project.paths}
+        activePathIndex={0}
+        dirtyPathIndices={new Set()}
+        isDemo={false}
+        isViewerMode={true}
+        zones={[]}
+        poses={project.poses}
+        selection={null}
+        importError={null}
+        onSelectPath={noop}
+        onCreatePath={noop}
+        onDuplicatePath={noop}
+        onRenamePath={noop}
+        onDeletePath={noop}
+        onImportPathText={noop}
+        onImportChoreoText={noop}
+        onExportActivePath={noop}
+        onSelectZone={noop}
+        onAddZone={noop}
+        onAppendPoseWaypoint={noop}
+      />
+      <TomlTab
+        routineValidation={{
+          ok: true,
+          errors: [],
+          warnings: [],
+          toml_snippet: '[subsystem.routine.test]',
+          unified_diff: '',
+        }}
+        autonomousTomlPath="subsystems/autonomous.toml"
+        isRoutineDirty={false}
+        isDemo={false}
+        isViewerMode={true}
+        onSaveRoutine={noop}
+      />
+    </div>
+  ));
+
+  try {
+    const {container} = mounted;
+    // Dangling waypoint index 99 falls back to Path Settings with no Delete button.
+    const title = container.querySelector('.inspector-title') as ShimHTMLElement;
+    assert.equal(title.textContent, 'Path Settings');
+    assert.equal(container.querySelector('[aria-label^="Delete selected"]'), null);
+
+    // Viewer mode disables PathsTab mutations and TomlTab Save routine.
+    assert.equal(
+      (container.querySelector('[data-testid="new-path-button"]') as ShimHTMLElement).disabled,
+      true,
+    );
+    assert.equal(
+      (container.querySelector('[data-testid="duplicate-path-button"]') as ShimHTMLElement).disabled,
+      true,
+    );
+    assert.equal(
+      (container.querySelector('[data-testid="toml-tab-save-button"]') as ShimHTMLElement).disabled,
+      true,
+    );
+    // Empty diff renders clean notice instead of blank <pre>.
+    assert.match(
+      container.querySelector('[data-testid="toml-diff"]')!.textContent,
+      /No changes compared to autonomous\.toml/,
+    );
+  } finally {
     mounted.unmount();
   }
 });

@@ -4,7 +4,7 @@
 // optional speed limit, optional pre-entry alignment distance, and active
 // traversal readout (REQ-DEV-51, REQ-DEV-57).
 
-import React from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {DEG_TO_RAD, RAD_TO_DEG, wrapAngleRad} from '../field_math';
 import {
   DEFAULT_GATE_HEADING_TOLERANCE_RAD,
@@ -15,7 +15,7 @@ import type {
   GateTraversal,
   SpatialGate,
 } from '../types';
-import {NumberField, TextField} from './FormFields';
+import {NumberField, parseFiniteInput, TextField} from './FormFields';
 import {IconPlus, IconTrash} from './Icons';
 
 export interface GateInspectorProps {
@@ -74,6 +74,91 @@ function headingPresetMatches(
     }),
   );
 }
+
+const GateHeadingInput: React.FC<{
+  headingDeg: number;
+  index: number;
+  disabled: boolean;
+  onCommit: (deg: number) => void;
+}> = ({headingDeg, index, disabled, onCommit}) => {
+  const [draft, setDraft] = useState(String(headingDeg));
+  const [isFocused, setIsFocused] = useState(false);
+  const prevPropRef = useRef(headingDeg);
+  const lastCommittedRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isFocused) {
+      prevPropRef.current = headingDeg;
+      lastCommittedRef.current = null;
+      setDraft(String(headingDeg));
+      return;
+    }
+    if (headingDeg !== prevPropRef.current) {
+      prevPropRef.current = headingDeg;
+      if (headingDeg !== lastCommittedRef.current) {
+        setDraft(String(headingDeg));
+      }
+    }
+  }, [headingDeg, isFocused]);
+
+  const commitOrRevert = (el: HTMLInputElement) => {
+    if (el.validity?.badInput) {
+      const reverted = String(headingDeg);
+      setDraft(reverted);
+      el.value = reverted;
+      return;
+    }
+    const parsed = parseFiniteInput(draft);
+    if (parsed !== null) {
+      const canonical = normalizeDegForDisplay(degToCanonicalRad(parsed));
+      lastCommittedRef.current = canonical;
+      onCommit(parsed);
+      setDraft(String(canonical));
+    } else {
+      setDraft(String(headingDeg));
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      className="input mono"
+      step="5"
+      min="-180"
+      max="180"
+      value={isFocused ? draft : String(headingDeg)}
+      disabled={disabled}
+      aria-label={`Allowed heading ${index + 1} in degrees`}
+      onFocus={() => {
+        setIsFocused(true);
+        setDraft(String(headingDeg));
+        lastCommittedRef.current = null;
+      }}
+      onBlur={e => {
+        setIsFocused(false);
+        commitOrRevert(e.currentTarget);
+      }}
+      onKeyDown={e => {
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+          commitOrRevert(e.currentTarget);
+        }
+      }}
+      onChange={e => {
+        const raw = e.target.value;
+        setDraft(raw);
+        if (e.target.validity?.badInput) return;
+        const parsed = parseFiniteInput(raw);
+        if (parsed !== null) {
+          lastCommittedRef.current = normalizeDegForDisplay(
+            degToCanonicalRad(parsed),
+          );
+          onCommit(parsed);
+        }
+      }}
+      data-testid={`gate-heading-input-${index}`}
+    />
+  );
+};
 
 export const GateInspector: React.FC<GateInspectorProps> = ({
   gate,
@@ -264,20 +349,11 @@ export const GateInspector: React.FC<GateInspectorProps> = ({
         <div className="gate-headings-list" data-testid="gate-headings-list">
           {gate.allowed_headings_rad.map((hRad, hIdx) => (
             <div key={hIdx} className="gate-heading-row">
-              <input
-                type="number"
-                className="input mono"
-                step="5"
-                min="-180"
-                max="180"
-                value={normalizeDegForDisplay(hRad)}
+              <GateHeadingInput
+                headingDeg={normalizeDegForDisplay(hRad)}
+                index={hIdx}
                 disabled={isViewerMode}
-                aria-label={`Allowed heading ${hIdx + 1} in degrees`}
-                onChange={e => {
-                  const v = Number(e.target.value);
-                  if (Number.isFinite(v)) updateHeadingAt(hIdx, v);
-                }}
-                data-testid={`gate-heading-input-${hIdx}`}
+                onCommit={deg => updateHeadingAt(hIdx, deg)}
               />
               <button
                 type="button"
@@ -336,7 +412,7 @@ export const GateInspector: React.FC<GateInspectorProps> = ({
           unit="m/s"
           step="0.1"
           min="0.2"
-          placeholder="Path default"
+          placeholder="Default"
           value={gate.max_linear_mps ?? ''}
           disabled={isViewerMode}
           onClear={() => onUpdateGate({max_linear_mps: undefined})}
@@ -364,8 +440,8 @@ export const GateInspector: React.FC<GateInspectorProps> = ({
 
       {matchedTraversals.length > 0 ? (
         <div className="notice-box" data-testid="gate-traversal-status">
-          <strong className="section-title">Active path traversals</strong>
-          <dl className="kv-list" style={{marginTop: 6}}>
+          <h3 className="section-title">Active path traversals</h3>
+          <dl className="kv-list gate-traversal-list">
             {matchedTraversals.map((tr, ti) => (
               <React.Fragment key={ti}>
                 <dt>{tr.forward ? 'Forward' : 'Reverse'}</dt>

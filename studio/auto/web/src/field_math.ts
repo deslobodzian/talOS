@@ -28,6 +28,14 @@ const DWELL_DETECT_EPS_S = 1e-3;
 const STOP_SPEED_EPS_MPS = 1e-4;
 const MIN_MODULE_SPEED_EPS_MPS = 1e-4;
 const MIN_MODULE_DIR_EPS = 1e-9;
+const MIN_SEGMENT_EPS = 1e-9;
+const MIN_REVERSED_ZONE_SPAN_M = 0.05;
+const DEFAULT_FIELD_LENGTH_M = 16.5;
+const DEFAULT_FIELD_WIDTH_M = 8.2;
+const MIN_PROJECTION_AVAIL_PX = 40;
+const DEFAULT_PROJECTION_PAD_PX = 28;
+const MIN_PROJECTION_ZOOM = 0.5;
+const MAX_PROJECTION_ZOOM = 6.0;
 
 export interface ModuleKinematicsResult {
   angles_rad: [number, number, number, number];
@@ -417,7 +425,15 @@ function interpolateSamples(
   };
 }
 
-// Interpolate an evaluated sample at arbitrary arc-length `s_m`.
+function segmentTravelTimeS(a: EvaluatedSample, b: EvaluatedSample): number {
+  const ds = Math.max(0, b.s_m - a.s_m);
+  return (2 * ds) / Math.max(a.speed_mps + b.speed_mps, MIN_EVAL_SPEED_MPS);
+}
+
+// Interpolate an evaluated sample at arbitrary arc-length `s_m`, inverting the
+// exact piecewise stop-dwell + travel time mapping used by `sampleAtTime` so
+// scrubbing near start or interior/final stop dwells yields matching `t_s` and
+// non-zero moving velocity.
 export function sampleAtArcLength(
   samples: readonly EvaluatedSample[],
   s_m: number,
@@ -436,9 +452,27 @@ export function sampleAtArcLength(
   }
   const a = samples[lo];
   const b = samples[hi];
-  const span = Math.max(1e-9, b.s_m - a.s_m);
+  const span = Math.max(MIN_SEGMENT_EPS, b.s_m - a.s_m);
   const alpha = clamp((s_m - a.s_m) / span, 0, 1);
-  return interpolateSamples(a, b, alpha, s_m);
+
+  const dt = b.t_s - a.t_s;
+  const travelS = segmentTravelTimeS(a, b);
+  let tOverride: number | undefined;
+  if (
+    lo === 0 &&
+    a.speed_mps <= STOP_SPEED_EPS_MPS &&
+    dt > travelS + DWELL_DETECT_EPS_S
+  ) {
+    const startDwellS = dt - travelS;
+    tOverride = a.t_s + startDwellS + alpha * travelS;
+  } else if (
+    b.speed_mps <= STOP_SPEED_EPS_MPS &&
+    dt > travelS + DWELL_DETECT_EPS_S
+  ) {
+    tOverride = a.t_s + alpha * travelS;
+  }
+
+  return interpolateSamples(a, b, alpha, s_m, tOverride);
 }
 
 // Interpolate an evaluated sample at real playback time `t_s`, faithfully
@@ -463,10 +497,9 @@ export function sampleAtTime(
   const a = samples[lo];
   const b = samples[hi];
   const dt = b.t_s - a.t_s;
-  if (dt <= 1e-9) return {...b, t_s};
+  if (dt <= MIN_SEGMENT_EPS) return {...b, t_s};
 
-  const ds = Math.max(0, b.s_m - a.s_m);
-  const travelS = (2 * ds) / Math.max(a.speed_mps + b.speed_mps, MIN_EVAL_SPEED_MPS);
+  const travelS = segmentTravelTimeS(a, b);
   const elapsed = t_s - a.t_s;
 
   // Start waypoint dwell: robot waits at sample 0 before accelerating to sample 1.
@@ -475,7 +508,7 @@ export function sampleAtTime(
     if (elapsed <= startDwellS) {
       return {...a, t_s, speed_mps: 0, accel_mps2: 0, omega_radps: 0};
     }
-    const alpha = clamp((elapsed - startDwellS) / Math.max(1e-9, travelS), 0, 1);
+    const alpha = clamp((elapsed - startDwellS) / Math.max(MIN_SEGMENT_EPS, travelS), 0, 1);
     return interpolateSamples(a, b, alpha, undefined, t_s);
   }
 
@@ -484,7 +517,7 @@ export function sampleAtTime(
     if (elapsed >= travelS) {
       return {...b, t_s, speed_mps: 0, accel_mps2: 0, omega_radps: 0};
     }
-    const alpha = clamp(elapsed / Math.max(1e-9, travelS), 0, 1);
+    const alpha = clamp(elapsed / Math.max(MIN_SEGMENT_EPS, travelS), 0, 1);
     return interpolateSamples(a, b, alpha, undefined, t_s);
   }
 
@@ -526,7 +559,18 @@ export function reversePathSpec(
     return next;
   });
 
-  const len = Math.max(0, totalLengthM);
+  let len = Number.isFinite(totalLengthM) && totalLengthM > 0 ? totalLengthM : 0;
+  if (len <= 0 && spec.waypoints.length >= 2) {
+    let chordLengthM = 0;
+    for (let i = 1; i < spec.waypoints.length; i++) {
+      const prev = spec.waypoints[i - 1];
+      const cur = spec.waypoints[i];
+      const segM = Math.hypot(cur.x_m - prev.x_m, cur.y_m - prev.y_m);
+      if (Number.isFinite(segM) && segM > 0) chordLengthM += segM;
+    }
+    len = chordLengthM;
+  }
+
   const zones = spec.zones
     .map(z => {
       const sStart = clamp(len - z.s_end_m, 0, len);
@@ -534,7 +578,7 @@ export function reversePathSpec(
       return {
         ...z,
         s_start_m: Number(sStart.toFixed(3)),
-        s_end_m: Number(Math.max(sStart + 0.05, sEnd).toFixed(3)),
+        s_end_m: Number(Math.max(sStart + MIN_REVERSED_ZONE_SPAN_M, sEnd).toFixed(3)),
       };
     })
     .sort((a, b) => a.s_start_m - b.s_start_m);
@@ -574,14 +618,38 @@ export function computeFieldProjection(
   zoom = 1,
   panX = 0,
   panY = 0,
-  padPx = 28,
+  padPx = DEFAULT_PROJECTION_PAD_PX,
 ): CanvasProjection {
-  const availW = Math.max(40, canvasWidth - padPx * 2);
-  const availH = Math.max(40, canvasHeight - padPx * 2);
-  const baseScale = Math.min(availW / field.length_m, availH / field.width_m);
-  const scale = baseScale * clamp(zoom, 0.5, 6);
-  const originX = canvasWidth / 2 + panX;
-  const originY = canvasHeight / 2 + panY;
+  const safeW =
+    Number.isFinite(canvasWidth) && canvasWidth > 0
+      ? canvasWidth
+      : MIN_PROJECTION_AVAIL_PX;
+  const safeH =
+    Number.isFinite(canvasHeight) && canvasHeight > 0
+      ? canvasHeight
+      : MIN_PROJECTION_AVAIL_PX;
+  const safePadPx =
+    Number.isFinite(padPx) && padPx >= 0 ? padPx : DEFAULT_PROJECTION_PAD_PX;
+  const safeFieldLengthM =
+    Number.isFinite(field.length_m) && field.length_m > 0
+      ? field.length_m
+      : DEFAULT_FIELD_LENGTH_M;
+  const safeFieldWidthM =
+    Number.isFinite(field.width_m) && field.width_m > 0
+      ? field.width_m
+      : DEFAULT_FIELD_WIDTH_M;
+  const safeZoom = Number.isFinite(zoom)
+    ? clamp(zoom, MIN_PROJECTION_ZOOM, MAX_PROJECTION_ZOOM)
+    : 1;
+  const safePanX = Number.isFinite(panX) ? panX : 0;
+  const safePanY = Number.isFinite(panY) ? panY : 0;
+
+  const availW = Math.max(MIN_PROJECTION_AVAIL_PX, safeW - safePadPx * 2);
+  const availH = Math.max(MIN_PROJECTION_AVAIL_PX, safeH - safePadPx * 2);
+  const baseScale = Math.min(availW / safeFieldLengthM, availH / safeFieldWidthM);
+  const scale = baseScale * safeZoom;
+  const originX = safeW / 2 + safePanX;
+  const originY = safeH / 2 + safePanY;
   return {scale, originX, originY};
 }
 

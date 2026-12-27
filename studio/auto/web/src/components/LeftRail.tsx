@@ -1,7 +1,7 @@
 // Left Rail container delegating to four focused tabs:
 //   Routine | Paths | Actions | TOML
 
-import React from 'react';
+import React, {useRef} from 'react';
 import type {ActionCatalogEntry} from '../action_catalog';
 import type {
   ActionSummary,
@@ -33,6 +33,7 @@ export interface LeftRailProps {
   paths: ProjectPathEntry[];
   activePathIndex: number;
   dirtyPathIndices: ReadonlySet<number>;
+  isActivePathUnsaved?: boolean;
   zones: SpatialZone[];
   gates?: SpatialGate[];
   poses: NamedPose[];
@@ -72,65 +73,91 @@ export interface LeftRailProps {
   onPlaceActionOnPath: (actionName: string) => void;
 }
 
+const TAB_ORDER: readonly LeftRailTab[] = ['routine', 'paths', 'actions', 'diff'];
+
 export const LeftRail: React.FC<LeftRailProps> = props => {
   const {activeTab, actionCatalog, onTabChange} = props;
   const unboundCount = actionCatalog.filter(a => a.unbound).length;
+  const tabRefs = useRef<Partial<Record<LeftRailTab, HTMLButtonElement | null>>>(
+    {},
+  );
+
+  const handleTabKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    currentTab: LeftRailTab,
+  ) => {
+    const idx = TAB_ORDER.indexOf(currentTab);
+    if (idx < 0) return;
+    let nextTab: LeftRailTab | null = null;
+    if (e.key === 'ArrowRight') {
+      nextTab = TAB_ORDER[(idx + 1) % TAB_ORDER.length];
+    } else if (e.key === 'ArrowLeft') {
+      nextTab = TAB_ORDER[(idx - 1 + TAB_ORDER.length) % TAB_ORDER.length];
+    } else if (e.key === 'Home') {
+      nextTab = TAB_ORDER[0];
+    } else if (e.key === 'End') {
+      nextTab = TAB_ORDER[TAB_ORDER.length - 1];
+    }
+    if (!nextTab) return;
+    e.preventDefault();
+    onTabChange(nextTab);
+    tabRefs.current[nextTab]?.focus();
+  };
+
+  const tabSpecs: ReadonlyArray<{id: LeftRailTab; label: string}> = [
+    {id: 'routine', label: 'Routine'},
+    {id: 'paths', label: 'Paths'},
+    {
+      id: 'actions',
+      label: `Actions${unboundCount > 0 ? ` (${unboundCount})` : ''}`,
+    },
+    {id: 'diff', label: 'TOML'},
+  ];
 
   return (
     <aside
       className="left-rail"
       aria-label="Routine, paths, actions, and TOML diff"
     >
-      <nav className="tab-bar" role="tablist" aria-label="Workspace sections">
-        <button
-          type="button"
-          role="tab"
-          className="tab-btn"
-          aria-selected={activeTab === 'routine'}
-          onClick={() => onTabChange('routine')}
-          data-testid="tab-routine"
-        >
-          Routine
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="tab-btn"
-          aria-selected={activeTab === 'paths'}
-          onClick={() => onTabChange('paths')}
-          data-testid="tab-paths"
-        >
-          Paths
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="tab-btn"
-          aria-selected={activeTab === 'actions'}
-          onClick={() => onTabChange('actions')}
-          data-testid="tab-actions"
-        >
-          Actions{unboundCount > 0 ? ` (${unboundCount})` : ''}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="tab-btn"
-          aria-selected={activeTab === 'diff'}
-          onClick={() => onTabChange('diff')}
-          data-testid="tab-diff"
-        >
-          TOML
-        </button>
-      </nav>
+      <div className="tab-bar" role="tablist" aria-label="Workspace sections">
+        {tabSpecs.map(({id, label}) => {
+          const selected = activeTab === id;
+          return (
+            <button
+              key={id}
+              ref={el => {
+                tabRefs.current[id] = el;
+              }}
+              id={`tab-${id}`}
+              type="button"
+              role="tab"
+              className="tab-btn"
+              aria-selected={selected}
+              aria-controls="rail-tabpanel"
+              tabIndex={selected ? 0 : -1}
+              onClick={() => onTabChange(id)}
+              onKeyDown={e => handleTabKeyDown(e, id)}
+              data-testid={`tab-${id}`}
+            >
+              {label}
+            </button>
+          );
+        })}
+      </div>
 
-      <div className="rail-body" role="tabpanel">
+      <div
+        className="rail-body"
+        id="rail-tabpanel"
+        role="tabpanel"
+        aria-labelledby={`tab-${activeTab}`}
+      >
         {activeTab === 'routine' && (
           <RoutineTab
             routines={props.routines}
             activeRoutineIndex={props.activeRoutineIndex}
             isRoutineDirty={props.isRoutineDirty}
             isDemo={props.isDemo}
+            isViewerMode={props.isViewerMode}
             routineValidation={props.routineValidation}
             routineEval={props.routineEval}
             paths={props.paths}
@@ -160,6 +187,8 @@ export const LeftRail: React.FC<LeftRailProps> = props => {
             activePathIndex={props.activePathIndex}
             dirtyPathIndices={props.dirtyPathIndices}
             isDemo={props.isDemo}
+            isViewerMode={props.isViewerMode}
+            isActivePathUnsaved={props.isActivePathUnsaved}
             zones={props.zones}
             gates={props.gates}
             poses={props.poses}
@@ -196,6 +225,7 @@ export const LeftRail: React.FC<LeftRailProps> = props => {
             autonomousTomlPath={props.autonomousTomlPath}
             isRoutineDirty={props.isRoutineDirty}
             isDemo={props.isDemo}
+            isViewerMode={props.isViewerMode}
             onSaveRoutine={props.onSaveRoutine}
           />
         )}

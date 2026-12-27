@@ -87,6 +87,8 @@ const MIN_TANGENT_NORM_M = 1e-6;
 const MIN_CORRIDOR_M = 0.01;
 const MIN_GATE_NORM_M = 1e-6;
 const WAYPOINT_BLEND_WINDOW_M = 0.75;
+const MIN_CURVATURE_CLAMP_RADPM = 1e-4;
+const INNER_CORRIDOR_RADIUS_RATIO = 0.92;
 
 function statusSeverity(status: BumperClearanceStatus): number {
   if (status === 'collided') return 2;
@@ -105,6 +107,17 @@ function worstStatus(
 // ordered 2D polygon in field-frame metres.
 export function keepoutToPolygonPoints(keepout: FieldKeepout): Point2D[] {
   if (keepout.kind === 'box') {
+    if (
+      !Number.isFinite(keepout.x_m) ||
+      !Number.isFinite(keepout.y_m) ||
+      !Number.isFinite(keepout.yaw_rad) ||
+      !Number.isFinite(keepout.length_m) ||
+      !Number.isFinite(keepout.width_m) ||
+      keepout.length_m <= 0 ||
+      keepout.width_m <= 0
+    ) {
+      return [];
+    }
     const corners = computeFootprintCorners2D(
       {x_m: keepout.x_m, y_m: keepout.y_m, yaw_rad: keepout.yaw_rad},
       keepout.length_m,
@@ -244,7 +257,26 @@ function sampleLeftNormal(
   return {nx: -Math.sin(h), ny: Math.cos(h)};
 }
 
-// Builds left and right boundary polylines for the true variable-width corridor.
+function miterBackwardFolds(
+  side: Point2D[],
+  samples: readonly EvaluatedSample[],
+): void {
+  for (let i = 1; i < side.length; i++) {
+    const segDx = samples[i].x_m - samples[i - 1].x_m;
+    const segDy = samples[i].y_m - samples[i - 1].y_m;
+    const edgeDx = side[i].x_m - side[i - 1].x_m;
+    const edgeDy = side[i].y_m - side[i - 1].y_m;
+    if (edgeDx * segDx + edgeDy * segDy < 0) {
+      const midX = 0.5 * (side[i - 1].x_m + side[i].x_m);
+      const midY = 0.5 * (side[i - 1].y_m + side[i].y_m);
+      side[i - 1] = {x_m: midX, y_m: midY};
+      side[i] = {x_m: midX, y_m: midY};
+    }
+  }
+}
+
+// Builds left and right boundary polylines for the true variable-width corridor,
+// clamping inner offsets on high-curvature turns to prevent bow-tie cusps.
 export function computeCorridorRibbonPolygon(
   spec: SpatialPathSpec,
   samples: readonly EvaluatedSample[],
@@ -257,9 +289,93 @@ export function computeCorridorRibbonPolygon(
     const s = samples[i];
     const {nx, ny} = sampleLeftNormal(samples, i);
     const w = widths[i];
-    left.push({x_m: s.x_m + nx * w.left_m, y_m: s.y_m + ny * w.left_m});
-    right.push({x_m: s.x_m - nx * w.right_m, y_m: s.y_m - ny * w.right_m});
+    let effLeft = w.left_m;
+    let effRight = w.right_m;
+    if (Number.isFinite(s.curvature_radpm)) {
+      if (s.curvature_radpm > MIN_CURVATURE_CLAMP_RADPM) {
+        effLeft = Math.min(
+          effLeft,
+          Math.max(
+            MIN_CORRIDOR_M,
+            INNER_CORRIDOR_RADIUS_RATIO / s.curvature_radpm,
+          ),
+        );
+      } else if (s.curvature_radpm < -MIN_CURVATURE_CLAMP_RADPM) {
+        effRight = Math.min(
+          effRight,
+          Math.max(
+            MIN_CORRIDOR_M,
+            INNER_CORRIDOR_RADIUS_RATIO / -s.curvature_radpm,
+          ),
+        );
+      }
+    }
+    left.push({x_m: s.x_m + nx * effLeft, y_m: s.y_m + ny * effLeft});
+    right.push({x_m: s.x_m - nx * effRight, y_m: s.y_m - ny * effRight});
   }
+  miterBackwardFolds(left, samples);
+  miterBackwardFolds(right, samples);
+  return {left, right};
+}
+
+function interpolateRibbonEdgeAtS(
+  edge: readonly Point2D[],
+  samples: readonly EvaluatedSample[],
+  targetS: number,
+): Point2D {
+  const n = Math.min(edge.length, samples.length);
+  if (targetS <= samples[0].s_m) return edge[0];
+  if (targetS >= samples[n - 1].s_m) return edge[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (samples[mid].s_m <= targetS) lo = mid;
+    else hi = mid;
+  }
+  const span = samples[hi].s_m - samples[lo].s_m;
+  const alpha =
+    span > MIN_TANGENT_NORM_M
+      ? clamp((targetS - samples[lo].s_m) / span, 0, 1)
+      : 0;
+  return {
+    x_m: edge[lo].x_m + (edge[hi].x_m - edge[lo].x_m) * alpha,
+    y_m: edge[lo].y_m + (edge[hi].y_m - edge[lo].y_m) * alpha,
+  };
+}
+
+// Slices an already-computed `CorridorRibbon` between exact arc-length bounds
+// `[sStartM, sEndM]`, interpolating boundary points so narrow zones align flush
+// with their start/end handles without recomputing the full corridor per zone.
+export function sliceCorridorRibbon(
+  ribbon: CorridorRibbon,
+  samples: readonly EvaluatedSample[],
+  sStartM: number,
+  sEndM: number,
+): CorridorRibbon {
+  const n = Math.min(ribbon.left.length, ribbon.right.length, samples.length);
+  if (n < 2 || !Number.isFinite(sStartM) || !Number.isFinite(sEndM)) {
+    return {left: [], right: []};
+  }
+  const minS = samples[0].s_m;
+  const maxS = samples[n - 1].s_m;
+  const loS = clamp(Math.min(sStartM, sEndM), minS, maxS);
+  const hiS = clamp(Math.max(sStartM, sEndM), minS, maxS);
+  if (hiS - loS <= MIN_TANGENT_NORM_M) return {left: [], right: []};
+
+  const left: Point2D[] = [interpolateRibbonEdgeAtS(ribbon.left, samples, loS)];
+  const right: Point2D[] = [
+    interpolateRibbonEdgeAtS(ribbon.right, samples, loS),
+  ];
+  for (let i = 0; i < n; i++) {
+    const sM = samples[i].s_m;
+    if (sM > loS + MIN_TANGENT_NORM_M && sM < hiS - MIN_TANGENT_NORM_M) {
+      left.push(ribbon.left[i]);
+      right.push(ribbon.right[i]);
+    }
+  }
+  left.push(interpolateRibbonEdgeAtS(ribbon.left, samples, hiS));
+  right.push(interpolateRibbonEdgeAtS(ribbon.right, samples, hiS));
   return {left, right};
 }
 
@@ -270,16 +386,7 @@ export function computeZoneRibbonSlice(
 ): CorridorRibbon {
   if (samples.length < 2) return {left: [], right: []};
   const full = computeCorridorRibbonPolygon(spec, samples);
-  const left: Point2D[] = [];
-  const right: Point2D[] = [];
-  for (let i = 0; i < samples.length; i++) {
-    const sM = samples[i].s_m;
-    if (sM >= zone.s_start_m && sM <= zone.s_end_m) {
-      left.push(full.left[i]);
-      right.push(full.right[i]);
-    }
-  }
-  return {left, right};
+  return sliceCorridorRibbon(full, samples, zone.s_start_m, zone.s_end_m);
 }
 
 // Andrew's monotone chain 2D convex hull (CCW order) for <= 8 corner points.
@@ -481,11 +588,16 @@ export function computeEnvelopeOutline(
       const b = hull[(k + 1) % hull.length];
       let visible: [number, number][] = [[0, 1]];
       for (const j of neighbours) {
+        // Higher severity always wins on coincident/overlapping boundary edges
+        // (collided > below_margin > clear); equal severity tie-breaks on index.
+        const sevI = statusSeverity(status);
+        const sevJ = statusSeverity(segments[j].status);
+        const jWins = sevJ > sevI || (sevJ === sevI && j < i);
         const covered = segmentInsideConvexHull(
           a,
           b,
           segments[j].hull,
-          j < i ? OUTLINE_CLIP_EPS_M : -OUTLINE_CLIP_EPS_M,
+          jWins ? OUTLINE_CLIP_EPS_M : -OUTLINE_CLIP_EPS_M,
         );
         if (!covered) continue;
         visible = visible.flatMap(([lo, hi]) => {

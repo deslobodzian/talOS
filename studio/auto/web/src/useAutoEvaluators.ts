@@ -10,6 +10,7 @@ import {
   DEFAULT_ROLLOUT_DELAY_S,
   DEFAULT_ROLLOUT_VELOCITY_LAG_S,
 } from './path_helpers';
+import {parseRoutineStep} from './routine_grammar';
 import type {
   Alliance,
   AllianceFlip,
@@ -44,9 +45,31 @@ export function computePathsValidationSignature(
     .join('|');
 }
 
+export function collectReferencedPathNames(
+  steps: readonly string[],
+): Set<string> {
+  const referenced = new Set<string>();
+  for (const raw of steps) {
+    const parsed = parseRoutineStep(raw);
+    if (!parsed) continue;
+    if (parsed.verb === 'mpcc' || parsed.verb === 'follow') {
+      if (parsed.target) referenced.add(parsed.target);
+    }
+    if (parsed.branches) {
+      for (const b of parsed.branches) {
+        if ((b.verb === 'mpcc' || b.verb === 'follow') && b.target) {
+          referenced.add(b.target);
+        }
+      }
+    }
+  }
+  return referenced;
+}
+
 export interface UseAutoEvaluatorsParams {
   activeClient: AutoApiClient;
   activeSpec: SpatialPathSpec | null;
+  activeFilePath?: string | null;
   activeRoutine: RoutineSpec | null;
   paths: readonly ProjectPathEntry[];
   alliance: Alliance;
@@ -67,7 +90,9 @@ export interface AutoEvaluatorsState {
   rolloutLoading: boolean;
   rolloutError: string | null;
   routineValidation: RoutineValidateResponse | null;
+  isValidatingRoutine: boolean;
   routineEval: RoutineEvaluateSuccessResponse | null;
+  routineEvalError: string | null;
   scrubS: number;
   scrubT: number;
   setScrubByS: (s_m: number) => void;
@@ -80,6 +105,7 @@ export function useAutoEvaluators(
   const {
     activeClient,
     activeSpec,
+    activeFilePath,
     activeRoutine,
     paths,
     alliance,
@@ -104,16 +130,24 @@ export function useAutoEvaluators(
   const [rolloutError, setRolloutError] = useState<string | null>(null);
   const [routineValidation, setRoutineValidation] =
     useState<RoutineValidateResponse | null>(null);
+  const [isValidatingRoutine, setIsValidatingRoutine] = useState(false);
   const [routineEval, setRoutineEval] =
     useState<RoutineEvaluateSuccessResponse | null>(null);
+  const [routineEvalError, setRoutineEvalError] = useState<string | null>(null);
   const [scrubS, setScrubS] = useState(0);
   const [scrubT, setScrubT] = useState(0);
 
   const mountedRef = useRef(true);
   const evalAbortRef = useRef<AbortController | null>(null);
   const rolloutAbortRef = useRef<AbortController | null>(null);
+  const validateSeqRef = useRef(0);
   const evaluationRef = useRef<EvaluateSuccessResponse | null>(null);
   evaluationRef.current = evaluation;
+  const scrubSRef = useRef(scrubS);
+  scrubSRef.current = scrubS;
+  const scrubTRef = useRef(scrubT);
+  scrubTRef.current = scrubT;
+  const prevFilePathRef = useRef<string | null | undefined>(activeFilePath);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -124,25 +158,51 @@ export function useAutoEvaluators(
     };
   }, []);
 
+  // Clear stale path evaluation & rollout immediately when switching paths so
+  // the previous path's curves/metrics do not flash during the debounce window.
+  useEffect(() => {
+    if (
+      activeFilePath !== undefined &&
+      prevFilePathRef.current !== activeFilePath
+    ) {
+      prevFilePathRef.current = activeFilePath;
+      setEvaluation(null);
+      setEvalError(null);
+      setRollout(null);
+      setRolloutError(null);
+    }
+  }, [activeFilePath]);
+
   const setScrubByS = useCallback((nextS: number) => {
     const evalNow = evaluationRef.current;
     const totalLen = evalNow?.total_length_m ?? 0;
-    const clampedS = totalLen > 0 ? clamp(nextS, 0, totalLen) : Math.max(0, nextS);
+    const clampedS =
+      totalLen > 0 ? clamp(nextS, 0, totalLen) : Math.max(0, nextS);
+    scrubSRef.current = clampedS;
     setScrubS(clampedS);
     const sample = evalNow
       ? sampleAtArcLength(evalNow.samples, clampedS)
       : null;
-    if (sample) setScrubT(sample.t_s);
+    if (sample) {
+      scrubTRef.current = sample.t_s;
+      setScrubT(sample.t_s);
+    }
   }, []);
 
   const resetScrub = useCallback(() => {
+    scrubSRef.current = 0;
+    scrubTRef.current = 0;
     setScrubS(0);
     setScrubT(0);
   }, []);
 
   // 1. Evaluate active spatial path (stays on fast 30 ms debounce for smooth drag).
   useEffect(() => {
-    if (!activeSpec) return;
+    if (!activeSpec) {
+      setEvaluation(null);
+      setEvalError(null);
+      return;
+    }
     if (evalAbortRef.current) evalAbortRef.current.abort();
     const ac = new AbortController();
     evalAbortRef.current = ac;
@@ -172,12 +232,14 @@ export function useAutoEvaluators(
           setEvaluation(res);
           setEvalError(null);
           onBackendError(null);
-          setScrubS(prevS => {
-            const clampedS = clamp(prevS, 0, res.total_length_m);
-            const sp = sampleAtArcLength(res.samples, clampedS);
-            if (sp) setScrubT(sp.t_s);
-            return clampedS;
-          });
+          const clampedS = clamp(scrubSRef.current, 0, res.total_length_m);
+          scrubSRef.current = clampedS;
+          setScrubS(clampedS);
+          const sp = sampleAtArcLength(res.samples, clampedS);
+          if (sp) {
+            scrubTRef.current = sp.t_s;
+            setScrubT(sp.t_s);
+          }
         } else {
           setEvalError(res.error);
         }
@@ -283,9 +345,12 @@ export function useAutoEvaluators(
   useEffect(() => {
     if (!activeRoutine) {
       setRoutineValidation(null);
+      setIsValidatingRoutine(false);
       return;
     }
     const ac = new AbortController();
+    const seq = ++validateSeqRef.current;
+    setIsValidatingRoutine(true);
     (async () => {
       try {
         const res = await activeClient.validateRoutine(
@@ -297,12 +362,18 @@ export function useAutoEvaluators(
           },
           ac.signal,
         );
-        if (!ac.signal.aborted && mountedRef.current) {
+        if (
+          !ac.signal.aborted &&
+          mountedRef.current &&
+          seq === validateSeqRef.current
+        ) {
           setRoutineValidation(res);
+          setIsValidatingRoutine(false);
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        if (mountedRef.current) {
+        if (mountedRef.current && seq === validateSeqRef.current) {
+          setIsValidatingRoutine(false);
           onBackendError(
             err instanceof Error ? err.message : 'Routine validation failed',
           );
@@ -322,6 +393,7 @@ export function useAutoEvaluators(
   useEffect(() => {
     if (!activeRoutine) {
       setRoutineEval(null);
+      setRoutineEvalError(null);
       return;
     }
     const ac = new AbortController();
@@ -330,9 +402,12 @@ export function useAutoEvaluators(
       footprintOverride !== undefined &&
       (footprintOverride.length_m !== undefined ||
         footprintOverride.width_m !== undefined);
+    const referencedPaths = collectReferencedPathNames(activeRoutine.steps);
     const pathOverrides: Record<string, SpatialPathSpec> = {};
     for (const entry of paths) {
-      pathOverrides[entry.spec.name] = entry.spec;
+      if (referencedPaths.has(entry.spec.name)) {
+        pathOverrides[entry.spec.name] = entry.spec;
+      }
     }
 
     const timer = setTimeout(async () => {
@@ -353,11 +428,22 @@ export function useAutoEvaluators(
           ac.signal,
         );
         if (!ac.signal.aborted && mountedRef.current) {
-          setRoutineEval(res.ok ? res : null);
+          if (res.ok) {
+            setRoutineEval(res);
+            setRoutineEvalError(null);
+          } else {
+            setRoutineEval(null);
+            setRoutineEvalError(res.error);
+          }
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        // Routine evaluation failures surface via routineValidation/backendError.
+        if (mountedRef.current) {
+          setRoutineEval(null);
+          setRoutineEvalError(
+            err instanceof Error ? err.message : 'Routine evaluation failed',
+          );
+        }
       }
     }, EVAL_DEBOUNCE_MS);
 
@@ -385,14 +471,18 @@ export function useAutoEvaluators(
     const totalDur = evaluation.duration_s;
 
     const tick = (now: number) => {
-      const dtS = Math.min(MAX_FRAME_DT_S, (now - lastTs) / 1000) * playbackSpeed;
+      const dtS =
+        Math.min(MAX_FRAME_DT_S, (now - lastTs) / 1000) * playbackSpeed;
       lastTs = now;
-      setScrubT(prevT => {
-        const nextT = prevT + dtS >= totalDur ? 0 : prevT + dtS;
-        const sample = sampleAtTime(evaluation.samples, nextT);
-        if (sample) setScrubS(sample.s_m);
-        return nextT;
-      });
+      const prevT = scrubTRef.current;
+      const nextT = prevT + dtS >= totalDur ? 0 : prevT + dtS;
+      scrubTRef.current = nextT;
+      setScrubT(nextT);
+      const sample = sampleAtTime(evaluation.samples, nextT);
+      if (sample) {
+        scrubSRef.current = sample.s_m;
+        setScrubS(sample.s_m);
+      }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
@@ -406,7 +496,9 @@ export function useAutoEvaluators(
     rolloutLoading,
     rolloutError,
     routineValidation,
+    isValidatingRoutine,
     routineEval,
+    routineEvalError,
     scrubS,
     scrubT,
     setScrubByS,

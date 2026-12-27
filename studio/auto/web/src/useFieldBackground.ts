@@ -4,6 +4,7 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {
+  fieldPresetDimensionsM,
   FRC_FIELD_PRESETS,
   getFrcFieldPreset,
   selectMatchingFrcYear,
@@ -11,6 +12,22 @@ import {
 import type {FieldBackgroundChoice, FieldDimensions} from './types';
 
 const STORAGE_KEY = 'talos-auto-field-bg-year';
+
+interface LoadedBackground {
+  image: HTMLImageElement | null;
+  marginM: number;
+  url: string | null;
+  isCustom: boolean;
+  presetDimensionsM: FieldDimensions | null;
+}
+
+const EMPTY_LOADED_BACKGROUND: LoadedBackground = {
+  image: null,
+  marginM: 0,
+  url: null,
+  isCustom: false,
+  presetDimensionsM: null,
+};
 
 function readStoredChoice(): FieldBackgroundChoice | null {
   if (typeof window === 'undefined') return null;
@@ -44,6 +61,8 @@ export interface FieldBackgroundState {
   choice: FieldBackgroundChoice;
   image: HTMLImageElement | null;
   marginM: number;
+  isCustom: boolean;
+  presetDimensionsM: FieldDimensions | null;
   selectValue: string;
   customLabel: string | null;
   loadError: string | null;
@@ -60,7 +79,9 @@ export function useFieldBackground(
   const [userPicked, setUserPicked] = useState<boolean>(
     () => readStoredChoice() !== null,
   );
-  const [loadedImage, setLoadedImage] = useState<HTMLImageElement | null>(null);
+  const [loaded, setLoaded] = useState<LoadedBackground>(
+    EMPTY_LOADED_BACKGROUND,
+  );
   const [loadError, setLoadError] = useState<string | null>(null);
   const customUrlRef = useRef<string | null>(null);
 
@@ -94,42 +115,73 @@ export function useFieldBackground(
       : choice.kind === 'custom'
         ? choice.url
         : null;
-  const marginM =
+  const targetMarginM =
     choice.kind === 'frc'
       ? (activePreset?.margin_m ?? 0)
       : choice.kind === 'custom'
         ? choice.margin_m
         : 0;
+  const targetIsCustom = choice.kind === 'custom';
+  const targetPresetDims = activePreset
+    ? fieldPresetDimensionsM(activePreset)
+    : null;
+  const targetPresetLengthM = targetPresetDims?.length_m ?? null;
+  const targetPresetWidthM = targetPresetDims?.width_m ?? null;
 
   useEffect(() => {
     if (!imageUrl || typeof Image === 'undefined') {
-      setLoadedImage(null);
+      setLoaded(EMPTY_LOADED_BACKGROUND);
       setLoadError(null);
       return;
     }
     let cancelled = false;
+    const presetDims =
+      targetPresetLengthM !== null && targetPresetWidthM !== null
+        ? {length_m: targetPresetLengthM, width_m: targetPresetWidthM}
+        : null;
     const img = new Image();
     img.onload = () => {
       if (!cancelled) {
-        setLoadedImage(img);
+        setLoaded({
+          image: img,
+          marginM: targetMarginM,
+          url: imageUrl,
+          isCustom: targetIsCustom,
+          presetDimensionsM: presetDims,
+        });
         setLoadError(null);
       }
     };
     img.onerror = () => {
       if (!cancelled) {
-        setLoadedImage(null);
+        setLoaded(EMPTY_LOADED_BACKGROUND);
         setLoadError(`Could not load field image (${imageUrl})`);
       }
     };
     img.src = imageUrl;
     return () => {
       cancelled = true;
+      img.onload = null;
+      img.onerror = null;
     };
-  }, [imageUrl]);
+  }, [
+    imageUrl,
+    targetMarginM,
+    targetIsCustom,
+    targetPresetLengthM,
+    targetPresetWidthM,
+  ]);
 
   const selectFrcOption = useCallback((value: string) => {
+    const revokeCustomUrl = () => {
+      if (customUrlRef.current) {
+        URL.revokeObjectURL(customUrlRef.current);
+        customUrlRef.current = null;
+      }
+    };
     setUserPicked(true);
     if (value === 'none') {
+      revokeCustomUrl();
       const next: FieldBackgroundChoice = {kind: 'none'};
       setChoice(next);
       storeChoice(next);
@@ -137,6 +189,7 @@ export function useFieldBackground(
     }
     const year = Number(value);
     if (FRC_FIELD_PRESETS.some(p => p.year === year)) {
+      revokeCustomUrl();
       const next: FieldBackgroundChoice = {kind: 'frc', year};
       setChoice(next);
       storeChoice(next);
@@ -165,8 +218,10 @@ export function useFieldBackground(
 
   return {
     choice,
-    image: loadedImage,
-    marginM,
+    image: loaded.image,
+    marginM: loaded.marginM,
+    isCustom: loaded.isCustom,
+    presetDimensionsM: loaded.presetDimensionsM,
     selectValue,
     customLabel: choice.kind === 'custom' ? choice.label : null,
     loadError,

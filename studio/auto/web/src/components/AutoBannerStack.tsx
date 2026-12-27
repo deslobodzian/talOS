@@ -20,7 +20,9 @@ export interface AutoBannerStackProps {
   backendError: string | null;
   diskConflict: PathDiskConflict | RoutineDiskConflict | null;
   saveError: string | null;
+  actionError?: string | null;
   evalError: string | null;
+  routineEvalError?: string | null;
   isViewerMode: boolean;
   isConflictBusy: boolean;
   evaluation: EvaluateSuccessResponse | null;
@@ -30,6 +32,7 @@ export interface AutoBannerStackProps {
   onReloadFromDisk: () => void;
   onOverwriteConflict: () => void;
   onDismissSaveError: () => void;
+  onDismissActionError?: () => void;
   onScrubToS: (sM: number) => void;
   onSelectStep: (stepIndex: number) => void;
 }
@@ -39,7 +42,9 @@ export const AutoBannerStack: React.FC<AutoBannerStackProps> = ({
   backendError,
   diskConflict,
   saveError,
+  actionError = null,
   evalError,
+  routineEvalError = null,
   isViewerMode,
   isConflictBusy,
   evaluation,
@@ -49,6 +54,7 @@ export const AutoBannerStack: React.FC<AutoBannerStackProps> = ({
   onReloadFromDisk,
   onOverwriteConflict,
   onDismissSaveError,
+  onDismissActionError,
   onScrubToS,
   onSelectStep,
 }) => (
@@ -109,6 +115,31 @@ export const AutoBannerStack: React.FC<AutoBannerStackProps> = ({
       </div>
     )}
 
+    {actionError && (
+      <div
+        className="banner"
+        data-tone="error"
+        role="alert"
+        data-testid="action-error-banner"
+      >
+        <div className="banner-copy">
+          <IconAlert />
+          <span>{actionError}</span>
+        </div>
+        {onDismissActionError && (
+          <div className="banner-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={onDismissActionError}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+      </div>
+    )}
+
     {evalError && (
       <div
         className="banner"
@@ -119,6 +150,20 @@ export const AutoBannerStack: React.FC<AutoBannerStackProps> = ({
         <div className="banner-copy">
           <IconAlert />
           <span>Solver error: {evalError}</span>
+        </div>
+      </div>
+    )}
+
+    {routineEvalError && (
+      <div
+        className="banner"
+        data-tone="warn"
+        role="alert"
+        data-testid="routine-eval-error-banner"
+      >
+        <div className="banner-copy">
+          <IconAlert />
+          <span>Routine evaluation error: {routineEvalError}</span>
         </div>
       </div>
     )}

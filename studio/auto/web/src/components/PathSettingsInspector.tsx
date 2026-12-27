@@ -1,7 +1,7 @@
 // Right Inspector — Global Path Settings, Hardware Speed Ceiling & Collapsible
 // Dynamics Preview Override (shown when no individual item is selected).
 
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {resolveEffectiveRobotFootprint} from '../field_math';
 import {
   resolveAutonomousPeriodS,
@@ -18,7 +18,7 @@ import type {
   SpatialPathSpec,
 } from '../types';
 import {DEFAULT_ROLLOUT_SETTINGS} from '../useAutoEvaluators';
-import {NumberField, parseFiniteInput, TextField} from './FormFields';
+import {NumberField, TextField} from './FormFields';
 import {IconChevronDown} from './Icons';
 import {RolloutSummaryCard} from './RolloutSummaryCard';
 
@@ -77,6 +77,25 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
 }) => {
   const hasOverride = Object.keys(dynamicsOverride).length > 0;
   const [dynOpen, setDynOpen] = useState(() => hasOverride);
+  const [nameDraft, setNameDraft] = useState(spec.name);
+  const [nameFocused, setNameFocused] = useState(false);
+  const prevSpecNameRef = useRef(spec.name);
+  const lastCommittedNameRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!nameFocused) {
+      prevSpecNameRef.current = spec.name;
+      lastCommittedNameRef.current = null;
+      setNameDraft(spec.name);
+      return;
+    }
+    if (spec.name !== prevSpecNameRef.current) {
+      prevSpecNameRef.current = spec.name;
+      if (spec.name !== lastCommittedNameRef.current) {
+        setNameDraft(spec.name);
+      }
+    }
+  }, [nameFocused, spec.name]);
 
   const baseFootprint = resolveEffectiveRobotFootprint(baseRobotFootprint);
   const effectiveFootprint = resolveEffectiveRobotFootprint(
@@ -152,18 +171,17 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
     return best >= 0 ? best : null;
   })();
 
-  const setDynField = (key: keyof DynamicsSummary, raw: string) => {
+  const clearDynField = (key: keyof DynamicsSummary) => {
     const next: DynamicsOverride = {...dynamicsOverride};
-    if (raw.trim() === '') {
-      delete next[key];
-      onDynamicsOverrideChange(next);
-      return;
-    }
-    const v = parseFiniteInput(raw);
-    if (v !== null && v > 0) {
-      (next as Record<string, number>)[key] = v;
-      onDynamicsOverrideChange(next);
-    }
+    delete next[key];
+    onDynamicsOverrideChange(next);
+  };
+
+  const setDynNumber = (key: keyof DynamicsSummary, value: number) => {
+    if (!(Number.isFinite(value) && value > 0)) return;
+    const next: DynamicsOverride = {...dynamicsOverride};
+    (next as Record<string, number>)[key] = value;
+    onDynamicsOverrideChange(next);
   };
 
   return (
@@ -225,11 +243,43 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
       <TextField
         id="path-name-input"
         label="Path name"
-        value={spec.name}
+        value={nameFocused ? nameDraft : spec.name}
         disabled={isViewerMode}
+        onFocus={() => {
+          setNameFocused(true);
+          setNameDraft(spec.name);
+          lastCommittedNameRef.current = null;
+        }}
+        onBlur={() => {
+          setNameFocused(false);
+          const trimmed = nameDraft.trim();
+          if (trimmed.length === 0) {
+            setNameDraft(spec.name);
+          } else {
+            setNameDraft(trimmed);
+            if (trimmed !== spec.name) {
+              lastCommittedNameRef.current = trimmed;
+              onMutateSpec(prev => ({...prev, name: trimmed}));
+            }
+          }
+        }}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            const trimmed = nameDraft.trim();
+            if (trimmed.length === 0) {
+              setNameDraft(spec.name);
+            } else if (trimmed !== spec.name) {
+              lastCommittedNameRef.current = trimmed;
+              onMutateSpec(prev => ({...prev, name: trimmed}));
+            }
+          }
+        }}
         onChange={nextName => {
-          if (nextName.trim()) {
-            onMutateSpec(prev => ({...prev, name: nextName}));
+          setNameDraft(nextName);
+          const trimmed = nextName.trim();
+          if (trimmed.length > 0) {
+            lastCommittedNameRef.current = trimmed;
+            onMutateSpec(prev => ({...prev, name: trimmed}));
           }
         }}
         testId="path-name-input"
@@ -400,7 +450,10 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
             <div className="dyn-summary-head">
               <span className="section-title">Sample spacing</span>
             </div>
-            <span className="item-meta dyn-summary-line">
+            <span
+              className="item-meta dyn-summary-line"
+              title={`${spec.sample_spacing_m.toFixed(2)} m per solver point`}
+            >
               {spec.sample_spacing_m.toFixed(2)} m per solver point
             </span>
           </div>
@@ -466,7 +519,8 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
             min="0.5"
             placeholder={robotCapMps.toFixed(2)}
             value={dynamicsOverride.max_module_speed_mps ?? ''}
-            onRawChange={raw => setDynField('max_module_speed_mps', raw)}
+            onClear={() => clearDynField('max_module_speed_mps')}
+            onNumber={v => setDynNumber('max_module_speed_mps', v)}
             testId="dyn-max-module-speed"
           />
 
@@ -479,7 +533,8 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
               min="1"
               placeholder={baseDynamics.mass_kg.toFixed(1)}
               value={dynamicsOverride.mass_kg ?? ''}
-              onRawChange={raw => setDynField('mass_kg', raw)}
+              onClear={() => clearDynField('mass_kg')}
+              onNumber={v => setDynNumber('mass_kg', v)}
             />
             <NumberField
               id="dyn-mu"
@@ -489,7 +544,8 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
               max="2.5"
               placeholder={baseDynamics.traction_coefficient.toFixed(2)}
               value={dynamicsOverride.traction_coefficient ?? ''}
-              onRawChange={raw => setDynField('traction_coefficient', raw)}
+              onClear={() => clearDynField('traction_coefficient')}
+              onNumber={v => setDynNumber('traction_coefficient', v)}
             />
           </div>
 
@@ -502,7 +558,8 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
               min="10"
               placeholder={baseDynamics.stator_limit_a.toFixed(0)}
               value={dynamicsOverride.stator_limit_a ?? ''}
-              onRawChange={raw => setDynField('stator_limit_a', raw)}
+              onClear={() => clearDynField('stator_limit_a')}
+              onNumber={v => setDynNumber('stator_limit_a', v)}
             />
             <NumberField
               id="dyn-supply"
@@ -512,7 +569,8 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
               min="10"
               placeholder={baseDynamics.supply_limit_a.toFixed(0)}
               value={dynamicsOverride.supply_limit_a ?? ''}
-              onRawChange={raw => setDynField('supply_limit_a', raw)}
+              onClear={() => clearDynField('supply_limit_a')}
+              onNumber={v => setDynNumber('supply_limit_a', v)}
             />
           </div>
 

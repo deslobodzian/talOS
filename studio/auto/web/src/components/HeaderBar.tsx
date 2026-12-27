@@ -11,6 +11,7 @@ import {
   formatDemoBannerCopy,
   resolveAutonomousPeriodS,
 } from '../path_helpers';
+import {primaryModLabel} from '../useAutoKeyboardShortcuts';
 import type {
   Alliance,
   AllianceFlip,
@@ -250,10 +251,11 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     configComparison ? configComparison.detail : null,
   ].filter(Boolean);
 
+  const modKey = primaryModLabel();
   const saveDisabled = isSaving || !hasProject || isDemo;
   const saveTitle = isDemo
     ? 'Demo mode is read-only — run auto_builder with --robot-dir to save to disk, or use Export in Paths.'
-    : `Save active path (${filePath}) to disk (Ctrl+S)`;
+    : `Save active path (${filePath}) to disk (${modKey}+S)`;
 
   return (
     <header className="app-header">
@@ -293,7 +295,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             onClick={onSave}
             disabled={saveDisabled}
             title={saveTitle}
-            aria-label="Save active path to disk"
+            aria-label={isSaving ? 'Saving…' : 'Save path to disk'}
             data-testid="save-button"
           >
             <IconSave size={15} />
@@ -325,7 +327,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               onClick={onReload}
               disabled={isReloading || isSaving}
               title="Reload paths, routines, and config from disk"
-              aria-label="Reload workspace from disk"
+              aria-label={
+                isReloading ? 'Reloading…' : 'Reload workspace from disk'
+              }
               data-testid="reload-button"
             >
               <IconRefresh size={15} />
@@ -349,7 +353,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             {formattedCycleNum}
             <span className="cycle-unit">s</span>
           </span>
-          {hasBackendError && (
+          {hasBackendError ? (
             <span
               className="status-tag"
               data-tone="warn"
@@ -357,6 +361,16 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             >
               Stale
             </span>
+          ) : (
+            tone === 'error' && (
+              <span
+                className="status-tag"
+                data-tone="error"
+                data-testid="cycle-time-over-budget"
+              >
+                Over budget
+              </span>
+            )
           )}
         </div>
         <div className="cycle-meta">
@@ -430,7 +444,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             data-tone={pitTone}
             onClick={onOpenPitDialog}
             title={pitTitleParts.join(' · ')}
-            aria-label={`Pit connection: ${linkLabel}${configComparison ? `, ${configComparison.label}` : ''}`}
+            aria-label={`Pit — ${linkLabel}${configComparison ? `, ${configComparison.label}` : ''}`}
             data-testid="pit-overlay-button"
           >
             <span className="status-dot" aria-hidden="true" />
@@ -450,15 +464,13 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
                 data-status={configComparison.status}
                 data-testid="robot-match-status"
                 title={configComparison.detail}
+                aria-hidden="true"
               >
-                <span className="sr-only">{configComparison.label}</span>
-                <span aria-hidden="true">
-                  {configComparison.status === 'matches'
-                    ? 'Match'
-                    : configComparison.status === 'differs'
-                      ? 'Diff'
-                      : 'Hash ?'}
-                </span>
+                {configComparison.status === 'matches'
+                  ? 'Match'
+                  : configComparison.status === 'differs'
+                    ? 'Diff'
+                    : 'Hash ?'}
               </span>
             )}
           </button>

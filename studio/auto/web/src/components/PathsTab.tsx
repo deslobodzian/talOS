@@ -27,6 +27,8 @@ export interface PathsTabProps {
   activePathIndex: number;
   dirtyPathIndices: ReadonlySet<number>;
   isDemo: boolean;
+  isViewerMode?: boolean;
+  isActivePathUnsaved?: boolean;
   zones: SpatialZone[];
   gates?: SpatialGate[];
   poses: NamedPose[];
@@ -52,6 +54,8 @@ export const PathsTab: React.FC<PathsTabProps> = ({
   activePathIndex,
   dirtyPathIndices,
   isDemo,
+  isViewerMode = false,
+  isActivePathUnsaved = false,
   zones,
   gates = [],
   poses,
@@ -94,12 +98,26 @@ export const PathsTab: React.FC<PathsTabProps> = ({
     onImportChoreoText(text, file.name);
   };
 
-  const deleteDisabled = isDemo || paths.length <= 1;
-  const deleteTitle = isDemo
-    ? 'Demo mode cannot delete files on disk.'
-    : paths.length <= 1
-      ? 'At least one path must remain open.'
-      : 'Delete active path file from trajectories/';
+  const demoDiskLocked = isDemo && !isActivePathUnsaved;
+  const renameDisabled = isViewerMode || demoDiskLocked;
+  const renameTitle = isViewerMode
+    ? 'Viewer mode is read-only on narrow screens.'
+    : demoDiskLocked
+      ? 'Demo mode cannot rename files on disk; edit Path Name in inspector instead.'
+      : isActivePathUnsaved
+        ? 'Rename unsaved in-memory path'
+        : 'Rename active path file on disk';
+
+  const deleteDisabled = isViewerMode || demoDiskLocked || paths.length <= 1;
+  const deleteTitle = isViewerMode
+    ? 'Viewer mode is read-only on narrow screens.'
+    : demoDiskLocked
+      ? 'Demo mode cannot delete files on disk.'
+      : paths.length <= 1
+        ? 'At least one path must remain open.'
+        : isActivePathUnsaved
+          ? 'Remove unsaved in-memory path'
+          : 'Delete active path file from trajectories/';
 
   return (
     <>
@@ -109,8 +127,13 @@ export const PathsTab: React.FC<PathsTabProps> = ({
           <button
             type="button"
             className="btn btn-compact"
+            disabled={isViewerMode}
             onClick={onCreatePath}
-            title="Create a new spatial path"
+            title={
+              isViewerMode
+                ? 'Viewer mode is read-only on narrow screens.'
+                : 'Create a new spatial path'
+            }
             data-testid="new-path-button"
           >
             <IconPlus size={13} />
@@ -151,8 +174,13 @@ export const PathsTab: React.FC<PathsTabProps> = ({
           <button
             type="button"
             className="btn btn-compact"
+            disabled={isViewerMode}
             onClick={onDuplicatePath}
-            title="Duplicate active path"
+            title={
+              isViewerMode
+                ? 'Viewer mode is read-only on narrow screens.'
+                : 'Duplicate active path'
+            }
             data-testid="duplicate-path-button"
           >
             <IconCopy size={13} />
@@ -162,12 +190,8 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             type="button"
             className="btn btn-compact"
             onClick={onRenamePath}
-            disabled={isDemo}
-            title={
-              isDemo
-                ? 'Demo mode cannot rename files on disk; edit Path Name in inspector instead.'
-                : 'Rename active path file on disk'
-            }
+            disabled={renameDisabled}
+            title={renameTitle}
             data-testid="rename-path-button"
           >
             <IconEdit size={13} />
@@ -198,9 +222,14 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             <button
               type="button"
               className="btn btn-compact"
+              disabled={isViewerMode}
               onClick={() => pathFileRef.current?.click()}
               aria-label="Import .path.json"
-              title="Import a .path.json spatial path file"
+              title={
+                isViewerMode
+                  ? 'Viewer mode is read-only on narrow screens.'
+                  : 'Import a .path.json spatial path file'
+              }
               data-testid="import-json-button"
             >
               <IconUpload size={13} />
@@ -209,9 +238,14 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             <button
               type="button"
               className="btn btn-compact"
+              disabled={isViewerMode}
               onClick={() => choreoFileRef.current?.click()}
               aria-label="Import Choreo .traj"
-              title="Convert a Choreo .traj file into an editable spatial .path.json"
+              title={
+                isViewerMode
+                  ? 'Viewer mode is read-only on narrow screens.'
+                  : 'Convert a Choreo .traj file into an editable spatial .path.json'
+              }
               data-testid="import-choreo-button"
             >
               <IconUpload size={13} />
@@ -264,7 +298,12 @@ export const PathsTab: React.FC<PathsTabProps> = ({
       <section className="rail-section">
         <div className="section-head">
           <h2 className="section-title">Speed zones</h2>
-          <button type="button" className="btn btn-compact" onClick={onAddZone}>
+          <button
+            type="button"
+            className="btn btn-compact"
+            disabled={isViewerMode}
+            onClick={onAddZone}
+          >
             <IconPlus size={14} />
             <span>Add zone</span>
           </button>
@@ -285,7 +324,9 @@ export const PathsTab: React.FC<PathsTabProps> = ({
                   }
                   onClick={() => onSelectZone(zi)}
                 >
-                  <span className="item-primary-name">{z.name}</span>
+                  <span className="item-primary-name" title={z.name}>
+                    {z.name}
+                  </span>
                   <span className="item-meta">
                     {z.s_start_m.toFixed(1)}–{z.s_end_m.toFixed(1)} m
                   </span>
@@ -303,6 +344,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             <button
               type="button"
               className="btn btn-compact"
+              disabled={isViewerMode}
               onClick={onAddGate}
               data-testid="add-gate-button"
             >
@@ -317,26 +359,29 @@ export const PathsTab: React.FC<PathsTabProps> = ({
           </p>
         ) : (
           <ul className="item-list" data-testid="gate-list">
-            {gates.map((g, gi) => (
-              <li key={`${g.name}-${gi}`}>
-                <button
-                  type="button"
-                  className="item-btn"
-                  data-active={
-                    selection?.kind === 'gate' && selection.index === gi
-                  }
-                  onClick={() => onSelectGate?.(gi)}
-                >
-                  <span className="item-primary-name">
-                    {g.name || `gate_${gi + 1}`}
-                  </span>
-                  <span className="item-meta">
-                    L {g.corridor_left_m.toFixed(2)} / R{' '}
-                    {g.corridor_right_m.toFixed(2)} m
-                  </span>
-                </button>
-              </li>
-            ))}
+            {gates.map((g, gi) => {
+              const gateLabel = g.name || `gate_${gi + 1}`;
+              return (
+                <li key={`${g.name}-${gi}`}>
+                  <button
+                    type="button"
+                    className="item-btn"
+                    data-active={
+                      selection?.kind === 'gate' && selection.index === gi
+                    }
+                    onClick={() => onSelectGate?.(gi)}
+                  >
+                    <span className="item-primary-name" title={gateLabel}>
+                      {gateLabel}
+                    </span>
+                    <span className="item-meta">
+                      L {g.corridor_left_m.toFixed(2)} / R{' '}
+                      {g.corridor_right_m.toFixed(2)} m
+                    </span>
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -355,10 +400,17 @@ export const PathsTab: React.FC<PathsTabProps> = ({
                 <button
                   type="button"
                   className="item-btn"
+                  disabled={isViewerMode}
                   onClick={() => onAppendPoseWaypoint(pose)}
-                  title="Append this pose as a waypoint on the active path"
+                  title={
+                    isViewerMode
+                      ? 'Viewer mode is read-only on narrow screens.'
+                      : 'Append this pose as a waypoint on the active path'
+                  }
                 >
-                  <span className="item-primary-name">{pose.name}</span>
+                  <span className="item-primary-name" title={pose.name}>
+                    {pose.name}
+                  </span>
                   <span className="item-meta">
                     {pose.x_m.toFixed(2)}, {pose.y_m.toFixed(2)} m
                   </span>

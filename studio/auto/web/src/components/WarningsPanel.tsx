@@ -161,7 +161,10 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
                   }}
                   title="Click to jump to this warning"
                 >
-                  <span className="mono">{item.source}:</span> {item.message}
+                  <span className="mono">
+                    {item.tone === 'error' ? 'Error:' : 'Warn:'} {item.source}:
+                  </span>{' '}
+                  {item.message}
                 </button>
               );
             }
@@ -171,7 +174,10 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
                 className="warning-chip"
                 data-tone={item.tone}
               >
-                <span className="mono">{item.source}:</span> {item.message}
+                <span className="mono">
+                  {item.tone === 'error' ? 'Error:' : 'Warn:'} {item.source}:
+                </span>{' '}
+                {item.message}
               </span>
             );
           })}
@@ -180,6 +186,7 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
           <button
             type="button"
             className="btn btn-compact"
+            aria-expanded={expanded}
             onClick={() => setExpanded(e => !e)}
             data-testid="warnings-expand-toggle"
           >

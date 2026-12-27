@@ -41,9 +41,22 @@ export interface UseRoutineControllerParams {
   activeSpec: SpatialPathSpec | null;
   onSelect: (sel: Selection) => void;
   onSaveError: (msg: string | null) => void;
+  onActionError?: (msg: string | null) => void;
   onDiskConflict?: (conflict: RoutineDiskConflict | null) => void;
   onTomlSaved: (res: RoutineSaveSuccessResponse) => void;
   onStatusMessage?: (msg: string) => void;
+}
+
+export function remapSelectionIndexOnReorder(
+  selectedIdx: number,
+  fromIdx: number,
+  toIdx: number,
+): number {
+  if (fromIdx === toIdx) return selectedIdx;
+  if (selectedIdx === fromIdx) return toIdx;
+  if (fromIdx < selectedIdx && selectedIdx <= toIdx) return selectedIdx - 1;
+  if (toIdx <= selectedIdx && selectedIdx < fromIdx) return selectedIdx + 1;
+  return selectedIdx;
 }
 
 function hashMapFor(list: readonly RoutineSpec[]): Record<string, string> {
@@ -122,10 +135,19 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     activeSpec,
     onSelect,
     onSaveError,
+    onActionError,
     onDiskConflict,
     onTomlSaved,
     onStatusMessage,
   } = params;
+
+  const reportActionError = useCallback(
+    (msg: string | null) => {
+      if (onActionError) onActionError(msg);
+      else onSaveError(msg);
+    },
+    [onActionError, onSaveError],
+  );
 
   const [routines, setRoutines] = useState<RoutineSpec[]>([]);
   const [savedRoutineHashes, setSavedRoutineHashes] = useState<
@@ -198,9 +220,12 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     preferredName: string | undefined,
     fallbackIdx: number,
     fallbackError: string,
+    isActionError = false,
   ): Promise<boolean> => {
+    const reportErr = isActionError ? reportActionError : onSaveError;
     setIsSavingRoutine(true);
     onSaveError(null);
+    onActionError?.(null);
     try {
       const res = await activeClient.saveRoutine(request);
       if (!mountedRef.current) return false;
@@ -218,7 +243,9 @@ export function useRoutineController(params: UseRoutineControllerParams) {
             fallbackIdx,
           });
         } else {
-          onSaveError(res.error);
+          reportErr(
+            isActionError ? `${fallbackError}: ${res.error}` : res.error,
+          );
         }
         return false;
       }
@@ -232,7 +259,8 @@ export function useRoutineController(params: UseRoutineControllerParams) {
       return true;
     } catch (err) {
       if (mountedRef.current) {
-        onSaveError(err instanceof Error ? err.message : fallbackError);
+        const msg = err instanceof Error ? err.message : fallbackError;
+        reportErr(isActionError ? `${fallbackError}: ${msg}` : msg);
       }
       return false;
     } finally {
@@ -242,8 +270,8 @@ export function useRoutineController(params: UseRoutineControllerParams) {
 
   const handleCreateRoutine = () => {
     const suggested = uniqueRoutineName(
-      `routine_${routines.length + 1}`,
-      routines,
+      `routine_${routinesRef.current.length + 1}`,
+      routinesRef.current,
     );
     dialogs.openPrompt({
       title: 'New autonomous routine',
@@ -252,7 +280,8 @@ export function useRoutineController(params: UseRoutineControllerParams) {
       confirmLabel: 'Create routine',
       hint: 'Bare TOML key: letters, digits, underscores, or hyphens (no dots).',
       onSubmit: raw => {
-        const name = uniqueRoutineName(raw, routines);
+        const liveRoutines = routinesRef.current;
+        const name = uniqueRoutineName(raw, liveRoutines);
         const defaultStep = activeSpec ? `mpcc ${activeSpec.name}` : 'wait 0.5';
         const firstWp = activeSpec?.waypoints[0];
         const nextRoutine: RoutineSpec = {
@@ -268,7 +297,7 @@ export function useRoutineController(params: UseRoutineControllerParams) {
               }
             : {}),
         };
-        const nextIdx = routines.length;
+        const nextIdx = liveRoutines.length;
         setRoutines(prev => [...prev, nextRoutine]);
         setActiveRoutineIndex(nextIdx);
         onSelect(null);
@@ -278,8 +307,9 @@ export function useRoutineController(params: UseRoutineControllerParams) {
 
   const handleDuplicateRoutine = () => {
     if (!activeRoutine) return;
-    const name = uniqueRoutineName(`${activeRoutine.name}_copy`, routines);
-    const nextIdx = routines.length;
+    const liveRoutines = routinesRef.current;
+    const name = uniqueRoutineName(`${activeRoutine.name}_copy`, liveRoutines);
+    const nextIdx = liveRoutines.length;
     setRoutines(prev => [...prev, {...structuredClone(activeRoutine), name}]);
     setActiveRoutineIndex(nextIdx);
     onSelect(null);
@@ -288,7 +318,6 @@ export function useRoutineController(params: UseRoutineControllerParams) {
   const handleRenameRoutine = () => {
     if (!activeRoutine) return;
     const oldName = activeRoutine.name;
-    const targetRoutine = activeRoutine;
     const targetIdx = activeRoutineIndex;
     dialogs.openPrompt({
       title: 'Rename routine',
@@ -297,37 +326,84 @@ export function useRoutineController(params: UseRoutineControllerParams) {
       confirmLabel: 'Rename',
       hint: 'Bare TOML key: letters, digits, underscores, or hyphens (no dots).',
       onSubmit: async raw => {
+        const liveRoutines = routinesRef.current;
+        const resolvedIdx = liveRoutines.findIndex(r => r.name === oldName);
+        const idx = resolvedIdx >= 0 ? resolvedIdx : targetIdx;
+        const liveRoutine = liveRoutines[idx];
+        if (!liveRoutine) return;
+
         const nextName = sanitizeIdentifier(raw, oldName);
         if (nextName === oldName) return;
-        if (
-          routinesRef.current.some(
-            (r, i) => i !== targetIdx && r.name === nextName,
-          )
-        ) {
-          onSaveError(`A routine named "${nextName}" already exists.`);
+        if (liveRoutines.some((r, i) => i !== idx && r.name === nextName)) {
+          reportActionError(`A routine named "${nextName}" already exists.`);
           return;
         }
         if (!isDemo && savedHashesRef.current[oldName]) {
-          await executeRoutineSave(
-            {
+          // Validate before writing so rename never persists invalid steps to disk.
+          try {
+            const val = await activeClient.validateRoutine({
               name: nextName,
-              steps: targetRoutine.steps,
-              start_pose: targetRoutine.start_pose,
-              op: 'upsert',
-              rename_from: oldName,
-            },
-            {kind: 'upsert', savedName: nextName, renameFrom: oldName},
-            nextName,
-            targetIdx,
-            'Rename failed',
-          );
+              steps: liveRoutine.steps,
+              start_pose: liveRoutine.start_pose,
+              allow_unregistered_actions: true,
+            });
+            if (!mountedRef.current) return;
+            if (!val.ok) {
+              const detail =
+                val.errors.map(e => e.message).join('; ') ||
+                val.error ||
+                'invalid routine';
+              reportActionError(
+                `Cannot rename routine "${oldName}": fix validation errors first (${detail})`,
+              );
+              return;
+            }
+          } catch (err) {
+            if (!mountedRef.current) return;
+            reportActionError(
+              `Rename validation failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return;
+          }
+
+          const performDiskRename = () => {
+            const cur =
+              routinesRef.current.find(r => r.name === oldName) ?? liveRoutine;
+            void executeRoutineSave(
+              {
+                name: nextName,
+                steps: cur.steps,
+                start_pose: cur.start_pose,
+                op: 'upsert',
+                rename_from: oldName,
+              },
+              {kind: 'upsert', savedName: nextName, renameFrom: oldName},
+              nextName,
+              idx,
+              'Rename failed',
+              true,
+            );
+          };
+
+          const hasUnsavedEdits =
+            computeRoutineHash(liveRoutine) !== savedHashesRef.current[oldName];
+          if (hasUnsavedEdits) {
+            dialogs.openConfirm({
+              title: `Save unsaved edits and rename "${oldName}"?`,
+              message: `Routine "${oldName}" has unsaved edits. Renaming on disk will write those edits to autonomous.toml under "${nextName}".`,
+              confirmLabel: 'Save & rename',
+              onConfirm: performDiskRename,
+            });
+            return;
+          }
+          performDiskRename();
           return;
         }
         setRoutines(prev => {
           const next = prev.slice();
-          if (next[targetIdx]) {
-            next[targetIdx] = {
-              ...next[targetIdx],
+          if (next[idx]) {
+            next[idx] = {
+              ...next[idx],
               name: nextName,
             };
           }
@@ -355,12 +431,17 @@ export function useRoutineController(params: UseRoutineControllerParams) {
             undefined,
             delIdx,
             'Delete failed',
+            true,
           );
           if (ok) onSelect(null);
           return;
         }
-        setRoutines(prev => prev.filter((_, i) => i !== delIdx));
-        setActiveRoutineIndex(Math.max(0, delIdx - 1));
+        const liveIdx = routinesRef.current.findIndex(
+          r => r.name === targetName,
+        );
+        const idx = liveIdx >= 0 ? liveIdx : delIdx;
+        setRoutines(prev => prev.filter((_, i) => i !== idx));
+        setActiveRoutineIndex(Math.max(0, idx - 1));
         onSelect(null);
       },
     });
@@ -385,8 +466,26 @@ export function useRoutineController(params: UseRoutineControllerParams) {
   };
 
   const retryRoutineSaveWithForce = async (conflict: RoutineDiskConflict) => {
+    // Re-read live routine state instead of replaying the stale conflict snapshot.
+    const liveRoutine =
+      conflict.request.op === 'upsert'
+        ? routinesRef.current.find(
+            r =>
+              r.name === conflict.request.name ||
+              (conflict.request.rename_from !== undefined &&
+                r.name === conflict.request.rename_from),
+          )
+        : undefined;
+    const freshRequest: RoutineSaveRequest = liveRoutine
+      ? {
+          ...conflict.request,
+          steps: liveRoutine.steps,
+          start_pose: liveRoutine.start_pose,
+          force: true,
+        }
+      : {...conflict.request, force: true};
     const ok = await executeRoutineSave(
-      {...conflict.request, force: true},
+      freshRequest,
       conflict.mergeOp,
       conflict.preferredName,
       conflict.fallbackIdx,
@@ -438,18 +537,38 @@ export function useRoutineController(params: UseRoutineControllerParams) {
   };
 
   const handleReorderStep = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx) return;
+    const current = routinesRef.current[activeRoutineIndex];
+    if (
+      !current ||
+      fromIdx < 0 ||
+      fromIdx >= current.steps.length ||
+      toIdx < 0 ||
+      toIdx >= current.steps.length
+    ) {
+      return;
+    }
     setRoutines(prev => {
       const next = prev.slice();
       const r = next[activeRoutineIndex];
-      if (!r || toIdx < 0 || toIdx >= r.steps.length) return prev;
+      if (!r || fromIdx < 0 || fromIdx >= r.steps.length || toIdx < 0 || toIdx >= r.steps.length) {
+        return prev;
+      }
       const steps = r.steps.slice();
       const [moved] = steps.splice(fromIdx, 1);
       steps.splice(toIdx, 0, moved);
       next[activeRoutineIndex] = {...r, steps};
       return next;
     });
-    if (selection?.kind === 'step' && selection.index === fromIdx) {
-      onSelect({kind: 'step', index: toIdx});
+    if (selection?.kind === 'step') {
+      const nextSelIdx = remapSelectionIndexOnReorder(
+        selection.index,
+        fromIdx,
+        toIdx,
+      );
+      if (nextSelIdx !== selection.index) {
+        onSelect({kind: 'step', index: nextSelIdx});
+      }
     }
   };
 

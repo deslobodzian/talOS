@@ -35,10 +35,23 @@ export interface TractionStripProps {
 
 const LEFT_GUTTER_PX = 48;
 const RIGHT_GUTTER_PX = 40;
-const STRIP_HEIGHT_PX = 124;
+const STRIP_HEIGHT_PX = 128;
+const SPEED_TOP_PX = 8;
+const SPEED_HEIGHT_PX = 40;
+const GRIP_TOP_PX = 55;
+const GRIP_ROW_HEIGHT_PX = 9;
+const GRIP_ROW_GAP_PX = 4;
+const AXIS_Y_PX = GRIP_TOP_PX + 4 * GRIP_ROW_HEIGHT_PX + 3 * GRIP_ROW_GAP_PX + 6;
 const WHEEL_LABELS = ['FL', 'FR', 'RL', 'RR'] as const;
-const VOLT_MIN_V = 8.0;
-const VOLT_MAX_V = 13.0;
+const DEFAULT_VOLT_MIN_V = 8.0;
+const DEFAULT_VOLT_MAX_V = 13.0;
+const VOLT_AXIS_STEP_V = 1.0;
+const TARGET_TICK_SPACING_PX = 60;
+const MIN_ENDPOINT_TICK_GAP_PX = 28;
+const NICE_TICK_STEPS_M = [0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 20, 50] as const;
+const EVENT_DIAMOND_HIT_X_PX = 8;
+const EVENT_DIAMOND_HIT_Y_PX = 14;
+const MIN_PLOT_WIDTH_PX = 40;
 
 export function finiteOrNull(value: number | undefined | null): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
@@ -76,6 +89,37 @@ export function computeFiniteVMax(
   return Math.ceil(vMax * 2) / 2;
 }
 
+export function computeFiniteVoltageRangeV(
+  samples: readonly {voltage_v: number}[],
+): {minV: number; maxV: number} {
+  let minV = DEFAULT_VOLT_MIN_V;
+  let maxV = DEFAULT_VOLT_MAX_V;
+  for (const s of samples) {
+    if (!Number.isFinite(s.voltage_v)) continue;
+    if (s.voltage_v > maxV) maxV = Math.ceil(s.voltage_v);
+    if (s.voltage_v < minV) minV = Math.floor(s.voltage_v);
+  }
+  if (maxV <= minV) maxV = minV + VOLT_AXIS_STEP_V;
+  return {minV, maxV};
+}
+
+export function computeArcTickStepM(totalLenM: number, plotWPx: number): number {
+  if (!Number.isFinite(totalLenM) || totalLenM <= 0) return 1;
+  const maxTicks = Math.max(1, Math.floor(plotWPx / TARGET_TICK_SPACING_PX));
+  const rawStepM = totalLenM / maxTicks;
+  for (const cand of NICE_TICK_STEPS_M) {
+    if (cand >= rawStepM - 1e-9) return cand;
+  }
+  return Math.ceil(rawStepM / 50) * 50;
+}
+
+function formatArcTickLabel(sM: number, tickStepM: number): string {
+  if (tickStepM >= 1 && Math.abs(sM - Math.round(sM)) < 1e-6) {
+    return `${Math.round(sM)}m`;
+  }
+  return `${Number(sM.toFixed(2))}m`;
+}
+
 export const TractionStrip: React.FC<TractionStripProps> = ({
   evaluation,
   events,
@@ -91,16 +135,48 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingRef = useRef(false);
   const [width, setWidth] = useState(760);
+  const [dpr, setDpr] = useState(() =>
+    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+  );
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(entries => {
-      const w = Math.max(240, Math.floor(entries[0]?.contentRect.width ?? 760));
-      setWidth(prev => (prev === w ? prev : w));
+      const rawW = Math.floor(entries[0]?.contentRect.width ?? 0);
+      if (rawW <= 0) return;
+      setWidth(prev => (prev === rawW ? prev : rawW));
     });
     ro.observe(el);
     return () => ro.disconnect();
+  }, []);
+
+  // Re-render crisply when moving the window between Retina and 1x displays.
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      typeof window.matchMedia !== 'function'
+    ) {
+      return;
+    }
+    let mql: MediaQueryList | null = null;
+    const onDprChange = () => {
+      listen();
+    };
+    const listen = () => {
+      const nextDpr = window.devicePixelRatio || 1;
+      setDpr(prev => (prev === nextDpr ? prev : nextDpr));
+      mql = window.matchMedia(`(resolution: ${nextDpr}dppx)`);
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', onDprChange, {once: true});
+      }
+    };
+    listen();
+    return () => {
+      if (mql && typeof mql.removeEventListener === 'function') {
+        mql.removeEventListener('change', onDprChange);
+      }
+    };
   }, []);
 
   const rawLen = finiteOrNull(evaluation?.total_length_m);
@@ -128,7 +204,10 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
 
   const sToX = useCallback(
     (s_m: number, w: number) => {
-      const plotW = Math.max(40, w - LEFT_GUTTER_PX - RIGHT_GUTTER_PX);
+      const plotW = Math.max(
+        MIN_PLOT_WIDTH_PX,
+        w - LEFT_GUTTER_PX - RIGHT_GUTTER_PX,
+      );
       const frac = totalLen > 1e-6 ? clamp(s_m / totalLen, 0, 1) : 0;
       return LEFT_GUTTER_PX + frac * plotW;
     },
@@ -137,7 +216,10 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
 
   const xToS = useCallback(
     (px: number, w: number) => {
-      const plotW = Math.max(40, w - LEFT_GUTTER_PX - RIGHT_GUTTER_PX);
+      const plotW = Math.max(
+        MIN_PLOT_WIDTH_PX,
+        w - LEFT_GUTTER_PX - RIGHT_GUTTER_PX,
+      );
       const frac = clamp((px - LEFT_GUTTER_PX) / plotW, 0, 1);
       return frac * totalLen;
     },
@@ -150,16 +232,17 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.round(width * dpr);
-    const targetH = Math.round(STRIP_HEIGHT_PX * dpr);
+    const activeDpr =
+      typeof window !== 'undefined' ? window.devicePixelRatio || dpr : dpr;
+    const targetW = Math.round(width * activeDpr);
+    const targetH = Math.round(STRIP_HEIGHT_PX * activeDpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
     }
 
     ctx.save();
-    ctx.scale(dpr, dpr);
+    ctx.scale(activeDpr, activeDpr);
 
     const style = getComputedStyle(document.documentElement);
     const g = (name: string) => style.getPropertyValue(name).trim();
@@ -182,14 +265,17 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, STRIP_HEIGHT_PX);
 
-    const plotW = Math.max(40, width - LEFT_GUTTER_PX - RIGHT_GUTTER_PX);
-    const speedTop = 8;
-    const speedHeight = 42;
+    const plotW = Math.max(
+      MIN_PLOT_WIDTH_PX,
+      width - LEFT_GUTTER_PX - RIGHT_GUTTER_PX,
+    );
+    const speedTop = SPEED_TOP_PX;
+    const speedHeight = SPEED_HEIGHT_PX;
     const speedBottom = speedTop + speedHeight;
-    const gripTop = 56;
-    const rowH = 9;
-    const rowGap = 2.5;
-    const axisY = gripTop + 4 * (rowH + rowGap) + 3;
+    const gripTop = GRIP_TOP_PX;
+    const rowH = GRIP_ROW_HEIGHT_PX;
+    const rowGap = GRIP_ROW_GAP_PX;
+    const axisY = AXIS_Y_PX;
 
     if (samples.length < 2 || totalLen <= 1e-6) {
       ctx.font = `12px ${fontMono}`;
@@ -201,6 +287,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
 
     // 1. Speed vs Dynamic Limit + Bus Voltage (Row 1)
     const vMax = computeFiniteVMax(samples);
+    const {minV: voltMinV, maxV: voltMaxV} = computeFiniteVoltageRangeV(samples);
 
     ctx.strokeStyle = border;
     ctx.lineWidth = 1;
@@ -218,16 +305,16 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.fillText('m/s', LEFT_GUTTER_PX - 6, speedTop + 23);
     ctx.fillText('0.0', LEFT_GUTTER_PX - 6, speedBottom);
 
-    // Right-hand voltage axis labels
+    // Right-hand voltage axis labels (expanded dynamically above 13 V if needed)
     ctx.fillStyle = voltageColor;
     ctx.textAlign = 'left';
     ctx.fillText(
-      `${VOLT_MAX_V.toFixed(0)}V`,
+      `${voltMaxV.toFixed(0)}V`,
       LEFT_GUTTER_PX + plotW + 5,
       speedTop + 9,
     );
     ctx.fillText(
-      `${VOLT_MIN_V.toFixed(0)}V`,
+      `${voltMinV.toFixed(0)}V`,
       LEFT_GUTTER_PX + plotW + 5,
       speedBottom,
     );
@@ -245,7 +332,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       }
       const x = sToX(s.s_m, width);
       const frac = clamp(
-        (s.voltage_v - VOLT_MIN_V) / (VOLT_MAX_V - VOLT_MIN_V),
+        (s.voltage_v - voltMinV) / (voltMaxV - voltMinV),
         0,
         1,
       );
@@ -337,7 +424,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       }
     }
 
-    // 3. Arc-length axis + action trigger ticks
+    // 3. Arc-length axis + dynamically spaced ticks + action trigger diamonds
     ctx.strokeStyle = border;
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -345,17 +432,29 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.lineTo(LEFT_GUTTER_PX + plotW, axisY);
     ctx.stroke();
 
-    const tickStep = totalLen > 12 ? 2 : 1;
+    const tickStep = computeArcTickStepM(totalLen, plotW);
     ctx.font = `10px ${fontMono}`;
     ctx.fillStyle = textMuted;
     ctx.textAlign = 'center';
-    for (let s = 0; s <= totalLen + 1e-6; s += tickStep) {
+    let lastTickX = -Infinity;
+    const tickCount = Math.floor(totalLen / tickStep + 1e-6);
+    for (let k = 0; k <= tickCount; k++) {
+      const s = k * tickStep;
       const x = sToX(s, width);
       ctx.beginPath();
       ctx.moveTo(x, axisY);
       ctx.lineTo(x, axisY + 3);
       ctx.stroke();
-      ctx.fillText(`${s.toFixed(0)}m`, x, axisY + 13);
+      ctx.fillText(formatArcTickLabel(s, tickStep), x, axisY + 15);
+      lastTickX = x;
+    }
+    const endX = sToX(totalLen, width);
+    if (endX - lastTickX >= MIN_ENDPOINT_TICK_GAP_PX) {
+      ctx.beginPath();
+      ctx.moveTo(endX, axisY);
+      ctx.lineTo(endX, axisY + 3);
+      ctx.stroke();
+      ctx.fillText(formatArcTickLabel(totalLen, tickStep), endX, axisY + 15);
     }
 
     resolvedMarkers.forEach(m => {
@@ -368,9 +467,9 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       ctx.lineTo(x, axisY);
       ctx.stroke();
       ctx.beginPath();
-      ctx.moveTo(x, axisY - 5);
+      ctx.moveTo(x, axisY - 4);
       ctx.lineTo(x + 4, axisY);
-      ctx.lineTo(x, axisY + 5);
+      ctx.lineTo(x, axisY + 4);
       ctx.lineTo(x - 4, axisY);
       ctx.closePath();
       ctx.fill();
@@ -393,7 +492,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.fill();
 
     ctx.restore();
-  }, [resolvedMarkers, safeScrubS, samples, sToX, theme, totalLen, width]);
+  }, [dpr, resolvedMarkers, safeScrubS, samples, sToX, theme, totalLen, width]);
 
   useEffect(() => {
     const id = requestAnimationFrame(draw);
@@ -402,20 +501,28 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
 
   const scrubFromClientX = (clientX: number, target: HTMLCanvasElement) => {
     const rect = target.getBoundingClientRect();
-    onScrubSChange(xToS(clientX - rect.left, width));
+    const effectiveWidth = rect.width > 0 ? rect.width : width;
+    onScrubSChange(xToS(clientX - rect.left, effectiveWidth));
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
     draggingRef.current = true;
     e.currentTarget.setPointerCapture(e.pointerId);
     const rect = e.currentTarget.getBoundingClientRect();
+    const effectiveWidth = rect.width > 0 ? rect.width : width;
     const px = e.clientX - rect.left;
-    onScrubSChange(xToS(px, width));
+    const py = e.clientY - rect.top;
+    onScrubSChange(xToS(px, effectiveWidth));
 
-    if (onSelectEvent && resolvedMarkers.length > 0) {
+    if (
+      onSelectEvent &&
+      resolvedMarkers.length > 0 &&
+      Math.abs(py - AXIS_Y_PX) <= EVENT_DIAMOND_HIT_Y_PX
+    ) {
       for (const m of resolvedMarkers) {
-        const mx = sToX(m.s_m, width);
-        if (Math.abs(px - mx) <= 8) {
+        const mx = sToX(m.s_m, effectiveWidth);
+        if (Math.abs(px - mx) <= EVENT_DIAMOND_HIT_X_PX) {
           onSelectEvent(m.specIndex);
           break;
         }
@@ -424,9 +531,12 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (draggingRef.current || e.buttons === 1) {
-      scrubFromClientX(e.clientX, e.currentTarget);
+    if (!draggingRef.current) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      draggingRef.current = false;
+      return;
     }
+    scrubFromClientX(e.clientX, e.currentTarget);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLCanvasElement>) => {
@@ -495,21 +605,25 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
             )}
           </div>
           <div className="strip-readouts" data-testid="strip-readouts">
-            <span>t = {formatFiniteMetric(safeScrubT, 2)} s</span>
-            <span>s = {formatFiniteMetric(safeScrubS, 2)} m</span>
+            <span title="Elapsed path time at scrub cursor">
+              t = {formatFiniteMetric(safeScrubT, 2)} s
+            </span>
+            <span title="Arc length along path at scrub cursor">
+              s = {formatFiniteMetric(safeScrubS, 2)} m
+            </span>
             {activeSample && (
               <>
-                <span>
+                <span title="Actual speed vs dynamic speed limit">
                   v = {formatFiniteMetric(activeSample.speed_mps, 2)} /{' '}
                   {formatFiniteMetric(activeSample.speed_limit_mps, 2)} m/s
                 </span>
-                <span>
+                <span title="Longitudinal acceleration">
                   a = {formatFiniteMetric(activeSample.accel_mps2, 2)} m/s²
                 </span>
-                <span>
+                <span title="Robot angular velocity">
                   ω = {formatFiniteMetric(activeSample.omega_radps, 2)} rad/s
                 </span>
-                <span>
+                <span title="Robot heading angle">
                   hdg ={' '}
                   {finiteOrNull(activeSample.heading_rad) !== null
                     ? `${(activeSample.heading_rad * RAD_TO_DEG).toFixed(1)}°`
@@ -588,6 +702,9 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
             draggingRef.current = false;
           }}
           onPointerCancel={() => {
+            draggingRef.current = false;
+          }}
+          onLostPointerCapture={() => {
             draggingRef.current = false;
           }}
           onKeyDown={handleKeyDown}

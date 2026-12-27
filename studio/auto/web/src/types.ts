@@ -711,8 +711,6 @@ export interface RobotManifestSuccessResponse {
   config_sha256: string;
   config_status: RobotConfigStatus;
   reason?: string;
-  autonomous_sha256?: string;
-  path_hashes?: Record<string, string>;
   declared_subsystems?: string[];
   fetched_at_ms: number;
 }

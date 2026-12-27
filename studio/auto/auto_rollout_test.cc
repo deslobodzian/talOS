@@ -832,5 +832,102 @@ TEST(AutoRolloutTest, LoopbackHttpRolloutRouteAndSecurityGuards) {
   EXPECT_EQ(bad_origin.status, 403);
 }
 
+// REQ-DEV-57, REQ-DEV-15: Every built-in --demo path must stay inside the
+// center-origin field with positive oriented-bumper wall clearance on both Blue
+// and Red alliances (rotate and mirror), and demo routines evaluate cleanly
+// with zero discontinuities.
+TEST(AutoRolloutTest, DemoPathsHavePositiveWallClearanceAndZeroDiscontinuity) {
+  Options demo_opts;
+  demo_opts.demo = true;
+  AutoApi api(demo_opts);
+
+  const json proj = json::parse(api.GetProject().body);
+  ASSERT_FALSE(proj["paths"].empty());
+
+  for (const auto& path_entry : proj["paths"]) {
+    const std::string name = path_entry["name"].get<std::string>();
+    for (const char* alliance : {"blue", "red"}) {
+      for (const char* flip : {"rotate", "mirror"}) {
+        const Response res = api.PostEvaluate(json{
+            {"spec", path_entry["spec"]},
+            {"alliance", alliance},
+            {"flip", flip}}.dump());
+        ASSERT_EQ(res.status, 200) << name << " " << res.body;
+        const json eval = json::parse(res.body);
+        ASSERT_TRUE(eval["ok"].get<bool>()) << name << ": " << eval.dump();
+        ASSERT_TRUE(eval.contains("wall_clearance")) << name;
+        const json& wc = eval["wall_clearance"];
+        EXPECT_FALSE(wc["collided"].get<bool>())
+            << name << " (" << alliance << "/" << flip << "): " << wc.dump();
+        EXPECT_FALSE(wc["below_margin"].get<bool>())
+            << name << " (" << alliance << "/" << flip << "): " << wc.dump();
+        EXPECT_GT(wc["min_clearance_m"].get<double>(), 0.0)
+            << name << " (" << alliance << "/" << flip << "): " << wc.dump();
+        for (const auto& obs : eval["obstacles"]) {
+          EXPECT_FALSE(obs["collided"].get<bool>())
+              << name << " obstacle: " << obs.dump();
+        }
+      }
+    }
+  }
+
+  for (const auto& routine : proj["routines"]) {
+    json req = {{"name", routine["name"]}, {"steps", routine["steps"]}};
+    if (routine.contains("start_pose"))
+      req["start_pose"] = routine["start_pose"];
+    const Response eval_res = api.PostRoutineEvaluate(req.dump());
+    ASSERT_EQ(eval_res.status, 200) << eval_res.body;
+    const json r_eval = json::parse(eval_res.body);
+    EXPECT_TRUE(r_eval["ok"].get<bool>())
+        << routine["name"] << ": " << r_eval.dump();
+    EXPECT_TRUE(r_eval["discontinuities"].empty())
+        << routine["name"] << ": " << r_eval["discontinuities"].dump();
+  }
+}
+
+// REQ-DEV-14: Routine evaluation ignores invalid path_overrides entries that
+// are not referenced by the routine while still rejecting invalid referenced
+// paths.
+TEST(AutoRolloutTest, RoutineEvaluateIgnoresUnrelatedInvalidPathOverrides) {
+  const ScopedTempDir ws = CreateTempWorkspace(WorkspaceShape::kSwerve);
+  Options opts;
+  opts.robot_dir = ws.path();
+  AutoApi api(opts);
+
+  const json valid_spec = MakeLineSpec(-6.0, 0.0, -4.0, 0.0, 0.0);
+  const json broken_spec = {
+      {"version", 2},
+      {"name", "unrelated_broken"},
+      {"sample_spacing_m", 0.1},
+      {"default_corridor_m", 0.35},
+      {"default_max_speed_mps", 3.0},
+      {"default_max_accel_mps2", 3.0},
+      {"waypoints",
+       json::array({{{"x_m", 0.0}, {"y_m", 0.0}, {"heading_rad", 0.0}}})},
+      {"zones", json::array()},
+      {"obstacles", json::array()},
+      {"events", json::array()},
+  };
+
+  const Response ok_res = api.PostRoutineEvaluate(json{
+      {"name", "unrelated_override_test"},
+      {"steps", {"mpcc sample_path"}},
+      {"path_overrides",
+       {{"sample_path", valid_spec},
+        {"unrelated_broken", broken_spec}}}}.dump());
+  ASSERT_EQ(ok_res.status, 200) << ok_res.body;
+  const json ok_ev = json::parse(ok_res.body);
+  ASSERT_TRUE(ok_ev["ok"].get<bool>()) << ok_ev.dump();
+  EXPECT_NEAR(ok_ev["segments"][0]["total_length_m"].get<double>(), 2.0, 1e-2);
+
+  const Response bad_res = api.PostRoutineEvaluate(json{
+      {"name", "referenced_broken_test"},
+      {"steps", {"mpcc unrelated_broken"}},
+      {"path_overrides",
+       {{"unrelated_broken", broken_spec}}}}.dump());
+  ASSERT_EQ(bad_res.status, 200) << bad_res.body;
+  EXPECT_FALSE(json::parse(bad_res.body)["ok"].get<bool>());
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

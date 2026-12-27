@@ -15,20 +15,39 @@ import {
   applyZoneHandleDrag,
   buildPlacedGate,
   buildPlacedZone,
+  computeWheelZoomView,
 } from '../web/src/components/canvas_drag';
-import {drawFieldBackground} from '../web/src/components/canvas_field';
+import {
+  drawAprilTags,
+  drawFieldBackground,
+  type CanvasPalette,
+} from '../web/src/components/canvas_field';
 import {drawFieldScene} from '../web/src/components/canvas_draw';
-import type {CanvasPalette} from '../web/src/components/canvas_field';
 import {
   computeCorridorRibbonPolygon,
   computeEnvelopeOutline,
   computeGateLaneGeometry,
   computeSweptBumperEnvelope,
   keepoutToPolygonPoints,
+  sliceCorridorRibbon,
 } from '../web/src/components/canvas_geometry';
-import {hitTestFieldCanvas} from '../web/src/components/canvas_hit';
+import {
+  hitTestFieldCanvas,
+  TANGENT_HANDLE_MIN_LEN_PX,
+  WAYPOINT_HEADING_SELECTED_LEN_PX,
+} from '../web/src/components/canvas_hit';
+import {
+  drawFieldKeepouts,
+  drawRolloutTrack,
+  drawSpatialGates,
+} from '../web/src/components/canvas_overlays';
+import {drawLiveTelemetryOverlay} from '../web/src/components/canvas_robot';
 import {FieldCanvas} from '../web/src/components/FieldCanvas';
 import {RightInspector} from '../web/src/components/RightInspector';
+import {
+  computeArcTickStepM,
+  computeFiniteVoltageRangeV,
+} from '../web/src/components/TractionStrip';
 import {WarningsPanel} from '../web/src/components/WarningsPanel';
 import {
   computeFieldProjection,
@@ -941,4 +960,314 @@ test('SSR renders FieldCanvas rollout legend, Gate/Zone tools, GateInspector, an
   assert.ok(warningsHtml.includes('Wall collision with north_barrier'), warningsHtml);
   assert.ok(warningsHtml.includes('Low clearance to south_divider'), warningsHtml);
   assert.ok(warningsHtml.includes('4 notices'), warningsHtml);
+});
+
+// REQ-DEV-51: C4 — physical AprilTags and live telemetry stay in native
+// physical field coordinates on Red alliance; replay mode flips Blue waypoints.
+test('AprilTags and live telemetry do not flip on Red alliance, while replay telemetry flips', () => {
+  const proj = computeFieldProjection(900, 480, MOCK_FIELD);
+  const recordTranslates = (fn: (ctx: CanvasRenderingContext2D) => void) => {
+    const translates: Array<[number, number]> = [];
+    const ctx = new Proxy(makeRecordingCanvasContext().ctx, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          if (key === 'translate') translates.push([Number(args[0]), Number(args[1])]);
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+      set: (target, key, value) => Reflect.set(target, key, value),
+    });
+    fn(ctx);
+    return translates;
+  };
+
+  const tagExpected = fieldToCanvas(4.0, 1.0, proj);
+  const tagTranslates = recordTranslates(ctx =>
+    drawAprilTags({
+      ctx,
+      proj,
+      pal: TEST_PALETTE,
+      apriltags: [
+        {id: 7, x_m: 4.0, y_m: 1.0, z_m: 1.2, yaw_rad: 0.25},
+        {id: 99, x_m: Number.NaN, y_m: 0, z_m: 1, yaw_rad: 0},
+      ],
+      placedLabels: [],
+    }),
+  );
+  assert.equal(tagTranslates.length, 1);
+  assert.ok(Math.abs(tagTranslates[0][0] - tagExpected.x) < 1e-6);
+  assert.ok(Math.abs(tagTranslates[0][1] - tagExpected.y) < 1e-6);
+
+  const liveClient = new PitTelemetryClient();
+  liveClient.trail.push(-4.0, -1.0, 0.5, 100);
+  const liveState: TelemetryConnectionState = {
+    status: 'connected',
+    target: 'ws://127.0.0.1:5800/telemetry',
+    age_ms: 10,
+    latest_pose: {
+      x_m: -4.0,
+      y_m: -1.0,
+      yaw_rad: 0.5,
+      pose_std_m: 0.02,
+      valid: true,
+      received_at_ms: 100,
+      source: 'test_live',
+    },
+    error: null,
+    mode: 'live',
+  };
+  const drawTel = (state: TelemetryConnectionState) =>
+    recordTranslates(ctx =>
+      drawLiveTelemetryOverlay({
+        ctx,
+        proj,
+        pal: TEST_PALETTE,
+        fp: DEFAULT_ROBOT_FOOTPRINT,
+        halfLenM: 0.44,
+        halfWidM: 0.44,
+        alliance: 'red',
+        flip: 'rotate',
+        showLiveTrail: true,
+        telemetry: state,
+        trail: liveClient.trail,
+      }),
+    );
+  const liveExp = fieldToCanvas(-4.0, -1.0, proj);
+  const liveT = drawTel(liveState);
+  assert.equal(liveT.length, 1);
+  assert.ok(Math.abs(liveT[0][0] - liveExp.x) < 1e-6 && Math.abs(liveT[0][1] - liveExp.y) < 1e-6);
+
+  const replayExp = fieldToCanvas(4.0, 1.0, proj);
+  const replayT = drawTel({...liveState, mode: 'replay'});
+  assert.equal(replayT.length, 1);
+  assert.ok(Math.abs(replayT[0][0] - replayExp.x) < 1e-6 && Math.abs(replayT[0][1] - replayExp.y) < 1e-6);
+
+  assert.equal(drawTel({...liveState, latest_pose: {...liveState.latest_pose!, x_m: Number.NaN}}).length, 0);
+  liveClient.dispose();
+});
+
+// REQ-DEV-51: H1, H3, H5 — wheel zoom anchoring, hit-test paint order/handles,
+// and rigid gate body wall-drag.
+test('wheel zoom anchors around cursor, hit-testing respects paint order, and gate body drags rigidly', () => {
+  const initialView = {zoom: 1, panX: 120, panY: -40};
+  // Horizontal swipe (deltaY === 0) must be a no-op.
+  assert.equal(computeWheelZoomView(initialView, 0, 0, 300, 200, 900, 480, MOCK_FIELD), initialView);
+  // Zooming in keeps the field point under cursor (300, 200) fixed on screen.
+  const zoomed = computeWheelZoomView(initialView, -80, 0, 300, 200, 900, 480, MOCK_FIELD);
+  assert.ok(zoomed.zoom > 1);
+  const pBefore = computeFieldProjection(900, 480, MOCK_FIELD, initialView.zoom, initialView.panX, initialView.panY);
+  const pAfter = computeFieldProjection(900, 480, MOCK_FIELD, zoomed.zoom, zoomed.panX, zoomed.panY);
+  const fxBefore = (300 - pBefore.originX) / pBefore.scale;
+  const fxAfter = (300 - pAfter.originX) / pAfter.scale;
+  assert.ok(Math.abs(fxBefore - fxAfter) < 1e-3, `cursor drift: ${fxBefore} vs ${fxAfter}`);
+
+  const spec: SpatialPathSpec = {
+    version: 2,
+    name: 'hit_order_test',
+    sample_spacing_m: 0.25,
+    default_corridor_m: 0.4,
+    default_max_speed_mps: 3.0,
+    default_max_accel_mps2: 3.0,
+    waypoints: [
+      {x_m: -2.0, y_m: 0.0, heading_rad: 0},
+      {x_m: 2.0, y_m: 0.0, heading_rad: 0},
+      {x_m: -2.0, y_m: 0.0, heading_rad: Math.PI / 2},
+    ],
+    zones: [{name: 'start_zone', s_start_m: 0, s_end_m: 1.5, max_speed_mps: 1.5}],
+    obstacles: [],
+    events: [],
+    gates: [
+      {
+        name: 'gate_at_w2',
+        entry_x_m: 2.0,
+        entry_y_m: 0.0,
+        exit_x_m: 3.5,
+        exit_y_m: 0.0,
+        corridor_left_m: 0.25,
+        corridor_right_m: 0.25,
+        allowed_headings_rad: [0],
+      },
+    ],
+  };
+  const evaluation = createMockPathEvaluation(spec);
+  const proj = computeFieldProjection(900, 480, MOCK_FIELD);
+  const w1Px = fieldToCanvas(-2.0, 0.0, proj);
+  const w2Px = fieldToCanvas(2.0, 0.0, proj);
+  const hit = (px: number, py: number, displayPt: {x_m: number; y_m: number}, selection: Parameters<typeof hitTestFieldCanvas>[0]['selection']) =>
+    hitTestFieldCanvas({px, py, displayPt, proj, spec, evaluation, alliance: 'blue', flip: 'rotate', selection, isViewerMode: false});
+
+  // Unselected zone S at s=0 never shadows W1/W3; topmost W3 wins.
+  assert.deepEqual(hit(w1Px.x, w1Px.y, {x_m: -2, y_m: 0}, null), {kind: 'waypoint', index: 2});
+  // Selected zone 0 prioritizes its S handle.
+  assert.deepEqual(hit(w1Px.x, w1Px.y, {x_m: -2, y_m: 0}, {kind: 'zone', index: 0}), {kind: 'zone_start', index: 0});
+  // Unselected gate at W2 never shadows W2.
+  assert.deepEqual(hit(w2Px.x, w2Px.y, {x_m: 2, y_m: 0}, null), {kind: 'waypoint', index: 1});
+  // Heading tip is separated from tangent handle and wins when clicked.
+  assert.deepEqual(hit(w1Px.x + WAYPOINT_HEADING_SELECTED_LEN_PX, w1Px.y, {x_m: -1.5, y_m: 0}, {kind: 'waypoint', index: 0}), {kind: 'heading', index: 0});
+  assert.equal(hit(w1Px.x + TANGENT_HANDLE_MIN_LEN_PX + 10, w1Px.y, {x_m: -0.9, y_m: 0}, {kind: 'waypoint', index: 0}).kind, 'tangent');
+
+  // Rigid gate body drag against -X/+Y walls preserves exact length and angle.
+  const diagGate: SpatialGate = {
+    name: 'diag_gate',
+    entry_x_m: -6.0,
+    entry_y_m: 2.0,
+    exit_x_m: -7.2,
+    exit_y_m: 2.9,
+    corridor_left_m: 0.2,
+    corridor_right_m: 0.2,
+    allowed_headings_rad: [0],
+  };
+  const origLen = Math.hypot(diagGate.exit_x_m - diagGate.entry_x_m, diagGate.exit_y_m - diagGate.entry_y_m);
+  const origAngle = Math.atan2(diagGate.exit_y_m - diagGate.entry_y_m, diagGate.exit_x_m - diagGate.entry_x_m);
+  const specWithGate: SpatialPathSpec = {...spec, gates: [diagGate]};
+  const dragged = applyGateBodyDrag(
+    specWithGate,
+    0,
+    {startBlueX: -6.6, startBlueY: 2.45, origEntryX: diagGate.entry_x_m, origEntryY: diagGate.entry_y_m, origExitX: diagGate.exit_x_m, origExitY: diagGate.exit_y_m},
+    {x_m: -12.0, y_m: 8.0},
+    MOCK_FIELD,
+  );
+  const g = dragged.gates![0];
+  assert.ok(Math.abs(Math.hypot(g.exit_x_m - g.entry_x_m, g.exit_y_m - g.entry_y_m) - origLen) < 1e-3);
+  assert.ok(Math.abs(Math.atan2(g.exit_y_m - g.entry_y_m, g.exit_x_m - g.entry_x_m) - origAngle) < 1e-3);
+  const noOp = applyGateBodyDrag(
+    dragged,
+    0,
+    {startBlueX: g.entry_x_m, startBlueY: g.entry_y_m, origEntryX: g.entry_x_m, origEntryY: g.entry_y_m, origExitX: g.exit_x_m, origExitY: g.exit_y_m},
+    {x_m: g.entry_x_m - 3.0, y_m: g.entry_y_m + 3.0},
+    MOCK_FIELD,
+  );
+  assert.equal(noOp, dragged);
+});
+
+// REQ-DEV-51, REQ-DEV-57: H6, H7, M2, M6 — custom upload orientation/aspect,
+// keepout finiteness & viewport-clamped hatch, multi-keepout highlights,
+// envelope severity tie-break, gate heading wrap, corridor slicing/mitering,
+// rollout batching, and TractionStrip ticks/voltage.
+test('field background aspect, keepout finiteness/clamping, envelope severity, gate wrap, and TractionStrip ticks', () => {
+  const [width, height] = [900, 480];
+  const proj = computeFieldProjection(width, height, MOCK_FIELD);
+  const recordBg = (overrides: Partial<Parameters<typeof drawFieldBackground>[0]>) => {
+    const calls: Array<{name: string; args: number[]}> = [];
+    const ctx = new Proxy(makeRecordingCanvasContext().ctx, {
+      get(target, key) {
+        const value = Reflect.get(target, key) as unknown;
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          calls.push({name: String(key), args: args.filter((a): a is number => typeof a === 'number')});
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+      set: (target, key, value) => Reflect.set(target, key, value),
+    });
+    drawFieldBackground({
+      ctx, width, height, proj, pal: TEST_PALETTE, field: MOCK_FIELD,
+      gridSnapM: 0, alliance: 'blue', flip: 'rotate', fieldImage: null,
+      fieldImageMarginM: 0, theme: 'light', ...overrides,
+    });
+    return calls;
+  };
+  const customCalls = recordBg({
+    fieldImage: {complete: true, naturalWidth: 1000, naturalHeight: 1000} as HTMLImageElement,
+    fieldImageIsCustom: true,
+  });
+  const customDraw = customCalls.find(c => c.name === 'drawImage')!;
+  assert.equal(customCalls.some(c => c.name === 'rotate'), false);
+  assert.ok(Math.abs(customDraw.args[2] - customDraw.args[3]) < 1e-6);
+
+  const presetCalls = recordBg({
+    fieldImage: {complete: true, naturalWidth: 2000, naturalHeight: 1000} as HTMLImageElement,
+    fieldImageIsCustom: false,
+    fieldImageDimensionsM: {length_m: 17.55, width_m: 8.05},
+  });
+  const presetDraw = presetCalls.find(c => c.name === 'drawImage')!;
+  assert.ok(Math.abs(presetDraw.args[2] - 17.55 * proj.scale) < 1e-6);
+  assert.ok(Math.abs(presetDraw.args[3] - 8.05 * proj.scale) < 1e-6);
+
+  // H7: non-finite/non-positive box keepouts fail closed & huge hatch is viewport-clamped.
+  assert.deepEqual(keepoutToPolygonPoints({name: 'nan', kind: 'box', x_m: Number.NaN, y_m: 0, length_m: 1, width_m: 1, yaw_rad: 0}), []);
+  assert.deepEqual(keepoutToPolygonPoints({name: 'zero', kind: 'box', x_m: 0, y_m: 0, length_m: 0, width_m: 1, yaw_rad: 0}), []);
+  let moveCount = 0;
+  const rec = makeRecordingCanvasContext();
+  const countingCtx = new Proxy(rec.ctx, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        if (key === 'moveTo') moveCount++;
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+    set: (target, key, value) => Reflect.set(target, key, value),
+  });
+  const wc: WallClearanceEvaluation = {
+    min_clearance_m: -0.05, collided: true, below_margin: true, margin_m: 0.05,
+    structure_name: 'primary_wall', worst_sample_index: 1,
+    worst_pose: {x_m: 0, y_m: 0, yaw_rad: 0},
+    low_clearance_spans: [
+      {start_index: 1, end_index: 2, min_clearance_m: -0.05, collided: true, worst_sample_index: 1, structure_name: 'primary_wall'},
+      {start_index: 5, end_index: 6, min_clearance_m: 0.01, collided: false, worst_sample_index: 5, structure_name: 'secondary_post'},
+    ],
+  };
+  drawFieldKeepouts({
+    ctx: countingCtx, proj, pal: TEST_PALETTE,
+    keepouts: [
+      {name: 'primary_wall', kind: 'box', x_m: 0, y_m: 0, length_m: 20000, width_m: 20000, yaw_rad: 0},
+      {name: 'secondary_post', kind: 'box', x_m: 2, y_m: 1, length_m: 0.6, width_m: 0.6, yaw_rad: 0},
+    ],
+    wallClearance: wc, viewportWidth: 800, viewportHeight: 400, placedLabels: [],
+  });
+  assert.ok(moveCount < 400, `hatch not viewport-clamped: ${moveCount}`);
+  assert.ok(rec.texts.includes('Primary wall') && rec.texts.includes('Secondary post'));
+
+  // M6: envelope severity tie-break keeps collided outer boundary over earlier clear hull.
+  const clearSeg = computeSweptBumperEnvelope([{x_m: 0, y_m: 0, heading_rad: 0}, {x_m: 1, y_m: 0, heading_rad: 0}], 0.8, 0.6).segments[0];
+  const outline = computeEnvelopeOutline([clearSeg, {...clearSeg, sampleIndex: 1, status: 'collided'}]);
+  assert.ok(outline.length > 0 && outline.every(e => e.status === 'collided'));
+
+  // M6: gate wraps 2*pi traversal heading to (0°), never (360°).
+  const gateRec = makeRecordingCanvasContext();
+  drawSpatialGates({
+    ctx: gateRec.ctx, proj, pal: TEST_PALETTE,
+    spec: {
+      ...createMockProject().paths[0].spec,
+      gates: [{name: 'wrap_gate', entry_x_m: 0, entry_y_m: 0, exit_x_m: 1.5, exit_y_m: 0, corridor_left_m: 0.2, corridor_right_m: 0.2, allowed_headings_rad: [0]}],
+    },
+    gateTraversals: [{gate_index: 0, name: 'wrap_gate', s_enter_m: 0, s_exit_m: 1.5, forward: true, selected_heading_rad: 2 * Math.PI}],
+    alliance: 'red', flip: 'rotate', selection: null, placedLabels: [],
+  });
+  assert.ok(gateRec.texts.some(t => t.includes('(0°)')));
+  assert.equal(gateRec.texts.some(t => t.includes('360°')), false);
+
+  // M6: corridor slice interpolation, tight-curvature inner clamp, & batched rollout strokes.
+  const straightSpec: SpatialPathSpec = {
+    version: 2, name: 'slice_test', sample_spacing_m: 0.5, default_corridor_m: 0.5,
+    default_max_speed_mps: 3, default_max_accel_mps2: 3,
+    waypoints: [{x_m: 0, y_m: 0, heading_rad: 0}, {x_m: 4, y_m: 0, heading_rad: 0}],
+    zones: [], obstacles: [], events: [],
+  };
+  const sparseSamples: EvaluatedSample[] = [0, 2, 4].map(x => ({
+    s_m: x, t_s: x * 0.5, x_m: x, y_m: 0, heading_rad: 0, curvature_radpm: 0,
+    speed_mps: 2, speed_limit_mps: 3, accel_mps2: 0, omega_radps: 0,
+    wheel_grip: [0.3, 0.3, 0.3, 0.3], voltage_v: 12,
+  }));
+  const narrowSlice = sliceCorridorRibbon(computeCorridorRibbonPolygon(straightSpec, sparseSamples), sparseSamples, 0.5, 1.5);
+  assert.equal(narrowSlice.left.length, 2);
+  assert.ok(Math.abs(narrowSlice.left[0].x_m - 0.5) < 1e-6 && Math.abs(narrowSlice.left[1].x_m - 1.5) < 1e-6);
+
+  const curvedRibbon = computeCorridorRibbonPolygon(straightSpec, sparseSamples.map((s, idx) => ({...s, curvature_radpm: idx === 1 ? 5.0 : 0})));
+  assert.ok(curvedRibbon.left[1].y_m < 0.2 && Math.abs(curvedRibbon.right[1].y_m - -0.5) < 1e-6);
+
+  const rollout = createMockRollout({spec: straightSpec, alliance: 'blue', flip: 'rotate', clearance_margin_m: 0.05, delay_s: 0, velocity_lag_s: 0.03});
+  const rolloutRec = makeRecordingCanvasContext();
+  drawRolloutTrack({ctx: rolloutRec.ctx, proj, pal: TEST_PALETTE, rollout, isEvalStale: false});
+  assert.ok(rolloutRec.strokeStyles.length < rollout.samples.length / 2);
+
+  // M2: dynamic arc tick spacing and voltage Y-axis expansion.
+  assert.ok(computeArcTickStepM(24, 240) >= 5);
+  assert.ok(computeArcTickStepM(0.6, 360) <= 0.25);
+  assert.deepEqual(computeFiniteVoltageRangeV([{voltage_v: 12.1}, {voltage_v: Number.NaN}]), {minV: 8, maxV: 13});
+  assert.deepEqual(computeFiniteVoltageRangeV([{voltage_v: 13.6}, {voltage_v: 7.4}]), {minV: 7, maxV: 14});
 });

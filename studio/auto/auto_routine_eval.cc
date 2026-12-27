@@ -2,8 +2,10 @@
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -126,6 +128,22 @@ std::string_view StepKindName(RoutineStepKind kind) noexcept {
 bool IsMotionKind(RoutineStepKind kind) noexcept {
   return kind == RoutineStepKind::kMpcc || kind == RoutineStepKind::kFollow ||
          kind == RoutineStepKind::kDriveTo;
+}
+
+void CollectReferencedPathNames(const RoutineStep& step,
+                                std::set<std::string, std::less<>>& out) {
+  if (step.kind == RoutineStepKind::kMpcc ||
+      step.kind == RoutineStepKind::kFollow) {
+    out.insert(step.target);
+    return;
+  }
+  if (step.kind == RoutineStepKind::kParallel ||
+      step.kind == RoutineStepKind::kDeadline ||
+      step.kind == RoutineStepKind::kRace) {
+    for (const RoutineStep& br : step.branches) {
+      CollectReferencedPathNames(br, out);
+    }
+  }
 }
 
 struct LeafEvalOutcome {
@@ -508,15 +526,37 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
     return JsonResponse(kHttpStatusBadRequest, {{"ok", false}, {"error", err}});
   }
 
-  std::map<std::string, SpatialPathSpec> path_overrides;
-  if (const auto po_it = req.find("path_overrides");
-      po_it != req.end() && !po_it->is_null()) {
-    if (!po_it->is_object()) {
+  const auto po_it = req.find("path_overrides");
+  const bool has_path_overrides = po_it != req.end() && !po_it->is_null();
+  if (has_path_overrides && !po_it->is_object()) {
+    return JsonResponse(
+        kHttpStatusBadRequest,
+        {{"ok", false}, {"error", "path_overrides must be an object"}});
+  }
+
+  // Parse steps first so only path_overrides actually referenced by this
+  // routine are parsed and validated; unrelated in-progress/invalid paths in
+  // the workspace must not fail an otherwise valid routine evaluation.
+  std::vector<RoutineStep> parsed_steps;
+  parsed_steps.reserve(steps.size());
+  std::set<std::string, std::less<>> referenced_paths;
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    const auto parsed = ParseRoutineStep(steps[i]);
+    if (!parsed.ok()) {
       return JsonResponse(
-          kHttpStatusBadRequest,
-          {{"ok", false}, {"error", "path_overrides must be an object"}});
+          kHttpStatusOk,
+          {{"ok", false},
+           {"step_index", i},
+           {"error", "step " + std::to_string(i) + ": " + parsed.error}});
     }
+    CollectReferencedPathNames(*parsed.step, referenced_paths);
+    parsed_steps.push_back(*parsed.step);
+  }
+
+  std::map<std::string, SpatialPathSpec> path_overrides;
+  if (has_path_overrides) {
     for (auto it = po_it->begin(); it != po_it->end(); ++it) {
+      if (!referenced_paths.contains(it.key())) continue;
       const auto parsed = UiJsonToSpec(it.value(), it.key());
       if (!parsed.ok()) {
         return JsonResponse(kHttpStatusOk,
@@ -539,16 +579,8 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
 
   double t_cursor_s = 0.0;
   try {
-    for (std::size_t i = 0; i < steps.size(); ++i) {
-      const auto parsed = ParseRoutineStep(steps[i]);
-      if (!parsed.ok()) {
-        return JsonResponse(
-            kHttpStatusOk,
-            {{"ok", false},
-             {"step_index", i},
-             {"error", "step " + std::to_string(i) + ": " + parsed.error}});
-      }
-      const RoutineStep& st = *parsed.step;
+    for (std::size_t i = 0; i < parsed_steps.size(); ++i) {
+      const RoutineStep& st = parsed_steps[i];
       if (st.kind == RoutineStepKind::kParallel ||
           st.kind == RoutineStepKind::kDeadline ||
           st.kind == RoutineStepKind::kRace) {

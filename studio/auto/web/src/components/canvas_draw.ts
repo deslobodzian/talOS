@@ -43,6 +43,13 @@ import {
   readCanvasPalette,
 } from './canvas_field';
 import {
+  TANGENT_HANDLE_MAX_LEN_PX,
+  TANGENT_HANDLE_MIN_LEN_PX,
+  TANGENT_HANDLE_SCALE,
+  WAYPOINT_HEADING_SELECTED_LEN_PX,
+  WAYPOINT_HEADING_UNSELECTED_LEN_PX,
+} from './canvas_hit';
+import {
   drawFieldKeepouts,
   drawRolloutTrack,
   drawSpatialGates,
@@ -51,6 +58,7 @@ import {
   drawWorstWallClearanceMarker,
 } from './canvas_overlays';
 import {drawLiveTelemetryOverlay, drawScrubbedRobotGhost} from './canvas_robot';
+import {finiteMax} from './TractionStrip';
 
 export {type CanvasPalette, readCanvasPalette};
 
@@ -79,8 +87,11 @@ export interface DrawFieldParams {
   selection: Selection;
   scrubS: number;
   isEvalStale?: boolean;
+  rolloutLoading?: boolean;
   fieldImage?: HTMLImageElement | null;
   fieldImageMarginM?: number;
+  fieldImageIsCustom?: boolean;
+  fieldImageDimensionsM?: FieldDimensions | null;
   theme?: ThemeMode;
   showLiveTrail: boolean;
   telemetry: TelemetryConnectionState;
@@ -92,6 +103,8 @@ const GRIP_WARN_THRESHOLD = 0.85;
 const GRIP_OVER_THRESHOLD = 1.0;
 const STALE_ROUTINE_ALPHA = 0.35;
 const STALE_SPLINE_ALPHA = 0.4;
+const TANGENT_KNOB_RADIUS_PX = 5;
+const HEADING_KNOB_RADIUS_PX = 4.5;
 
 function drawRoutineOverlay(
   params: DrawFieldParams,
@@ -119,7 +132,16 @@ function drawRoutineOverlay(
       const mid = seg.samples[Math.floor(seg.samples.length / 2)];
       if (mid) {
         const mp = fieldToCanvas(mid.x_m, mid.y_m, proj);
-        drawLabel(ctx, pal, seg.target, mp.x, mp.y - 6, pal.routineGhost, 'center');
+        drawLabel(
+          ctx,
+          pal,
+          seg.target,
+          mp.x,
+          mp.y - 6,
+          pal.routineGhost,
+          'center',
+          placedLabels,
+        );
       }
     }
     ctx.restore();
@@ -144,6 +166,7 @@ function drawRoutineOverlay(
           (a.y + b.y) * 0.5 - 6,
           pal.discontinuity,
           'center',
+          placedLabels,
         );
       }
       ctx.restore();
@@ -202,7 +225,7 @@ function drawGripCenterline(
   }
   ctx.lineWidth = dashed ? 2.0 : 2.5;
   const gripColor = (s: EvaluatedSample) => {
-    const peakGrip = Math.max(...s.wheel_grip);
+    const peakGrip = finiteMax(s.wheel_grip) ?? 0;
     return peakGrip > GRIP_OVER_THRESHOLD
       ? pal.gripOver
       : peakGrip >= GRIP_WARN_THRESHOLD
@@ -282,7 +305,11 @@ function drawWaypoints(
     if (isSel) {
       const tang = effectiveWaypointTangent(spec.waypoints, i);
       const tangAngle = transformAngleForAlliance(tang.angleRad, alliance, flip);
-      const hLen = clamp(tang.strengthM * proj.scale * 0.55, 24, 90);
+      const hLen = clamp(
+        tang.strengthM * proj.scale * TANGENT_HANDLE_SCALE,
+        TANGENT_HANDLE_MIN_LEN_PX,
+        TANGENT_HANDLE_MAX_LEN_PX,
+      );
       const outX = c.x + Math.cos(tangAngle) * hLen;
       const outY = c.y - Math.sin(tangAngle) * hLen;
       const inX = c.x - Math.cos(tangAngle) * hLen;
@@ -303,13 +330,15 @@ function drawWaypoints(
         ctx.strokeStyle = pal.handle;
         ctx.lineWidth = 1.75;
         ctx.beginPath();
-        ctx.arc(hx, hy, 5, 0, Math.PI * 2);
+        ctx.arc(hx, hy, TANGENT_KNOB_RADIUS_PX, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       }
     }
 
-    const headLen = isSel ? 26 : 18;
+    const headLen = isSel
+      ? WAYPOINT_HEADING_SELECTED_LEN_PX
+      : WAYPOINT_HEADING_UNSELECTED_LEN_PX;
     const hx = c.x + Math.cos(heading) * headLen;
     const hy = c.y - Math.sin(heading) * headLen;
     ctx.strokeStyle = isSel ? pal.waypointSelected : pal.waypointStroke;
@@ -318,6 +347,18 @@ function drawWaypoints(
     ctx.moveTo(c.x, c.y);
     ctx.lineTo(hx, hy);
     ctx.stroke();
+
+    if (isSel) {
+      // Visible grab knob on the selected waypoint's heading tip so it is
+      // distinct from the hollow grey tangent handles and easy to target.
+      ctx.fillStyle = pal.waypointSelected;
+      ctx.strokeStyle = pal.waypoint;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(hx, hy, HEADING_KNOB_RADIUS_PX, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     const r = isSel ? 8 : 6.5;
     ctx.fillStyle = wp.stop ? pal.stopFill : pal.waypoint;
@@ -396,8 +437,11 @@ export function drawFieldScene(params: DrawFieldParams): void {
     selection,
     scrubS,
     isEvalStale = false,
+    rolloutLoading = false,
     fieldImage = null,
     fieldImageMarginM = 0,
+    fieldImageIsCustom = false,
+    fieldImageDimensionsM = null,
     theme = 'light',
     showLiveTrail,
     telemetry,
@@ -415,6 +459,9 @@ export function drawFieldScene(params: DrawFieldParams): void {
   const placedLabels: LabelBox[] = [];
   const hasRolloutTrack = Boolean(
     showRollout && rollout && rollout.samples.length >= 2,
+  );
+  const usingRolloutClearance = Boolean(
+    hasRolloutTrack && rollout?.wall_clearance,
   );
   const activeWallClearance =
     (hasRolloutTrack ? rollout?.wall_clearance : undefined) ??
@@ -434,6 +481,8 @@ export function drawFieldScene(params: DrawFieldParams): void {
     flip,
     fieldImage,
     fieldImageMarginM,
+    fieldImageIsCustom,
+    fieldImageDimensionsM,
     theme,
   });
 
@@ -445,13 +494,15 @@ export function drawFieldScene(params: DrawFieldParams): void {
       pal,
       keepouts: fieldKeepouts,
       wallClearance: activeWallClearance,
+      viewportWidth: width,
+      viewportHeight: height,
       placedLabels,
     });
   }
 
-  // 3. Optional AprilTag overlay
+  // 3. Optional AprilTag overlay (native physical field coordinates)
   if (showAprilTags && apriltags.length > 0) {
-    drawAprilTags({ctx, proj, pal, apriltags, alliance, flip});
+    drawAprilTags({ctx, proj, pal, apriltags, placedLabels});
   }
 
   const maxHalfDimM = Math.max(halfLenM, halfWidM);
@@ -485,12 +536,20 @@ export function drawFieldScene(params: DrawFieldParams): void {
         footprintWidthM: fp.width_m,
         wallClearance: activeWallClearance,
         isEvalStale,
+        isRolloutLoading: rolloutLoading,
       });
     }
     drawGripCenterline(params, samples, isEvalStale, hasRolloutTrack);
   }
   if (hasRolloutTrack && rollout) {
-    drawRolloutTrack({ctx, proj, pal, rollout, isEvalStale});
+    drawRolloutTrack({
+      ctx,
+      proj,
+      pal,
+      rollout,
+      isEvalStale,
+      isRolloutLoading: rolloutLoading,
+    });
   }
 
   // 5b. Field-anchored spatial gates (asymmetric walls, heading ticks, IN/OUT handles)
@@ -514,6 +573,8 @@ export function drawFieldScene(params: DrawFieldParams): void {
     wallClearance: activeWallClearance,
     footprintLengthM: fp.length_m,
     footprintWidthM: fp.width_m,
+    isEvalStale,
+    isRolloutLoading: usingRolloutClearance && rolloutLoading,
     placedLabels,
   });
 
@@ -574,6 +635,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
       fieldRect.topLeftY + 18,
       pal.liveStale,
       'center',
+      placedLabels,
     );
   }
 }

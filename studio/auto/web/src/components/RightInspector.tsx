@@ -3,7 +3,7 @@
 // Dynamics Override when nothing is selected. Every measurement carries
 // explicit units and surfaces Requested vs Actual clamping and provenance.
 
-import React, {useState} from 'react';
+import React, {useEffect, useRef, useState} from 'react';
 import {
   actionKindLabel,
   actionKindTone,
@@ -34,6 +34,7 @@ import type {
   RoutineSpec,
   RoutineValidateResponse,
   Selection,
+  SpatialEventMarker,
   SpatialPathSpec,
 } from '../types';
 import {NumberField, TextField} from './FormFields';
@@ -41,6 +42,272 @@ import {GateInspector} from './GateInspector';
 import {IconCopy, IconPlus, IconTrash} from './Icons';
 import {PathSettingsInspector} from './PathSettingsInspector';
 import {StepInspector} from './StepInspector';
+
+const CLIPBOARD_FEEDBACK_MS = 1500;
+
+interface EventMarkerInspectorProps {
+  event: SpatialEventMarker;
+  eventIndex: number;
+  evalTimeS: number | null;
+  actions: ActionSummary[];
+  subsystems: string[];
+  isViewerMode: boolean;
+  onUpdate: (patch: Partial<SpatialEventMarker>) => void;
+}
+
+const EventMarkerInspector: React.FC<EventMarkerInspectorProps> = ({
+  event,
+  eventIndex,
+  evalTimeS,
+  actions,
+  subsystems,
+  isViewerMode,
+  onUpdate,
+}) => {
+  const [nameDraft, setNameDraft] = useState(event.name);
+  const [nameFocused, setNameFocused] = useState(false);
+  const [actionDraft, setActionDraft] = useState(event.action);
+  const [actionFocused, setActionFocused] = useState(false);
+  const [copiedCpp, setCopiedCpp] = useState(false);
+  const [copiedPy, setCopiedPy] = useState(false);
+  const cppTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevIdxRef = useRef(eventIndex);
+
+  useEffect(() => {
+    return () => {
+      if (cppTimerRef.current !== null) clearTimeout(cppTimerRef.current);
+      if (pyTimerRef.current !== null) clearTimeout(pyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (prevIdxRef.current !== eventIndex) {
+      prevIdxRef.current = eventIndex;
+      setNameFocused(false);
+      setActionFocused(false);
+      setNameDraft(event.name);
+      setActionDraft(event.action);
+      return;
+    }
+    if (!nameFocused) setNameDraft(event.name);
+    if (!actionFocused) setActionDraft(event.action);
+  }, [actionFocused, event.action, event.name, eventIndex, nameFocused]);
+
+  const subsystemSet = new Set<string>(subsystems);
+  for (const a of actions) {
+    if (a.subsystem) subsystemSet.add(a.subsystem);
+  }
+  const visibleAction = actionFocused ? actionDraft : event.action;
+  const extractedAction = extractActionFromEvent(visibleAction, subsystemSet);
+  const matchedAction =
+    extractedAction !== null
+      ? actions.find(a => a.name === extractedAction)
+      : undefined;
+  const matchedReqs = matchedAction
+    ? effectiveActionRequirements(matchedAction)
+    : [];
+  const isRegistered =
+    extractedAction === null || matchedAction !== undefined;
+
+  const commitName = (raw: string, revertIfEmpty: boolean) => {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0) {
+      if (trimmed !== event.name) onUpdate({name: trimmed});
+      setNameDraft(trimmed);
+    } else if (revertIfEmpty) {
+      setNameDraft(event.name);
+    }
+  };
+
+  const commitAction = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed !== event.action) {
+      onUpdate({action: trimmed});
+    }
+    setActionDraft(trimmed);
+  };
+
+  return (
+    <>
+      <datalist id="event-actions-list">
+        {actions.map(a => (
+          <option
+            key={a.name}
+            value={a.name}
+            label={`${actionKindLabel(a.kind)} · ${a.summary}`}
+          />
+        ))}
+      </datalist>
+
+      <TextField
+        id="ev-name"
+        label="Marker name"
+        value={nameFocused ? nameDraft : event.name}
+        disabled={isViewerMode}
+        onFocus={() => {
+          setNameFocused(true);
+          setNameDraft(event.name);
+        }}
+        onBlur={() => {
+          setNameFocused(false);
+          commitName(nameDraft, true);
+        }}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            commitName(nameDraft, true);
+          }
+        }}
+        onChange={nextName => {
+          setNameDraft(nextName);
+          if (nextName.trim().length > 0) {
+            onUpdate({name: nextName.trim()});
+          }
+        }}
+      />
+      <NumberField
+        id="ev-s"
+        label="Trigger distance along path"
+        unit={`m${evalTimeS !== null ? ` (t = ${evalTimeS.toFixed(2)} s)` : ''}`}
+        hint="Distance from path start where this action fires."
+        step="0.1"
+        min="0"
+        value={event.s_m}
+        disabled={isViewerMode}
+        onNumber={v => {
+          if (v >= 0) onUpdate({s_m: v});
+        }}
+      />
+      <TextField
+        id="ev-action"
+        label="Action to trigger"
+        hint="Pick a robot action or leave blank for a visual note."
+        list="event-actions-list"
+        placeholder="Empty = informational marker"
+        value={actionFocused ? actionDraft : event.action}
+        disabled={isViewerMode}
+        onFocus={() => {
+          setActionFocused(true);
+          setActionDraft(event.action);
+        }}
+        onBlur={() => {
+          setActionFocused(false);
+          commitAction(actionDraft);
+        }}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            commitAction(actionDraft);
+          }
+        }}
+        onChange={nextAction => {
+          setActionDraft(nextAction);
+          const trimmed = nextAction.trim();
+          const matchesKnown = actions.some(a => a.name === trimmed);
+          if (trimmed === '' || matchesKnown) {
+            onUpdate({action: trimmed});
+          }
+        }}
+      />
+      {!visibleAction.trim() && (
+        <div className="notice-box" data-testid="event-informational-note">
+          Informational marker (no action triggered at this arc length).
+        </div>
+      )}
+      {matchedAction && (
+        <div className="event-action-info" data-testid="event-action-info">
+          <div className="action-card-head">
+            <span className="mono action-name">{matchedAction.name}</span>
+            <span
+              className="status-tag"
+              data-tone={actionKindTone(matchedAction.kind)}
+              data-testid="event-action-kind"
+            >
+              {actionKindLabel(matchedAction.kind)}
+            </span>
+          </div>
+          {matchedAction.summary && (
+            <p className="action-summary">{matchedAction.summary}</p>
+          )}
+          {matchedReqs.length > 0 && (
+            <div
+              className="action-req-row"
+              data-testid="event-action-requirements"
+            >
+              <span className="action-req-label">Requires</span>
+              {matchedReqs.map(req => (
+                <span key={req} className="req-tag mono">
+                  {req}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {!isRegistered && extractedAction !== null && !actionFocused && (
+        <div
+          className="notice-box"
+          data-tone="warn"
+          data-testid="event-unbound-notice"
+        >
+          <strong>Unbound action:</strong>{' '}
+          <span className="mono">{extractedAction}</span> is not yet registered
+          in Python, C++, or TOML.
+          <div className="event-snippet-btns">
+            <button
+              type="button"
+              className="btn btn-compact"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(
+                    generateCppActionSnippet(extractedAction),
+                  );
+                  setCopiedCpp(true);
+                  if (cppTimerRef.current !== null) {
+                    clearTimeout(cppTimerRef.current);
+                  }
+                  cppTimerRef.current = setTimeout(() => {
+                    cppTimerRef.current = null;
+                    setCopiedCpp(false);
+                  }, CLIPBOARD_FEEDBACK_MS);
+                } catch {
+                  // clipboard unavailable
+                }
+              }}
+            >
+              <IconCopy size={14} />
+              <span>{copiedCpp ? 'Copied C++' : 'Copy C++ snippet'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-compact"
+              data-testid="event-copy-python"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(
+                    generatePythonActionSnippet(extractedAction),
+                  );
+                  setCopiedPy(true);
+                  if (pyTimerRef.current !== null) {
+                    clearTimeout(pyTimerRef.current);
+                  }
+                  pyTimerRef.current = setTimeout(() => {
+                    pyTimerRef.current = null;
+                    setCopiedPy(false);
+                  }, CLIPBOARD_FEEDBACK_MS);
+                } catch {
+                  // clipboard unavailable
+                }
+              }}
+            >
+              <IconCopy size={14} />
+              <span>{copiedPy ? 'Copied Python' : 'Copy Python snippet'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
 
 export interface RightInspectorProps {
   spec: SpatialPathSpec;
@@ -110,22 +377,38 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onUpdateStep,
   onRequestDeleteSelection,
 }) => {
-  const [copiedEventCpp, setCopiedEventCpp] = useState(false);
-  const [copiedEventPy, setCopiedEventPy] = useState(false);
-
   const reqVsActual = evaluation?.requested_vs_actual;
   const hasClamping =
     reqVsActual !== undefined &&
     (reqVsActual.clamped_samples > 0 || reqVsActual.max_wheel_grip > 0.85);
 
+  const hasValidSelection =
+    selection !== null &&
+    ((selection.kind === 'waypoint' &&
+      Boolean(spec.waypoints[selection.index])) ||
+      (selection.kind === 'zone' && Boolean(spec.zones[selection.index])) ||
+      (selection.kind === 'gate' &&
+        Boolean((spec.gates ?? [])[selection.index])) ||
+      (selection.kind === 'obstacle' &&
+        Boolean(spec.obstacles[selection.index])) ||
+      (selection.kind === 'event' && Boolean(spec.events[selection.index])) ||
+      (selection.kind === 'step' &&
+        Boolean(routine && routine.steps[selection.index] !== undefined)));
+  const effectiveSelection: Selection = hasValidSelection ? selection : null;
+
   let title = 'Path Settings';
-  if (selection?.kind === 'waypoint') title = `Waypoint W${selection.index + 1}`;
-  else if (selection?.kind === 'zone') title = 'Speed & Corridor Zone';
-  else if (selection?.kind === 'gate') title = 'Spatial Gate';
-  else if (selection?.kind === 'obstacle') title = 'Obstacle';
-  else if (selection?.kind === 'event') title = 'Action Event Marker';
-  else if (selection?.kind === 'step') {
-    title = `Routine Step #${selection.index + 1}`;
+  if (effectiveSelection?.kind === 'waypoint') {
+    title = `Waypoint W${effectiveSelection.index + 1}`;
+  } else if (effectiveSelection?.kind === 'zone') {
+    title = 'Speed & Corridor Zone';
+  } else if (effectiveSelection?.kind === 'gate') {
+    title = 'Spatial Gate';
+  } else if (effectiveSelection?.kind === 'obstacle') {
+    title = 'Obstacle';
+  } else if (effectiveSelection?.kind === 'event') {
+    title = 'Action Event Marker';
+  } else if (effectiveSelection?.kind === 'step') {
+    title = `Routine Step #${effectiveSelection.index + 1}`;
   }
 
   return (
@@ -136,20 +419,22 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     >
       <div className="inspector-header">
         <h2 className="inspector-title">{title}</h2>
-        {selection && (
+        {effectiveSelection && (
           <button
             type="button"
             className="btn btn-icon btn-danger"
             disabled={
               isViewerMode ||
-              (selection.kind === 'waypoint' && spec.waypoints.length <= 2)
+              (effectiveSelection.kind === 'waypoint' &&
+                spec.waypoints.length <= 2)
             }
             onClick={onRequestDeleteSelection}
-            aria-label={`Delete selected ${selection.kind}`}
+            aria-label={`Delete selected ${effectiveSelection.kind}`}
             title={
-              selection.kind === 'waypoint' && spec.waypoints.length <= 2
+              effectiveSelection.kind === 'waypoint' &&
+              spec.waypoints.length <= 2
                 ? 'A path requires at least 2 waypoints'
-                : `Delete selected ${selection.kind}`
+                : `Delete selected ${effectiveSelection.kind}`
             }
           >
             <IconTrash />
@@ -158,7 +443,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       </div>
 
       <div className="inspector-body">
-        {!selection && (
+        {!effectiveSelection && (
           <PathSettingsInspector
             spec={spec}
             evaluation={evaluation}
@@ -320,8 +605,9 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   testId="inspector-wp-corridor"
                 />
 
-                <label className="checkbox-row">
+                <label className="checkbox-row" htmlFor="wp-stop">
                   <input
+                    id="wp-stop"
                     type="checkbox"
                     checked={Boolean(wp.stop)}
                     disabled={isViewerMode}
@@ -391,7 +677,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
 
                 {wp.provenance && (
                   <div className="notice-box" data-testid="waypoint-provenance">
-                    <h3 className="section-title" style={{marginBottom: 6}}>
+                    <h3 className="section-title notice-box-title">
                       Live-stamp provenance
                     </h3>
                     <dl className="kv-list">
@@ -586,32 +872,15 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             );
           })()}
 
-        {selection?.kind === 'event' &&
-          spec.events[selection.index] &&
+        {effectiveSelection?.kind === 'event' &&
+          spec.events[effectiveSelection.index] &&
           (() => {
-            const idx = selection.index;
+            const idx = effectiveSelection.index;
             const ev = spec.events[idx];
             const evalMarker = resolveEventMarkers(
               spec.events,
               evaluation,
             ).find(m => m.specIndex === idx);
-            const subsystemSet = new Set<string>(subsystems);
-            for (const a of actions) {
-              if (a.subsystem) subsystemSet.add(a.subsystem);
-            }
-            const extractedAction = extractActionFromEvent(
-              ev.action,
-              subsystemSet,
-            );
-            const matchedAction =
-              extractedAction !== null
-                ? actions.find(a => a.name === extractedAction)
-                : undefined;
-            const matchedReqs = matchedAction
-              ? effectiveActionRequirements(matchedAction)
-              : [];
-            const isRegistered =
-              extractedAction === null || matchedAction !== undefined;
             const updateEv = (patch: Partial<typeof ev>) => {
               const {index: nextIdx} = updateEventSorted(
                 spec.events,
@@ -627,162 +896,31 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
               }
             };
             return (
-              <>
-                <datalist id="event-actions-list">
-                  {actions.map(a => (
-                    <option
-                      key={a.name}
-                      value={a.name}
-                      label={`${actionKindLabel(a.kind)} · ${a.summary}`}
-                    />
-                  ))}
-                </datalist>
-
-                <TextField
-                  id="ev-name"
-                  label="Marker name"
-                  value={ev.name}
-                  disabled={isViewerMode}
-                  onChange={name => updateEv({name})}
-                />
-                <NumberField
-                  id="ev-s"
-                  label="Trigger distance along path"
-                  unit={`m${evalMarker ? ` (t = ${evalMarker.t_s.toFixed(2)} s)` : ''}`}
-                  hint="Distance from path start where this action fires."
-                  step="0.1"
-                  min="0"
-                  value={ev.s_m}
-                  disabled={isViewerMode}
-                  onNumber={v => {
-                    if (v >= 0) updateEv({s_m: v});
-                  }}
-                />
-                <TextField
-                  id="ev-action"
-                  label="Action to trigger"
-                  hint="Pick a robot action or leave blank for a visual note."
-                  list="event-actions-list"
-                  placeholder="Empty = informational marker"
-                  value={ev.action}
-                  disabled={isViewerMode}
-                  onChange={action => updateEv({action})}
-                />
-                {!ev.action.trim() && (
-                  <div
-                    className="notice-box"
-                    data-testid="event-informational-note"
-                  >
-                    Informational marker (no action triggered at this arc length).
-                  </div>
-                )}
-                {matchedAction && (
-                  <div
-                    className="event-action-info"
-                    data-testid="event-action-info"
-                  >
-                    <div className="action-card-head">
-                      <span className="mono action-name">
-                        {matchedAction.name}
-                      </span>
-                      <span
-                        className="status-tag"
-                        data-tone={actionKindTone(matchedAction.kind)}
-                        data-testid="event-action-kind"
-                      >
-                        {actionKindLabel(matchedAction.kind)}
-                      </span>
-                    </div>
-                    {matchedAction.summary && (
-                      <p className="action-summary">{matchedAction.summary}</p>
-                    )}
-                    {matchedReqs.length > 0 && (
-                      <div
-                        className="action-req-row"
-                        data-testid="event-action-requirements"
-                      >
-                        <span className="action-req-label">Requires</span>
-                        {matchedReqs.map(req => (
-                          <span key={req} className="req-tag mono">
-                            {req}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-                {!isRegistered && extractedAction !== null && (
-                  <div
-                    className="notice-box"
-                    data-tone="warn"
-                    data-testid="event-unbound-notice"
-                  >
-                    <strong>Unbound action:</strong>{' '}
-                    <span className="mono">{extractedAction}</span> is not yet
-                    registered in Python, C++, or TOML.
-                    <div className="event-snippet-btns">
-                      <button
-                        type="button"
-                        className="btn btn-compact"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(
-                              generateCppActionSnippet(extractedAction),
-                            );
-                            setCopiedEventCpp(true);
-                            setTimeout(() => setCopiedEventCpp(false), 1500);
-                          } catch {
-                            // clipboard unavailable
-                          }
-                        }}
-                      >
-                        <IconCopy size={14} />
-                        <span>
-                          {copiedEventCpp ? 'Copied C++' : 'Copy C++ snippet'}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-compact"
-                        data-testid="event-copy-python"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(
-                              generatePythonActionSnippet(extractedAction),
-                            );
-                            setCopiedEventPy(true);
-                            setTimeout(() => setCopiedEventPy(false), 1500);
-                          } catch {
-                            // clipboard unavailable
-                          }
-                        }}
-                      >
-                        <IconCopy size={14} />
-                        <span>
-                          {copiedEventPy
-                            ? 'Copied Python'
-                            : 'Copy Python snippet'}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </>
+              <EventMarkerInspector
+                event={ev}
+                eventIndex={idx}
+                evalTimeS={evalMarker ? evalMarker.t_s : null}
+                actions={actions}
+                subsystems={subsystems}
+                isViewerMode={isViewerMode}
+                onUpdate={updateEv}
+              />
             );
           })()}
 
-        {selection?.kind === 'step' &&
+        {effectiveSelection?.kind === 'step' &&
           routine &&
-          routine.steps[selection.index] !== undefined && (
+          routine.steps[effectiveSelection.index] !== undefined && (
             <StepInspector
-              stepIndex={selection.index}
-              rawStep={routine.steps[selection.index]}
+              stepIndex={effectiveSelection.index}
+              rawStep={routine.steps[effectiveSelection.index]}
               routineValidation={routineValidation}
               routineEval={routineEval}
               paths={paths}
               poses={poses}
               actions={actions}
               subsystems={subsystems}
+              isViewerMode={isViewerMode}
               onUpdateStep={onUpdateStep}
             />
           )}

@@ -17,12 +17,18 @@ import type {
 const BARE_TOML_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 const MAX_PATH_STEM_LEN = 24;
 const EVENT_MATCH_EPS_M = 1e-2;
-const BASE_NON_DRIVE_CURRENT_A = 4.0;
 const NOMINAL_MOTOR_VOLTAGE_V = 12.0;
 const MIN_RESTING_SUPPLY_V = 6.0;
 const KRAKEN_X60_FREE_SPEED_RPS = 6000.0 / 60.0;
 const KRAKEN_X44_FREE_SPEED_RPS = 7530.0 / 60.0;
 const FALCON_500_FREE_SPEED_RPS = 6380.0 / 60.0;
+const STARTER_SAMPLE_SPACING_M = 0.1;
+const STARTER_CORRIDOR_M = 0.4;
+const STARTER_MAX_SPEED_MPS = 3.5;
+const STARTER_MAX_ACCEL_MPS2 = 3.5;
+const STARTER_START_X_M = -6.0;
+const STARTER_END_X_M = -2.5;
+const STARTER_Y_M = 0.0;
 
 export const DEFAULT_AUTONOMOUS_PERIOD_S = 15.0;
 export const MAX_AUTONOMOUS_PERIOD_S = 120.0;
@@ -264,13 +270,13 @@ export function createStarterPathSpec(name: string): SpatialPathSpec {
   return {
     version: PATH_SCHEMA_VERSION,
     name,
-    sample_spacing_m: 0.1,
-    default_corridor_m: 0.4,
-    default_max_speed_mps: 3.5,
-    default_max_accel_mps2: 3.5,
+    sample_spacing_m: STARTER_SAMPLE_SPACING_M,
+    default_corridor_m: STARTER_CORRIDOR_M,
+    default_max_speed_mps: STARTER_MAX_SPEED_MPS,
+    default_max_accel_mps2: STARTER_MAX_ACCEL_MPS2,
     waypoints: [
-      {x_m: 1.8, y_m: 4.1, heading_rad: 0, stop: true},
-      {x_m: 5.2, y_m: 4.1, heading_rad: 0, stop: true},
+      {x_m: STARTER_START_X_M, y_m: STARTER_Y_M, heading_rad: 0, stop: true},
+      {x_m: STARTER_END_X_M, y_m: STARTER_Y_M, heading_rad: 0, stop: true},
     ],
     zones: [],
     obstacles: [],
@@ -345,11 +351,12 @@ function motorFreeSpeedRpsAt12V(motorType?: string): number {
 
 // Estimates free wheel ground speed from drive motor, gearing, resting battery
 // voltage, and optional `max_wheel_rps`, matching `swerve_dynamics.cc`.
+// `dyn.non_drive_current_a` from `/api/project` already equals
+// `BatterySpec::total_non_drive_current_a()` (base + mechanism headroom).
 export function estimateElectricalMaxModuleSpeedMps(
   dyn: DynamicsSummary,
 ): number {
-  const totalNonDriveA =
-    BASE_NON_DRIVE_CURRENT_A + Math.max(0, dyn.non_drive_current_a);
+  const totalNonDriveA = Math.max(0, dyn.non_drive_current_a);
   const restingV = clamp(
     dyn.nominal_voltage_v - dyn.internal_resistance_ohm * totalNonDriveA,
     MIN_RESTING_SUPPLY_V,

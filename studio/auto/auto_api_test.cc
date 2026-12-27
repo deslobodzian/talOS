@@ -1211,6 +1211,21 @@ TEST(AutoApiTest, DiskConflictReloadAndForceOverwrite) {
   EXPECT_NE(ReadTextFile(path_file).find("3.1"), std::string::npos);
   ASSERT_EQ(save_routine({"wait 1.25"}, true).status, 200);
   EXPECT_NE(ReadTextFile(auto_toml).find("wait 1.25"), std::string::npos);
+
+  // 5. Corrupted robot.toml on POST /api/reload returns structured JSON error
+  //    (reload_failed) while leaving the previous loaded workspace intact.
+  const fs::path robot_toml = cfg / "robot.toml";
+  const std::string valid_robot_toml = ReadTextFile(robot_toml);
+  WriteTextFile(robot_toml, "[robot\nbroken = !!!\n");
+  const Response bad_reload =
+      api.HandleRequest("POST", "/api/reload", "", "{}");
+  EXPECT_EQ(bad_reload.status, 500);
+  const json bad_reload_j = json::parse(bad_reload.body);
+  EXPECT_FALSE(bad_reload_j["ok"].get<bool>());
+  EXPECT_EQ(bad_reload_j["code"], "reload_failed");
+  EXPECT_FALSE(bad_reload_j["error"].get<std::string>().empty());
+  WriteTextFile(robot_toml, valid_robot_toml);
+  EXPECT_EQ(api.HandleRequest("POST", "/api/reload", "", "{}").status, 200);
 }
 
 // Guards: ComputeConfigSha256 uses posix_spawn with isolated envp (no fork +

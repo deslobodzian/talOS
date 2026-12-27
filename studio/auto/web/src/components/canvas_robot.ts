@@ -94,6 +94,11 @@ export function drawLiveTelemetryOverlay(params: {
     trail,
   } = params;
 
+  // Live `/telemetry` publishes poses in native physical WPILib field coordinates
+  // (+X Blue wall, -X Red wall) and must never be alliance-flipped. Offline
+  // `replay` streams Blue-origin waypoints, so only replay transforms for Red.
+  const shouldFlipForAlliance = telemetry.mode === 'replay';
+
   if (showLiveTrail && trail.size() > 0) {
     ctx.save();
     ctx.strokeStyle =
@@ -102,12 +107,13 @@ export function drawLiveTelemetryOverlay(params: {
     ctx.beginPath();
     let started = false;
     trail.forEach(rawPt => {
-      const pt = transformPointForAlliance(
-        rawPt.x_m,
-        rawPt.y_m,
-        alliance,
-        flip,
-      );
+      if (!Number.isFinite(rawPt.x_m) || !Number.isFinite(rawPt.y_m)) {
+        started = false;
+        return;
+      }
+      const pt = shouldFlipForAlliance
+        ? transformPointForAlliance(rawPt.x_m, rawPt.y_m, alliance, flip)
+        : rawPt;
       const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
       if (!started) {
         ctx.moveTo(c.x, c.y);
@@ -122,23 +128,40 @@ export function drawLiveTelemetryOverlay(params: {
 
   if (telemetry.latest_pose && telemetry.status !== 'offline') {
     const lp = telemetry.latest_pose;
-    const pt = transformPointForAlliance(lp.x_m, lp.y_m, alliance, flip);
-    const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
-    const yaw = transformAngleForAlliance(lp.yaw_rad, alliance, flip);
-    const color =
-      telemetry.status === 'stale' || !lp.valid ? pal.liveStale : pal.livePose;
-    ctx.save();
-    ctx.translate(c.x, c.y);
-    ctx.rotate(-yaw);
-    const hl = halfLenM * proj.scale;
-    const hw = halfWidM * proj.scale;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2;
-    ctx.setLineDash([4, 3]);
-    ctx.strokeRect(-hl, -hw, fp.length_m * proj.scale, fp.width_m * proj.scale);
-    ctx.setLineDash([]);
-    drawFrontIndicator(ctx, hl, hw, color, 1.15);
-    ctx.restore();
+    if (
+      Number.isFinite(lp.x_m) &&
+      Number.isFinite(lp.y_m) &&
+      Number.isFinite(lp.yaw_rad)
+    ) {
+      const pt = shouldFlipForAlliance
+        ? transformPointForAlliance(lp.x_m, lp.y_m, alliance, flip)
+        : {x_m: lp.x_m, y_m: lp.y_m};
+      const c = fieldToCanvas(pt.x_m, pt.y_m, proj);
+      const yaw = shouldFlipForAlliance
+        ? transformAngleForAlliance(lp.yaw_rad, alliance, flip)
+        : lp.yaw_rad;
+      const color =
+        telemetry.status === 'stale' || !lp.valid
+          ? pal.liveStale
+          : pal.livePose;
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.rotate(-yaw);
+      const hl = halfLenM * proj.scale;
+      const hw = halfWidM * proj.scale;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(
+        -hl,
+        -hw,
+        fp.length_m * proj.scale,
+        fp.width_m * proj.scale,
+      );
+      ctx.setLineDash([]);
+      drawFrontIndicator(ctx, hl, hw, color, 1.15);
+      ctx.restore();
+    }
   }
 }
 
@@ -165,7 +188,14 @@ export function drawScrubbedRobotGhost(params: {
     isEvalStale,
   } = params;
   const ghost = sampleAtArcLength(samples, scrubS);
-  if (!ghost) return;
+  if (
+    !ghost ||
+    !Number.isFinite(ghost.x_m) ||
+    !Number.isFinite(ghost.y_m) ||
+    !Number.isFinite(ghost.heading_rad)
+  ) {
+    return;
+  }
 
   const gc = fieldToCanvas(ghost.x_m, ghost.y_m, proj);
   ctx.save();
