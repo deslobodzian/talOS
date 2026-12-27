@@ -1034,5 +1034,73 @@ TEST(MujocoPlant, RestartMatchPutsTheWorldBackWithTheRobotAtThePose) {
   EXPECT_TRUE(plant->failure().empty()) << plant->failure();
 }
 
+// REQ-DEV-05: RestartMatch from an actively driven state neutralizes motor
+// commands without requiring a manual Neutral() call first, so same-tick
+// Disable + Reset produces zero post-reset drive spike on the next Read().
+TEST(MujocoPlant, RestartMatchNeutralizesActiveDriveWithoutManualNeutral) {
+  constexpr double kStartXM = 2.0;
+  constexpr double kStartYM = 2.0;
+  constexpr double kTargetXM = 8.0;
+  constexpr double kTargetYM = 3.5;
+  constexpr double kTargetYawRad = 1.25;
+  constexpr double kDriveV = 6.0;
+  constexpr uint64_t kPeriodUs = 5000;
+  constexpr uint64_t kDriveTicks = 40;
+  constexpr double kPoseTolM = 1e-3;
+  constexpr double kVelTolMps = 1e-3;
+
+  hardware::Config cfg{};
+  cfg.period_us = kPeriodUs;
+  uint16_t next_id = 1;
+  for (const PlantMotor& m : SwerveTestMotors()) {
+    hardware::MotorConfig mc{};
+    mc.id = next_id++;
+    mc.name = m.name;
+    mc.sensor_to_mechanism_ratio = m.gear;
+    cfg.motors.push_back(mc);
+  }
+  auto plant = Make("restart_match_neutralizes_drive", SwerveTestRobotXml(),
+                    hardware::sim::PhysicsSimBackend::PlantMotors(cfg),
+                    PlantModel{.start_x_m = kStartXM, .start_y_m = kStartYM});
+  hardware::sim::PhysicsSimBackend backend(
+      {.start_x_m = kStartXM, .start_y_m = kStartYM});
+  backend.SetPlant(plant.get());
+  ASSERT_TRUE(backend.Configure(cfg));
+
+  std::vector<hardware::MotorRequest> drive(cfg.motors.size());
+  for (std::size_t i = 0; i < drive.size(); ++i) {
+    drive[i].id = cfg.motors[i].id;
+    if (cfg.motors[i].name.view().ends_with("_drive")) {
+      drive[i].mode = hardware::Mode::kVoltage;
+      drive[i].demand = kDriveV;
+    }
+  }
+  ASSERT_TRUE(backend.Apply(drive));
+  hardware::State state{};
+  uint64_t tick = 0;
+  while (tick < kDriveTicks) {
+    state.sample_time_us = ++tick * kPeriodUs;
+    ASSERT_TRUE(backend.Read(state));
+  }
+  ASSERT_GT(std::hypot(backend.truth().vx_mps, backend.truth().vy_mps), 0.2);
+
+  // Do NOT call backend.Neutral() before RestartMatch.
+  ASSERT_TRUE(backend.RestartMatch(kTargetXM, kTargetYM, kTargetYawRad));
+  state.sample_time_us = ++tick * kPeriodUs;
+  ASSERT_TRUE(backend.Read(state));
+  for (std::size_t i = 0; i < cfg.motors.size(); ++i) {
+    EXPECT_DOUBLE_EQ(backend.applied_voltage(i), 0.0)
+        << cfg.motors[i].name.view();
+    EXPECT_DOUBLE_EQ(state.motors[i].voltage, 0.0) << cfg.motors[i].name.view();
+  }
+  EXPECT_NEAR(backend.truth().x_m, kTargetXM, kPoseTolM);
+  EXPECT_NEAR(backend.truth().y_m, kTargetYM, kPoseTolM);
+  EXPECT_NEAR(backend.truth().yaw_rad, kTargetYawRad, kPoseTolM);
+  EXPECT_NEAR(backend.truth().vx_mps, 0.0, kVelTolMps);
+  EXPECT_NEAR(backend.truth().vy_mps, 0.0, kVelTolMps);
+  EXPECT_NEAR(backend.truth().omega_radps, 0.0, kVelTolMps);
+  EXPECT_TRUE(plant->failure().empty()) << plant->failure();
+}
+
 }  // namespace
 }  // namespace talos::simulation::mujoco

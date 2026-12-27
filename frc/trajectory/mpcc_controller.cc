@@ -881,6 +881,9 @@ MpccOutput MpccController::step(
       double ax0 = (vx_des - plan_vx) / step_dt_s;
       double ay0 = (vy_des - plan_vy) / step_dt_s;
       double alpha0 = (omega_des - plan_omega) / step_dt_s;
+      detail::ClampDisk2D(ax0, ay0, a_max_0);
+      alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
+                          config_.max_angular_accel_radps2);
       if (config_.dynamics) {
         const ChassisAccel proj = config_.dynamics->ProjectAccelerationField(
             plan_yaw, plan_vx, plan_vy, plan_omega, ax0, ay0, alpha0,
@@ -888,7 +891,6 @@ MpccOutput MpccController::step(
         ax0 = proj.ax_mps2;
         ay0 = proj.ay_mps2;
         alpha0 = proj.alpha_radps2;
-      } else {
         detail::ClampDisk2D(ax0, ay0, a_max_0);
         alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
                             config_.max_angular_accel_radps2);

@@ -1285,5 +1285,131 @@ TEST(SimPlant, RestartMatchIsNoDeviceResetButALaterJumpIs) {
   EXPECT_EQ(resets_after_tick(), 1u);
 }
 
+// REQ-DEV-05, REQ-SAFE-24, REQ-DEV-55: RestartMatch neutralizes active drive,
+// clears CAN-jitter held caches/schedules, frame_origin_rot_, frozen_, and
+// unbound analytic mechanism axes so CAN status jitter cannot carry a stale
+// pre-reset sample past the restart window and trip a spurious device reset on
+// tick 3; Configure() and RestartController() also reset restart_reads_.
+TEST(SimPlant, RestartMatchWithCanJitterClearsStateWithoutSpuriousReset) {
+  constexpr double kExtendedRot = 100.0;
+  constexpr double kDriveVoltsV = 6.0;
+  constexpr uint64_t kTickUs = 5000;
+  constexpr uint32_t kJitterUs = 20'000;
+  constexpr uint64_t kNoiseSeed = 42;
+  constexpr int kPostRestartTicks = 8;
+
+  Config cfg = SingleMotorConfig();
+  cfg.motors.push_back(TestMotor(2, "arm", 2));
+  cfg.sensors.push_back(PigeonSensor(10, "imu", 10));
+
+  PlantRig rig;
+  rig.plant.binds = {"roller"};
+  rig.plant.chassis_state = sim::PlantChassis{};
+  rig.backend.SetNoiseModel(
+      {.seed = kNoiseSeed, .can_status_jitter_us = kJitterUs});
+  Gateway gateway{cfg, rig.backend, 1};
+  uint64_t now_us = 0;
+
+  // Drive both the bound motor and the unbound analytic motor through Gateway,
+  // extend the bound rotor, shift frame_origin_rot_ and freeze the analytic
+  // motor, and advance several ticks so held_ and CAN schedules contain
+  // pre-reset state.
+  uint64_t seq = 0;
+  auto accept_drive = [&] {
+    const State& snap = gateway.snapshot();
+    Command cmd{};
+    cmd.config_id = snap.config_id;
+    cmd.boot_id = snap.boot_id;
+    cmd.epoch = snap.epoch;
+    cmd.observed_time_us = snap.sample_time_us;
+    cmd.count = 2;
+    cmd.motors[0] = Voltage(1, kDriveVoltsV);
+    cmd.motors[1] = Voltage(2, kDriveVoltsV);
+    ASSERT_TRUE(gateway.Accept(cmd, ++seq, now_us));
+  };
+  gateway.Tick(now_us += kTickUs, true);
+  rig.plant.rotors[0].position_rot = kExtendedRot;
+  for (int i = 0; i < 6; ++i) {
+    accept_drive();
+    gateway.Tick(now_us += kTickUs, true);
+  }
+  ASSERT_GT(gateway.snapshot().motors[0].position_rot, 0.0);
+  ASSERT_GT(gateway.snapshot().motors[1].position_rot, 0.0);
+  rig.backend.SimulateDeviceReset(2);
+  rig.backend.FreezeFeedback(2);
+  // Drain the simulated reset on motor 2 before testing RestartMatch.
+  gateway.Tick(now_us += kTickUs, false);
+  gateway.Tick(now_us += kTickUs, false);
+  gateway.Tick(now_us += kTickUs, false);
+  const uint32_t resets_before = gateway.snapshot().counters.device_reset_count;
+  // Re-enable and drive right before RestartMatch (no manual Neutral()).
+  gateway.Tick(now_us += kTickUs, true);
+  accept_drive();
+  gateway.Tick(now_us += kTickUs, true);
+
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  EXPECT_FALSE(rig.backend.PositionsArePhysical());
+  for (int t = 1; t <= kPostRestartTicks; ++t) {
+    gateway.Tick(now_us += kTickUs, false);
+    const State& snap = gateway.snapshot();
+    EXPECT_EQ(snap.counters.device_reset_count, resets_before)
+        << "spurious reset on post-restart tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[0].position_rot, 0.0) << "tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[1].position_rot, 0.0) << "tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[0].voltage, 0.0) << "tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[1].voltage, 0.0) << "tick " << t;
+  }
+
+  // RestartController() and Configure() both clear restart_reads_.
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  ASSERT_FALSE(rig.backend.PositionsArePhysical());
+  rig.backend.RestartController();
+  EXPECT_TRUE(rig.backend.PositionsArePhysical());
+
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  ASSERT_FALSE(rig.backend.PositionsArePhysical());
+  ASSERT_TRUE(rig.backend.Configure(cfg));
+  EXPECT_TRUE(rig.backend.PositionsArePhysical());
+}
+
+// REQ-DEV-37: a plant-bound CANrange ignores prior SetCanRange() hysteresis
+// state and std_dev_m, and fails closed to no surface on negative plant
+// distances instead of clamping to 0 m.
+TEST(SimPlant, WorldRangeIgnoresSetCanRangeAndFailsClosedOnNegativeDistance) {
+  const Config cfg = CanRangeConfig();
+  PlantRig rig;
+  rig.backend.SetWorldRanges({{"coral_back", "back_ray"}});
+  ASSERT_TRUE(rig.Configure(cfg)) << rig.backend.last_config_error()->message;
+
+  // Pollute canranges_ via SetCanRange with detected=true and non-zero std_dev.
+  // A plant reading inside [threshold - hysteresis, threshold + hysteresis]
+  // (0.065 m for threshold=0.07, hysteresis=0.01) must remain undetected and
+  // report std_dev_m == 0.0.
+  constexpr double kMidBandM = 0.065;
+  constexpr double kPollutedStdDevM = 0.25;
+  rig.backend.SetCanRange(4, 0.01, /*detected=*/true, 5000.0, kPollutedStdDevM);
+  rig.plant.distance_m[0] = kMidBandM;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_TRUE(rig.state.sensors[0].valid);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].position_rot, kMidBandM);
+  EXPECT_FALSE(rig.state.sensors[0].detected);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].pitch_rot, 0.0);
+
+  // Trip detection below threshold - hysteresis, then feed a negative distance
+  // sentinel: must fail closed to no surface (detected=false, distance=0,
+  // signal=0) rather than clamping to 0 m and staying detected.
+  rig.plant.distance_m[0] = 0.05;
+  ASSERT_TRUE(rig.Read());
+  ASSERT_TRUE(rig.state.sensors[0].detected);
+
+  rig.plant.distance_m[0] = -1.0;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_TRUE(rig.state.sensors[0].valid);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].position_rot, 0.0);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].velocity_rps, 0.0);
+  EXPECT_FALSE(rig.state.sensors[0].detected);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].pitch_rot, 0.0);
+}
+
 }  // namespace
 }  // namespace talos::hardware

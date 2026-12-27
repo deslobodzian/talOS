@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -210,6 +211,7 @@ class CommandMerger {
   void Reset();
 
   std::vector<Owner>& owners() { return owners_; }
+  const std::vector<Owner>& owners() const { return owners_; }
   // Records raw inspection for addressed devices, then (when `healthy`)
   // replaces `owner`'s slots in the merged Command and accepts into `owner`.
   // Returns true when the partial command merged.
@@ -228,9 +230,10 @@ class CommandMerger {
   std::optional<double> RawPwm(std::uint16_t id) const;
   hardware::LedRequest RawLed(std::uint16_t id) const;
 
- private:
   static bool OwnsRequestDevices(const Owner& owner,
                                  const hardware::Command& partial);
+
+ private:
   void NeutralizeOwner(const Owner& owner);
   void NeutralizeAll();
 
@@ -259,6 +262,7 @@ struct SimHardware::Impl {
   TestBackend backend;
   // Set by SimHardware(sim, backend); `backend` is then unused.
   hardware::Backend* physics = nullptr;
+  std::function<void(driver_station::DriverStationData&)> stamp_driver_station;
   std::optional<hardware::Gateway> gateway;
   CommandMerger merger;
 
@@ -304,6 +308,15 @@ struct SimHardware::Impl {
   void Collect();
   void Publish();
   void PublishDriverStation(driver_station::DriverStationData data);
+
+  hardware::MotorRequest RawMotor(std::string_view node, std::uint16_t id);
+  bool RawDigitalOutput(std::string_view node, std::uint16_t id);
+  std::optional<double> RawPwm(std::string_view node, std::uint16_t id);
+  hardware::LedRequest RawLed(std::string_view node, std::uint16_t id);
+
+ private:
+  template <class Fn>
+  void PeekUnread(std::string_view node, Fn&& fn) const;
 };
 
 }  // namespace talos::testing

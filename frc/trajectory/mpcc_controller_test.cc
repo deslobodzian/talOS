@@ -1359,5 +1359,43 @@ TEST(MpccControllerTest, HonoursALiveAccelerationLimit) {
   EXPECT_TRUE(out.used_fallback);
 }
 
+// Guards: when dynamic MPCC hits the contouring fallback (e.g., Riccati LLT
+// failure), the fallback still obeys a lower live max_linear_accel_mps2 instead
+// of commanding full traction acceleration.
+// REQ-DEV-15
+TEST(MpccControllerTest, DynamicFallbackHonoursLiveAccelerationLimit) {
+  constexpr double kPathAccelMps2 = 6.0;
+  constexpr double kLiveAccelMps2 = 2.0;
+  constexpr double kCmdDtS = 0.02;
+  constexpr double kOverflowWeight = 1e305;
+  const std::vector<SpatialWaypoint> wps{{.x_m = 0.0, .y_m = 0.0},
+                                         {.x_m = 5.0, .y_m = 0.0}};
+  const SpatialPath path = SpatialPath::FromWaypoints(
+      wps, {}, {}, {},
+      {.max_linear_mps = 4.0, .max_linear_accel_mps2 = kPathAccelMps2});
+
+  MpccConfig cfg;
+  cfg.max_linear_mps = 4.0;
+  cfg.max_linear_accel_mps2 = kPathAccelMps2;
+  cfg.dynamics = MakeTestSwerveModel(1.2, 0.0, 0.0, 80.0, 400.0);
+  // Overflow the Riccati Hessian so SolveDynamicAdmm returns false and enters
+  // the closed-form contouring fallback cleanly.
+  cfg.contour_weight = kOverflowWeight;
+
+  MpccController ctrl(cfg);
+  MpccInput in;
+  in.measured_pose = talos::geometry::SE2<double>(
+      0.0, talos::geometry::SE2<double>::Vector2(0.0, 0.0));
+  in.cmd_dt_s = kCmdDtS;
+  in.max_linear_accel_mps2 = kLiveAccelMps2;
+  in.output_frame = in.measured_frame = SpeedsFrame::kField;
+
+  const MpccOutput out = ctrl.step(path, in);
+  ASSERT_TRUE(out.used_fallback);
+  const double accel_mps2 = std::hypot(out.vx_mps, out.vy_mps) / kCmdDtS;
+  EXPECT_GT(accel_mps2, 0.5 * kLiveAccelMps2);
+  EXPECT_LE(accel_mps2, kLiveAccelMps2 + 1e-6);
+}
+
 }  // namespace
 }  // namespace frc::trajectory

@@ -1,5 +1,6 @@
 #include "talOS/simulation/mujoco/tag_layout_origin.h"
 
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -9,7 +10,8 @@ bool UsesBlueWallOrigin(const nlohmann::json& root, const nlohmann::json& tags,
                         double length_m, double width_m,
                         const std::string& where) {
   constexpr double kInferEpsM = 1e-6;
-  const bool has_dims = length_m > 0.0 && width_m > 0.0;
+  const bool has_dims = std::isfinite(length_m) && std::isfinite(width_m) &&
+                        length_m > 0.0 && width_m > 0.0;
   if (root.contains("origin")) {
     const nlohmann::json& origin = root.at("origin");
     if (origin == "field_center") return false;

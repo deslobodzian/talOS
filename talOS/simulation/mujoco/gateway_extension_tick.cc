@@ -240,6 +240,11 @@ void MujocoGatewayExtension::AfterTick(uint64_t now_us) {
     }
   }
   const uint64_t excursions = plant_->overspeed_excursions();
+  if (excursions < reported_excursions_) {
+    // Match restart reset plant_->overspeed_excursions() back to 0.
+    reported_excursions_ = 0;
+    overspeed_logged_ = false;
+  }
   if (excursions > reported_excursions_) {
     const int64_t now_ns =
         options_.wall_clock_ns ? options_.wall_clock_ns() : int64_t{0};

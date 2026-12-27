@@ -95,9 +95,12 @@ SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
   impl_->Start(impl_);
 }
 
-SimHardware::SimHardware(Sim& sim, hardware::Backend& backend)
+SimHardware::SimHardware(Sim& sim, hardware::Backend& backend,
+                         std::function<void(driver_station::DriverStationData&)>
+                             stamp_driver_station)
     : impl_{std::make_shared<Impl>(sim)} {
   impl_->physics = &backend;
+  impl_->stamp_driver_station = std::move(stamp_driver_station);
   impl_->Start(impl_);
 }
 
@@ -259,61 +262,61 @@ void SimHardware::stop_driver_station() { impl_->ds_packet.reset(); }
 hardware::MotorRequest SimHardware::motor_request(
     std::string_view node, std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kMotor, device);
-  impl_->Collect();
-  return impl_->merger.RawMotor(id);
+  return impl_->RawMotor(node, id);
 }
 
 bool SimHardware::digital_output(std::string_view node,
                                  std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kDigitalOutput, device);
-  impl_->Collect();
-  return impl_->merger.RawDigitalOutput(id);
+  return impl_->RawDigitalOutput(node, id);
 }
 
 std::optional<double> SimHardware::pwm(std::string_view node,
                                        std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kPwm, device);
-  impl_->Collect();
-  return impl_->merger.RawPwm(id);
+  return impl_->RawPwm(node, id);
 }
 
 hardware::LedRequest SimHardware::led(std::string_view node,
                                       std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kCANdle, device);
-  impl_->Collect();
-  return impl_->merger.RawLed(id);
+  return impl_->RawLed(node, id);
 }
 
 hardware::MotorRequest SimHardware::applied_motor(
     std::string_view node, std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kMotor, device);
   impl_->Collect();
   if (!impl_->enabled) return hardware::MotorRequest{.id = id};
-  return impl_->Scripted().AppliedMotor(id);
+  return scripted.AppliedMotor(id);
 }
 
 bool SimHardware::applied_digital_output(std::string_view node,
                                          std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kDigitalOutput, device);
   impl_->Collect();
   if (!impl_->enabled) return false;
-  return impl_->Scripted().AppliedDigitalOutput(id);
+  return scripted.AppliedDigitalOutput(id);
 }
 
 std::optional<double> SimHardware::applied_pwm(std::string_view node,
                                                std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kPwm, device);
   impl_->Collect();
   if (!impl_->enabled) return std::nullopt;
-  return impl_->Scripted().AppliedPwm(id);
+  return scripted.AppliedPwm(id);
 }
 
 hardware::LedRequest SimHardware::applied_led(std::string_view node,
                                               std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kCANdle, device);
   impl_->Collect();
   if (!impl_->enabled) return hardware::LedRequest{.id = id};
-  return impl_->Scripted().AppliedLed(id);
+  return scripted.AppliedLed(id);
 }
 
 driver_station::DriverStationData DsPacket(std::uint32_t flags) {

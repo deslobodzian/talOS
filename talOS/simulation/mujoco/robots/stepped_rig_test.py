@@ -66,6 +66,20 @@ class SteppedSimTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 1, done.stdout)
                 self.assertIn(why, done.stderr)
 
+    # REQ-DEV-63
+    def test_bad_seed_and_speed_flags_are_refused(self):
+        for flags, why in (
+                (["--seed", "-1"], "whole number"),
+                (["--seed", "9223372036855"], "out of range"),
+                (["--speed", "0"], "--speed"),
+                (["--speed", "-1"], "--speed"),
+                (["--speed", "nan"], "--speed"),
+                (["--speed", "1e-300"], "--speed")):
+            with self.subTest(flags=flags):
+                done, _ = self.run_rig(*flags)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn(why, done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

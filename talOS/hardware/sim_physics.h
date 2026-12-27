@@ -100,8 +100,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   double supply_voltage() const { return supply_v_; }
   void SetPowerHealth(double battery_v, bool brownout);
   void RestartController();
-  // Teleports the simulated chassis (external plant or analytic) to
-  // (x_m, y_m, yaw_rad) with zero velocity (sim-only staging, REQ-DEV-05).
+  // Sim-only staging (REQ-DEV-05): moves chassis to (x_m, y_m, yaw_rad).
   bool TeleportChassis(double x_m, double y_m, double yaw_rad);
   // The same, putting the plant's world back too (ExternalPlant::RestartMatch).
   bool RestartMatch(double x_m, double y_m, double yaw_rad);
@@ -193,6 +192,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   struct BoundWorldRange {
     std::size_t sensor;
     std::size_t plant_input;
+    bool detected{false};
   };
   struct BoundWorldInput {
     std::size_t input;

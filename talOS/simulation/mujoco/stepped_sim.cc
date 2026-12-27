@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -49,6 +50,12 @@ constexpr int kTraceDecimals = 6;
 // Apart enough that no --seed gives one of SteppedSimProgram::seeds the value
 // another has.
 constexpr std::int64_t kSeedStride = 1'000'003;
+constexpr std::int64_t kMaxSeed =
+    std::numeric_limits<std::int64_t>::max() / kSeedStride;
+// Lower bound on --speed and upper bound on sleep horizon so
+// sim.now_s() / *flags.speed never overflows steady_clock::duration (int64 ns).
+constexpr double kMinSpeed = 1e-6;
+constexpr double kMaxSleepDurationS = 86'400.0;
 
 struct Flags {
   std::vector<std::string> settings;
@@ -60,12 +67,19 @@ struct Flags {
 
 Flags ParseFlags(int argc, char** argv) {
   Flags flags;
+  const std::string argv0 = (argc > 0 && argv != nullptr && argv[0] != nullptr)
+                                ? argv[0]
+                                : "stepped_sim";
+  flags.gateway.push_back(argv0);
   bool schedule = false;
   bool duration = false;
-  for (int i = 0; i < argc; ++i) {
+  for (int i = 1; i < argc && argv != nullptr; ++i) {
+    if (argv[i] == nullptr) {
+      throw std::invalid_argument("stepped_sim: null argument in argv");
+    }
     const std::string arg{argv[i]};
     const auto value = [&] {
-      if (i + 1 >= argc || *argv[i + 1] == '\0') {
+      if (i + 1 >= argc || argv[i + 1] == nullptr || *argv[i + 1] == '\0') {
         throw std::invalid_argument(arg + " needs a value");
       }
       return std::string{argv[++i]};
@@ -77,8 +91,9 @@ Flags ParseFlags(int argc, char** argv) {
       flags.settings.push_back(value());
     } else if (arg == "--speed") {
       flags.speed = ds::ParseFiniteDecimal(value());
-      if (!flags.speed || !(*flags.speed > 0.0)) {
-        throw std::invalid_argument("--speed must be a positive number");
+      if (!flags.speed || !std::isfinite(*flags.speed) ||
+          !(*flags.speed >= kMinSpeed)) {
+        throw std::invalid_argument("--speed must be a finite number >= 1e-6");
       }
     } else if (arg == "--seed") {
       const std::string text = value();
@@ -88,6 +103,9 @@ Flags ParseFlags(int argc, char** argv) {
       if (error != std::errc{} || end != text.data() + text.size() ||
           seed < 0) {
         throw std::invalid_argument("--seed must be a whole number, 0 or more");
+      }
+      if (seed > kMaxSeed) {
+        throw std::invalid_argument("--seed is out of range");
       }
       flags.seed = seed;
     } else if (arg == "--trace-out") {
@@ -167,10 +185,23 @@ class SteppedSim {
     ResolveFaults(args_.faults, config_.hardware);
 
     for (const HostedNode& node : program_.nodes) node.add(sim_);
-    // In order, once a period: the Driver Station, the gateway, the results.
+    // In order, once a period: the Driver Station, the gateway (which stamps
+    // FMS time/message right after Gateway::Tick, before publishing the Driver
+    // Station packet, matching gateway_main.cc), the results.
     const std::chrono::microseconds period{config_.hardware.period_us};
     SimAccess::every(sim_, period, [this] { return BeforeGateway(); });
-    hardware_.emplace(sim_, *backend_);
+    hardware_.emplace(sim_, *backend_, [this](ds::DriverStationData& ds_data) {
+      FmsStamp stamp;
+      extension_.Stamp(stamp);
+      ds_data.fms.match_time_s =
+          std::isfinite(stamp.match_time_s) ? stamp.match_time_s : 0.0F;
+      static_assert(std::tuple_size_v<decltype(stamp.game_specific_message)> ==
+                    ds::kMaxGameMessageLength);
+      std::copy(stamp.game_specific_message.begin(),
+                stamp.game_specific_message.end() - 1,
+                std::begin(ds_data.fms.game_specific_message));
+      std::end(ds_data.fms.game_specific_message)[-1] = '\0';
+    });
     SimAccess::every(sim_, period, [this] { return AfterGateway(); });
   }
 
@@ -231,12 +262,6 @@ class SteppedSim {
 
   bool AfterGateway() {
     const std::uint64_t now_us = NowUs();
-    FmsStamp stamp;
-    extension_.Stamp(stamp);
-    station_.fms.match_time_s = stamp.match_time_s;
-    std::copy(stamp.game_specific_message.begin(),
-              stamp.game_specific_message.end(),
-              std::begin(station_.fms.game_specific_message));
     extension_.AfterTick(now_us);
 
     const auto lag_us = static_cast<std::uint64_t>(
@@ -274,8 +299,10 @@ int Run(int argc, char** argv, const SteppedSimProgram& program) {
   InstallMujocoProcessHandlers();
   Flags flags = ParseFlags(argc, argv);
   SteppedSim* running = nullptr;
+  const std::string argv0 =
+      (argc > 0 && argv != nullptr && argv[0] != nullptr) ? argv[0] : "";
   MujocoGatewayExtension extension{{
-      .default_field = DefaultField(argv[0], program.source_repository,
+      .default_field = DefaultField(argv0, program.source_repository,
                                     program.default_field_rlocation),
       .make_rules = program.make_rules,
       .log = &std::cerr,
@@ -313,6 +340,13 @@ int Run(int argc, char** argv, const SteppedSimProgram& program) {
       throw std::invalid_argument("--seed needs [simulation.mujoco]");
     }
     mujoco->insert_or_assign("seed", *flags.seed);
+    if (toml::table* noise = config::MutableTomlData(config)
+                                 .at_path("simulation.noise")
+                                 .as_table();
+        noise != nullptr) {
+      noise->insert_or_assign("seed", *flags.seed);
+    }
+    const std::int64_t offset = *flags.seed * kSeedStride;
     for (const std::string& key : program.seeds) {
       toml::value<std::int64_t>* const seed = config::MutableTomlData(config)
                                                   .at_path("subsystems." + key)
@@ -321,7 +355,11 @@ int Run(int argc, char** argv, const SteppedSimProgram& program) {
         throw std::invalid_argument("--seed: " + key +
                                     " is no whole number in the config");
       }
-      *seed = seed->get() + *flags.seed * kSeedStride;
+      const std::int64_t base = seed->get();
+      if (base > std::numeric_limits<std::int64_t>::max() - offset) {
+        throw std::invalid_argument("--seed: " + key + " overflows int64");
+      }
+      *seed = base + offset;
     }
   }
   // Again, for the hardware config and its checks to see the settings too.
@@ -357,10 +395,17 @@ int Run(int argc, char** argv, const SteppedSimProgram& program) {
       end_s = std::min(end_s, sim.now_s() + kSettleS);
     }
     if (flags.speed) {
-      std::this_thread::sleep_until(
-          started +
-          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-              std::chrono::duration<double>(sim.now_s() / *flags.speed)));
+      const double target_s = sim.now_s() / *flags.speed;
+      if (std::isfinite(target_s) && target_s > 0.0) {
+        const auto wake_offset =
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(
+                    std::min(target_s, kMaxSleepDurationS)));
+        const auto max_offset =
+            std::chrono::steady_clock::time_point::max() - started;
+        std::this_thread::sleep_until(started +
+                                      std::min(wake_offset, max_offset));
+      }
     }
   }
   const double took_s = wall_s();
@@ -369,12 +414,13 @@ int Run(int argc, char** argv, const SteppedSimProgram& program) {
   }
   const std::string finished =
       finished_at_s ? std::to_string(*finished_at_s) : "never";
+  const double speed_x = took_s > 0.0 ? sim.now_s() / took_s : 0.0;
   std::printf(
       "stepped_sim: blue_points=%u red_points=%u finished_s=%s "
       "simulated_s=%.3f wall_s=%.3f speed=%.1fx\n",
       extension.match_state().blue_points_count(),
       extension.match_state().red_points_count(), finished.c_str(), sim.now_s(),
-      took_s, sim.now_s() / took_s);
+      took_s, speed_x);
   return 0;
 }
 

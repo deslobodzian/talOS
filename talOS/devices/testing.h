@@ -94,6 +94,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -119,7 +120,12 @@ class SimHardware {
   // enable(), the Driver Station and the link calls work as documented; a call
   // that scripts feedback or reads applied outputs throws std::logic_error.
   // Throws std::invalid_argument when `backend` refuses the configuration.
-  SimHardware(Sim& sim, hardware::Backend& backend);
+  // When `stamp_driver_station` is provided, it runs right after each
+  // Gateway::Tick() and before publishing /hw/state/driver_station so FMS
+  // match time and game message carry the current tick's values.
+  SimHardware(Sim& sim, hardware::Backend& backend,
+              std::function<void(driver_station::DriverStationData&)>
+                  stamp_driver_station = {});
   ~SimHardware();
   SimHardware(const SimHardware&) = delete;
   SimHardware& operator=(const SimHardware&) = delete;

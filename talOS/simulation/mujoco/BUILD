@@ -178,6 +178,26 @@ cc_library(
     ],
 )
 
+# REQ-DEV-63: RunSteppedSim null/empty argv guards, --seed noise propagation
+# and overflow rejection, --speed validation, and same-tick FmsStamp delivery.
+cc_test(
+    name = "stepped_sim_test",
+    size = "small",
+    srcs = ["stepped_sim_test.cc"],
+    deps = [
+        ":game",
+        ":stepped_sim",
+        ":world_rules",
+        "//talOS/devices",
+        "//talOS/driver_station",
+        "//talOS/hardware:codecs",
+        "//talOS/node",
+        "//talOS/node:testing",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # Public entry point for talos_mujoco_gateway binaries. Confined gateway and
 # MuJoCo dependencies stay in implementation_deps so external callers receive
 # only game.h and gateway_runner.h.

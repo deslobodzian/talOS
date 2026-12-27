@@ -59,22 +59,26 @@ double CanRangeSignalStrength(double distance_m) {
 // invalid).
 void PhysicsSimBackend::UpdateWorldRanges() {
   if (plant_failed_) return;
-  for (const BoundWorldRange& w : bound_world_ranges_) {
+  for (BoundWorldRange& w : bound_world_ranges_) {
     const SensorConfig& s = config_.sensors[w.sensor];
     SimCanRange& range = canranges_[s.id];
     const std::optional<double> distance_m =
         plant_->input_distance_m(w.plant_input);
-    if (!distance_m || !std::isfinite(*distance_m)) {
+    if (!distance_m || !std::isfinite(*distance_m) || *distance_m < 0.0) {
+      w.detected = false;
       range = {};
       continue;
     }
-    range.distance_m = std::max(*distance_m, 0.0);
-    range.signal_strength = CanRangeSignalStrength(range.distance_m);
+    const double signal_strength = CanRangeSignalStrength(*distance_m);
     const double limit_m =
         s.proximity_threshold_m +
-        (range.detected ? s.proximity_hysteresis_m : -s.proximity_hysteresis_m);
-    range.detected = range.signal_strength >= s.min_signal_strength &&
-                     range.distance_m < limit_m;
+        (w.detected ? s.proximity_hysteresis_m : -s.proximity_hysteresis_m);
+    w.detected =
+        signal_strength >= s.min_signal_strength && *distance_m < limit_m;
+    range = {.distance_m = *distance_m,
+             .detected = w.detected,
+             .signal_strength = signal_strength,
+             .std_dev_m = 0.0};
   }
 }
 
