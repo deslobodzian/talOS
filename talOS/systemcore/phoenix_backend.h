@@ -31,6 +31,7 @@
 #include "talOS/hardware/gateway.h"
 #include "talOS/hardware/messages.h"
 #include "talOS/systemcore/can_budget.h"
+#include "talOS/systemcore/can_bus_status.h"
 
 namespace talos::systemcore {
 
@@ -132,6 +133,9 @@ class RealSystemCoreBackend final : public hardware::Backend {
   bool last_diagnostic_zeroed_{false};
   bool can_s2_fd_enabled_{false};
   bool can_s2_fd_applied_{false};
+  std::array<std::string, hardware::kMaxCanBuses> can_bus_names_{};
+  std::size_t can_bus_count_{0};
+  CanBusStatusTracker can_bus_tracker_;
   can_budget::MotorTxThrottle tx_throttle_;
 };
 

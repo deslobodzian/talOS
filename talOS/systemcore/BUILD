@@ -48,6 +48,16 @@ cc_library(
 )
 
 cc_library(
+    name = "can_bus_status",
+    hdrs = ["can_bus_status.h"],
+    visibility = ["//talOS/systemcore:__pkg__"],
+    deps = [
+        "//talOS/hardware:codecs",
+        "//talOS/hardware:config",
+    ],
+)
+
+cc_library(
     name = "hal_backend",
     srcs = select({
         ":is_systemcore": [
@@ -63,6 +73,7 @@ cc_library(
     visibility = ["//talOS/systemcore:__pkg__"],
     deps = [
         ":can_budget",
+        ":can_bus_status",
         ":can_fd_setup",
         ":ds_adapter",
         ":hal_interface",
@@ -149,6 +160,16 @@ cc_test(
     srcs = ["can_fd_setup_test.cc"],
     deps = [
         ":can_fd_setup",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "can_bus_status_test",
+    size = "small",
+    srcs = ["can_bus_status_test.cc"],
+    deps = [
+        ":can_bus_status",
         "@googletest//:gtest_main",
     ],
 )

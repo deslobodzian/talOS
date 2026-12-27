@@ -119,8 +119,17 @@ bool RealSystemCoreBackend::Configure(const hw::Config& c) {
   last_battery_v_ = 0.0;
   neutral_send_failure_count_ = 0;
   tx_throttle_.Reset();
+  can_bus_tracker_.Reset();
 
   config_ = c;
+  const hw::CanBusList buses = hw::CanBuses(config_);
+  can_bus_count_ = std::min(buses.count, can_bus_names_.size());
+  for (std::size_t i = 0; i < can_bus_count_; ++i) {
+    can_bus_names_[i] = ResolveSystemCoreCanBusName(buses.names[i]);
+  }
+  for (std::size_t i = can_bus_count_; i < can_bus_names_.size(); ++i) {
+    can_bus_names_[i].clear();
+  }
   refresh_signals_.clear();
   refresh_group_count_ = 0;
   signals_.clear();
@@ -422,6 +431,22 @@ bool RealSystemCoreBackend::Read(hw::State& s) {
   int32_t brownout_status = 0;
   const HAL_Bool browned = HAL_GetBrownedOut(&brownout_status);
   s.health.brownout = (brownout_status == 0 && browned != 0);
+
+  if (s.health.can_bus_count > 0 && s.health.can_bus_index < can_bus_count_ &&
+      !can_bus_names_[s.health.can_bus_index].empty()) {
+    const auto bus_status =
+        ph::CANBus{can_bus_names_[s.health.can_bus_index]}.GetStatus();
+    s.health.can_bus = can_bus_tracker_.Update(
+        s.health.can_bus_index,
+        RawCanBusReading{
+            .ok = bus_status.Status.IsOK(),
+            .utilization_frac = bus_status.BusUtilization.value(),
+            .bus_off_count = bus_status.BusOffCount,
+            .transmit_buffer_full_count = bus_status.TxFullCount,
+            .receive_error_count = bus_status.REC,
+            .transmit_error_count = bus_status.TEC,
+        });
+  }
 
   for (std::size_t g = 0; g < refresh_group_count_; ++g) {
     const RefreshGroup& group = refresh_groups_[g];

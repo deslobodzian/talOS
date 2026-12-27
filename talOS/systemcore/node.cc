@@ -26,6 +26,7 @@
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/events/log/log_writer.h"
 #include "talOS/events/os/poller.h"
+#include "talOS/hardware/can_buses.h"
 #include "talOS/hardware/config.h"
 #include "talOS/hardware/config_error.h"
 #include "talOS/hardware/gate.h"
@@ -153,6 +154,7 @@ struct SystemCoreNode::Impl {
   driver_station::ModeTracker mode_tracker;
   driver_station::DriverStationData last_ds{};
   hardware::State last_state{};
+  hardware::CanBusTable can_buses{0};
   hardware::Command full_cmd{};
   RawDsSnapshot last_raw_ds{};
 
@@ -632,6 +634,8 @@ bool SystemCoreNode::Open() {
                  hardware::FormatConfigError(*err).c_str());
   }
   s.last_state = s.gateway->snapshot();
+  s.can_buses = hardware::CanBusTable{s.config_id};
+  s.can_buses.Observe(s.last_state);
   s.last_epoch = s.last_state.epoch;
   s.last_sample_time_us = s.last_state.sample_time_us;
 
@@ -727,6 +731,7 @@ void SystemCoreNode::Tick(uint64_t now_us) {
   // 4. Snapshot and publish post-Accept HardwareState so kCommandActive,
   // counters, and any apply-fault epoch increment are visible immediately.
   s.last_state = s.gateway->snapshot();
+  s.can_buses.Observe(s.last_state);
   if (s.last_state.epoch != s.last_epoch) {
     s.last_epoch = s.last_state.epoch;
     s.InvalidateRequests(now_us);
@@ -849,33 +854,13 @@ void SystemCoreNode::Close() {
   s.log.reset();
 }
 
-uint64_t SystemCoreNode::states_published() const {
-  return impl_->states_published;
-}
-
-uint64_t SystemCoreNode::commands_accepted() const {
-  return impl_->commands_accepted;
-}
-
-uint64_t SystemCoreNode::ds_packets_published() const {
-  return impl_->ds_packets_published;
-}
-
-uint64_t SystemCoreNode::identity_rejected() const {
-  return impl_->identity_rejected;
-}
-
-uint64_t SystemCoreNode::ownership_rejected() const {
-  return impl_->ownership_rejected;
-}
-
-const hardware::State& SystemCoreNode::last_state() const {
-  return impl_->last_state;
-}
-
-const driver_station::DriverStationData& SystemCoreNode::last_ds() const {
-  return impl_->last_ds;
-}
+uint64_t SystemCoreNode::states_published() const { return impl_->states_published; }
+uint64_t SystemCoreNode::commands_accepted() const { return impl_->commands_accepted; }
+uint64_t SystemCoreNode::ds_packets_published() const { return impl_->ds_packets_published; }
+uint64_t SystemCoreNode::identity_rejected() const { return impl_->identity_rejected; }
+uint64_t SystemCoreNode::ownership_rejected() const { return impl_->ownership_rejected; }
+const hardware::State& SystemCoreNode::last_state() const { return impl_->last_state; }
+const driver_station::DriverStationData& SystemCoreNode::last_ds() const { return impl_->last_ds; }
 
 bridge::BridgeStatus SystemCoreNode::Status(uint64_t now_us) const {
   const Impl& s = *impl_;
@@ -928,7 +913,7 @@ bridge::BridgeStatus SystemCoreNode::Status(uint64_t now_us) const {
 
   const bool health_valid = s.last_state.health.valid;
   const bool brownout = health_valid && s.last_state.health.brownout;
-  return bridge::BridgeStatus{
+  bridge::BridgeStatus status{
       s.states_published,
       s.commands_published,
       s.identity_rejected,
@@ -957,8 +942,8 @@ bridge::BridgeStatus SystemCoreNode::Status(uint64_t now_us) const {
       /*alert_error_config_refused_enabled=*/false,
       /*battery_v=*/health_valid ? s.last_state.health.battery_v : 0.0,
       /*brownout=*/brownout,
-      /*alert_warning_can_bus_unread=*/false,
-      /*can_bus_count=*/0,
+      /*alert_warning_can_bus_unread=*/false,  // filled by s.can_buses.Fill
+      /*can_bus_count=*/0,                     // filled by s.can_buses.Fill
       /*alert_error_protocol_mismatch=*/false,
       motor_fault_mask,
       forward_limit_mask,
@@ -995,6 +980,8 @@ bridge::BridgeStatus SystemCoreNode::Status(uint64_t now_us) const {
       backend_health.encoder_fault_mask,
       backend_health.motor_unlicensed_mask,
   };
+  s.can_buses.Fill(status);
+  return status;
 }
 
 }  // namespace talos::systemcore

@@ -106,6 +106,12 @@ class FakeBackend final : public hardware::Backend {
     s.health.valid = battery_valid;
     s.health.battery_v = battery_v;
     s.health.brownout = brownout;
+    if (s.health.can_bus_count > 0 &&
+        s.health.can_bus_index < can_bus_samples.size() &&
+        can_bus_samples[s.health.can_bus_index].read_state !=
+            hardware::CanBusReadState::kNone) {
+      s.health.can_bus = can_bus_samples[s.health.can_bus_index];
+    }
     for (std::size_t i = 0; i < s.motor_count; ++i) {
       const uint16_t id = s.motors[i].id;
       const auto it = motor_samples.find(id);
@@ -163,6 +169,7 @@ class FakeBackend final : public hardware::Backend {
   std::vector<hardware::MotorRequest> last_applied;
   std::unordered_map<uint16_t, hardware::MotorSample> motor_samples;
   std::unordered_map<uint16_t, hardware::SensorSample> sensor_samples;
+  std::array<hardware::CanBusSample, hardware::kMaxCanBuses> can_bus_samples{};
   hardware::BackendHealth health{};
 };
 
@@ -558,6 +565,67 @@ can_id = 0
   EXPECT_TRUE(fake_ptr->can_s2_fd_enabled);
   EXPECT_TRUE(fake_ptr->set_can_s2_fd_before_init);
   EXPECT_TRUE(fake_ptr->set_can_s2_fd_before_configure);
+  node.Close();
+}
+
+// REQ-SAFE-11, REQ-DEV-34
+TEST(SystemCoreNodeTest, ReportsCanBusStatusAndUnreadAlertInBridgeStatus) {
+  const std::string toml = R"(
+[robot]
+name = "systemcore_can_status"
+period_us = 20000
+command_timeout_us = 100000
+commissioned = false
+hardware_node = "//talOS/systemcore:hardware_node"
+
+[subsystems.drivetrain]
+period_us = 20000
+
+[subsystems.drivetrain.motors.front_left_drive]
+type = "TalonFX"
+bus = "can_s2"
+can_id = 0
+)";
+  auto cfg = config::ParseRobotConfigString(toml);
+  auto fake = std::make_unique<FakeSystemCoreHal>();
+  FakeSystemCoreHal* fake_ptr = fake.get();
+  fake_ptr->fake_backend.can_bus_samples[0] = hardware::CanBusSample{
+      .utilization_frac = 0.28f,
+      .bus_off_count = 1,
+      .transmit_buffer_full_count = 2,
+      .read_failure_count = 0,
+      .receive_error_count = 3,
+      .transmit_error_count = 4,
+      .read_state = hardware::CanBusReadState::kOk,
+  };
+
+  SystemCoreNode node{std::move(cfg), std::move(fake)};
+  ASSERT_TRUE(node.Open());
+  node.Tick(20'000);
+
+  const bridge::BridgeStatus ok_status = node.Status(20'000);
+  EXPECT_EQ(ok_status.can_bus_count(), 1u);
+  EXPECT_FALSE(ok_status.alert_warning_can_bus_unread());
+  const auto& bus0 = *ok_status.can_buses()->Get(0);
+  EXPECT_EQ(bus0.read_state(), bridge::CanBusReadState::OK);
+  EXPECT_FLOAT_EQ(bus0.utilization_frac(), 0.28f);
+  EXPECT_EQ(bus0.bus_off_count(), 1u);
+  EXPECT_EQ(bus0.transmit_buffer_full_count(), 2u);
+  EXPECT_EQ(bus0.receive_error_count(), 3u);
+  EXPECT_EQ(bus0.transmit_error_count(), 4u);
+
+  // Stale/failed bus reading raises alert_warning_can_bus_unread.
+  fake_ptr->fake_backend.can_bus_samples[0].read_state =
+      hardware::CanBusReadState::kStale;
+  fake_ptr->fake_backend.can_bus_samples[0].read_failure_count = 1;
+  node.Tick(40'000);
+  const bridge::BridgeStatus stale_status = node.Status(40'000);
+  EXPECT_EQ(stale_status.can_bus_count(), 1u);
+  EXPECT_TRUE(stale_status.alert_warning_can_bus_unread());
+  EXPECT_EQ(stale_status.can_buses()->Get(0)->read_state(),
+            bridge::CanBusReadState::STALE);
+  EXPECT_EQ(stale_status.can_buses()->Get(0)->read_failure_count(), 1u);
+
   node.Close();
 }
 
