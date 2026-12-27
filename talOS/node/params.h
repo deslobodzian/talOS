@@ -141,59 +141,48 @@ inline Duration RequireMicros(const Node& node, std::string_view key,
 inline double ReadFinite(const Node& node, std::string_view key) {
   return detail::RequireFinite(node, key, node.param<double>(key));
 }
-
 inline double ReadFinite(const Node& node, std::string_view key,
                          double fallback) {
   return detail::RequireFinite(node, key, node.param<double>(key, fallback));
 }
-
 inline double ReadPositive(const Node& node, std::string_view key) {
   return detail::RequirePositive(node, key, node.param<double>(key));
 }
-
 inline double ReadPositive(const Node& node, std::string_view key,
                            double fallback) {
   return detail::RequirePositive(node, key, node.param<double>(key, fallback));
 }
-
 inline double ReadNonNegative(const Node& node, std::string_view key) {
   return detail::RequireNonNegative(node, key, node.param<double>(key));
 }
-
 inline double ReadNonNegative(const Node& node, std::string_view key,
                               double fallback) {
   return detail::RequireNonNegative(node, key,
                                     node.param<double>(key, fallback));
 }
-
 inline double ReadNonZero(const Node& node, std::string_view key) {
   return detail::RequireNonZero(node, key, node.param<double>(key));
 }
-
 inline double ReadNonZero(const Node& node, std::string_view key,
                           double fallback) {
   return detail::RequireNonZero(node, key, node.param<double>(key, fallback));
 }
-
 inline double ReadInRange(const Node& node, std::string_view key,
                           double min_value, double max_value) {
   return detail::RequireInRange(node, key, min_value, max_value,
                                 node.param<double>(key));
 }
-
 inline double ReadInRange(const Node& node, std::string_view key,
                           double min_value, double max_value, double fallback) {
   return detail::RequireInRange(node, key, min_value, max_value,
                                 node.param<double>(key, fallback));
 }
-
 inline std::optional<double> ReadOptionalFinite(const Node& node,
                                                 std::string_view key) {
   const std::optional<double> value = node.optional_param<double>(key);
   if (!value) return std::nullopt;
   return detail::RequireFinite(node, key, *value);
 }
-
 inline std::optional<double> ReadOptionalPositive(const Node& node,
                                                   std::string_view key) {
   const std::optional<double> value = node.optional_param<double>(key);
@@ -206,56 +195,45 @@ inline std::optional<double> ReadOptionalPositive(const Node& node,
 inline int ReadPositiveInt(const Node& node, std::string_view key) {
   return detail::RequirePositiveInt(node, key, node.param<int>(key));
 }
-
 inline int ReadPositiveInt(const Node& node, std::string_view key,
                            int fallback) {
   return detail::RequirePositiveInt(node, key, node.param<int>(key, fallback));
 }
-
 inline int ReadNonNegativeInt(const Node& node, std::string_view key) {
   return detail::RequireNonNegativeInt(node, key, node.param<int>(key));
 }
-
 inline int ReadNonNegativeInt(const Node& node, std::string_view key,
                               int fallback) {
   return detail::RequireNonNegativeInt(node, key,
                                        node.param<int>(key, fallback));
 }
-
 inline int ReadBoundedInt(const Node& node, std::string_view key, int min_value,
                           int max_value) {
   return detail::RequireBoundedInt(node, key, min_value, max_value,
                                    node.param<int>(key));
 }
-
 inline int ReadBoundedInt(const Node& node, std::string_view key, int min_value,
                           int max_value, int fallback) {
   return detail::RequireBoundedInt(node, key, min_value, max_value,
                                    node.param<int>(key, fallback));
 }
-
 inline int ReadSlot(const Node& node, std::string_view key) {
   return detail::RequireSlot(node, key, node.param<int>(key));
 }
-
 inline int ReadSlot(const Node& node, std::string_view key, int fallback) {
   return detail::RequireSlot(node, key, node.param<int>(key, fallback));
 }
-
 inline std::string ReadNonEmptyString(const Node& node, std::string_view key) {
   return detail::RequireNonEmptyString(node, key, node.param<std::string>(key));
 }
-
 inline std::string ReadNonEmptyString(const Node& node, std::string_view key,
                                       std::string fallback) {
   return detail::RequireNonEmptyString(
       node, key, node.param<std::string>(key, std::move(fallback)));
 }
-
 inline Duration ReadMicros(const Node& node, std::string_view key) {
   return detail::RequireMicros(node, key, node.param<std::int64_t>(key));
 }
-
 inline Duration ReadMicros(const Node& node, std::string_view key,
                            std::int64_t fallback_us) {
   return detail::RequireMicros(node, key,
