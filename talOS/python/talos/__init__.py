@@ -65,18 +65,27 @@ from talos.devices import (Alliance, AnalogInput, ArmingBlocker,
                            TunableFloat, _INT64_MAX, _OnNode, _max_age_ns,
                            allow_untargeted_outputs, hardware_sample_time_ns,
                            robot_enabled)
+from talos.params import (MAX_SLOT_INDEX, Params, param_error, read_bounded_int,
+                          read_finite, read_in_range, read_micros_s,
+                          read_non_empty_string, read_non_negative,
+                          read_non_negative_int, read_non_zero,
+                          read_optional_finite, read_optional_positive,
+                          read_positive, read_positive_int, read_slot)
 
 __all__ = [
     "Alliance", "AnalogInput", "ArmingBlocker", "ArmingInputKind",
     "BytePublisher", "CANcoder", "CANdle", "CANrange", "DigitalInput",
     "DigitalOutput", "DriverStation", "DynamicActionSpec", "DynamicActions",
     "DynamicCompareOp", "DynamicUntilSpec", "Encoder", "FieldConfig", "Gyro",
-    "HardwareLink",
-    "Joystick", "LedMode", "MatchType", "Message", "Mode", "Motor", "Node",
-    "OperatorArming", "Publisher", "PwmOutput", "StateMachine",
-    "Subscription", "TalosError", "Target", "TargetLane", "TunableFloat",
-    "Wake", "allow_untargeted_outputs", "cpp_node",
-    "load", "hardware_sample_time_ns", "robot_enabled", "run",
+    "HardwareLink", "Joystick", "LedMode", "MAX_SLOT_INDEX", "MatchType",
+    "Message", "Mode", "Motor", "Node", "OperatorArming", "Params",
+    "Publisher", "PwmOutput", "StateMachine", "Subscription", "TalosError",
+    "Target", "TargetLane", "TunableFloat", "Wake", "allow_untargeted_outputs",
+    "cpp_node", "hardware_sample_time_ns", "load", "param_error",
+    "read_bounded_int", "read_finite", "read_in_range", "read_micros_s",
+    "read_non_empty_string", "read_non_negative", "read_non_negative_int",
+    "read_non_zero", "read_optional_finite", "read_optional_positive",
+    "read_positive", "read_positive_int", "read_slot", "robot_enabled", "run",
 ]
 
 

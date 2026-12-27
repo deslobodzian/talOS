@@ -3,11 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
 #include <string>
-#include <string_view>
 
 #include "drivetrain/topics.h"
+#include "talOS/node/params.h"
 
 namespace frc::integration::cross_host {
 namespace {
@@ -40,61 +39,25 @@ constexpr std::uint32_t kSyntheticTagCount = 2;
 constexpr std::uint32_t kPieceClassId = 1;
 constexpr std::uint32_t kRobotClassId = 101;
 
-double ReadPositiveParam(const talos::Node& node, std::string_view key,
-                         double fallback) {
-  const double value = node.param<double>(key, fallback);
-  if (!std::isfinite(value) || value <= 0.0) {
-    throw std::invalid_argument("vision: " + std::string(key) +
-                                " must be positive and finite");
-  }
-  return value;
-}
-
-double ReadNonNegativeParam(const talos::Node& node, std::string_view key,
-                            double fallback) {
-  const double value = node.param<double>(key, fallback);
-  if (!std::isfinite(value) || value < 0.0) {
-    throw std::invalid_argument("vision: " + std::string(key) +
-                                " must be finite and >= 0");
-  }
-  return value;
-}
-
-double ReadFiniteParam(const talos::Node& node, std::string_view key,
-                       double fallback) {
-  const double value = node.param<double>(key, fallback);
-  if (!std::isfinite(value)) {
-    throw std::invalid_argument("vision: " + std::string(key) +
-                                " must be finite");
-  }
-  return value;
-}
-
 frc::perception::world_tracker::CameraModel LoadCameraModel(
     const talos::Node& node) {
   const std::string cam_name =
-      node.param<std::string>("camera_name", "front_left");
-  if (cam_name.empty()) {
-    throw std::invalid_argument("vision: camera_name must not be empty");
-  }
-  const std::string prefix = "cameras." + cam_name + ".";
+      talos::ReadNonEmptyString(node, "camera_name", "front_left");
+  const talos::Params cam = talos::Params(node, "cameras").section(cam_name);
   frc::perception::world_tracker::CameraSpec spec;
   spec.name = cam_name;
   spec.camera_index = 0;
-  spec.x_m = ReadFiniteParam(node, prefix + "x_m", kDefaultCamXM);
-  spec.y_m = ReadFiniteParam(node, prefix + "y_m", kDefaultCamYM);
-  spec.z_m = ReadFiniteParam(node, prefix + "z_m", kDefaultCamZM);
-  spec.roll_rad = ReadFiniteParam(node, prefix + "roll_rad", 0.0);
-  spec.pitch_rad =
-      ReadFiniteParam(node, prefix + "pitch_rad", kDefaultCamPitchRad);
-  spec.yaw_rad = ReadFiniteParam(node, prefix + "yaw_rad", 0.0);
-  spec.width_px = ReadPositiveParam(node, prefix + "width", kDefaultCamWidthPx);
-  spec.height_px =
-      ReadPositiveParam(node, prefix + "height", kDefaultCamHeightPx);
-  spec.fx_px = ReadPositiveParam(node, prefix + "fx", kDefaultCamFocalPx);
-  spec.fy_px = ReadPositiveParam(node, prefix + "fy", kDefaultCamFocalPx);
-  spec.max_range_m =
-      ReadPositiveParam(node, prefix + "max_range_m", kDefaultCamMaxRangeM);
+  spec.x_m = cam.finite("x_m", kDefaultCamXM);
+  spec.y_m = cam.finite("y_m", kDefaultCamYM);
+  spec.z_m = cam.finite("z_m", kDefaultCamZM);
+  spec.roll_rad = cam.finite("roll_rad", 0.0);
+  spec.pitch_rad = cam.finite("pitch_rad", kDefaultCamPitchRad);
+  spec.yaw_rad = cam.finite("yaw_rad", 0.0);
+  spec.width_px = cam.positive("width", kDefaultCamWidthPx);
+  spec.height_px = cam.positive("height", kDefaultCamHeightPx);
+  spec.fx_px = cam.positive("fx", kDefaultCamFocalPx);
+  spec.fy_px = cam.positive("fy", kDefaultCamFocalPx);
+  spec.max_range_m = cam.positive("max_range_m", kDefaultCamMaxRangeM);
   return frc::perception::world_tracker::CameraModel::FromSpec(spec);
 }
 
@@ -115,20 +78,20 @@ bool IsDrivetrainFinite(const drivetrain::DrivetrainState& drive) noexcept {
 SyntheticVisionNode::SyntheticVisionNode(talos::Node& node)
     : node_(node),
       camera_(LoadCameraModel(node)),
-      pose_std_m_(ReadPositiveParam(node, "pose_std_m", kDefaultPoseStdM)),
-      yaw_std_rad_(ReadPositiveParam(node, "yaw_std_rad", kDefaultYawStdRad)),
+      pose_std_m_(talos::ReadPositive(node, "pose_std_m", kDefaultPoseStdM)),
+      yaw_std_rad_(talos::ReadPositive(node, "yaw_std_rad", kDefaultYawStdRad)),
       exposure_latency_ns_(static_cast<std::uint64_t>(
-          std::llround(ReadNonNegativeParam(node, "exposure_latency_us",
-                                            kDefaultExposureLatencyUs) *
+          std::llround(talos::ReadNonNegative(node, "exposure_latency_us",
+                                              kDefaultExposureLatencyUs) *
                        kNsPerUs))),
       target_piece_field_(
-          ReadFiniteParam(node, "target_piece_x_m", kDefaultPieceXM),
-          ReadFiniteParam(node, "target_piece_y_m", kDefaultPieceYM),
-          ReadFiniteParam(node, "target_piece_z_m", kDefaultPieceZM)),
+          talos::ReadFinite(node, "target_piece_x_m", kDefaultPieceXM),
+          talos::ReadFinite(node, "target_piece_y_m", kDefaultPieceYM),
+          talos::ReadFinite(node, "target_piece_z_m", kDefaultPieceZM)),
       target_robot_field_(
-          ReadFiniteParam(node, "target_robot_x_m", kDefaultRobotXM),
-          ReadFiniteParam(node, "target_robot_y_m", kDefaultRobotYM),
-          ReadFiniteParam(node, "target_robot_z_m", kDefaultRobotZM)),
+          talos::ReadFinite(node, "target_robot_x_m", kDefaultRobotXM),
+          talos::ReadFinite(node, "target_robot_y_m", kDefaultRobotYM),
+          talos::ReadFinite(node, "target_robot_z_m", kDefaultRobotZM)),
       ego_pose_sub_(node_.subscribe<world::Pose3d>("/ego_pose3d/state")),
       drive_sub_(node_.subscribe<drivetrain::DrivetrainState>(
           drivetrain::topics::kState)),

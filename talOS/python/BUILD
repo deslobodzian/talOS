@@ -14,6 +14,7 @@ py_library(
         "talos/_dynamic_actions.py",
         "talos/_messages.py",
         "talos/devices.py",
+        "talos/params.py",
         "talos/units.py",
     ],
     data = [
@@ -106,6 +107,23 @@ py_test(
     main = "//talOS/build:py_sanitizer_wrapper.py",
     precompile = "disabled",
     deps = [":talos"],
+)
+
+py_test(
+    name = "params_test",
+    size = "small",
+    srcs = [
+        "params_test.py",
+        "//talOS/build:py_sanitizer_wrapper.py",
+    ],
+    env = {"TALOS_PY_TEST_MAIN": "$(rlocationpath params_test.py)"},
+    legacy_create_init = False,
+    main = "//talOS/build:py_sanitizer_wrapper.py",
+    precompile = "disabled",
+    deps = [
+        ":talos",
+        ":testing",
+    ],
 )
 
 # talos.mechanisms reaches the C++ classes: marshalling, stale and disabled

@@ -11,6 +11,7 @@
 #include "frc/autonomous/field_mirror.h"
 #include "talOS/configuration/config_parser.h"
 #include "talOS/configuration/config_toml.h"
+#include "talOS/node/params.h"
 
 namespace frc::autonomous {
 namespace {
@@ -40,19 +41,12 @@ std::string RoutineKey(std::string_view routine_name, std::string_view key) {
 
 [[noreturn]] void BadParameter(const talos::Node& node, std::string_view key,
                                std::string_view problem) {
-  const std::string name{node.name()};
-  throw std::invalid_argument(name + ": parameter '" + std::string{key} + "' " +
-                              std::string{problem} + " in [subsystems." + name +
-                              "]");
+  talos::ParamError(node, key, problem);
 }
 
 double FiniteParam(const talos::Node& node, std::string_view key,
                    double fallback) {
-  const double value = node.param<double>(key, fallback);
-  if (!std::isfinite(value)) {
-    BadParameter(node, key, "must be finite");
-  }
-  return value;
+  return talos::ReadFinite(node, key, fallback);
 }
 
 double PositiveParam(const talos::Node& node, std::string_view key,

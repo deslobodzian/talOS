@@ -50,6 +50,7 @@ cc_library(
     hdrs = [
         "handles.h",
         "node.h",
+        "params.h",
     ],
     implementation_deps = [
         ":access_hdr",
@@ -320,6 +321,19 @@ cc_test(
         "//talOS/events",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "params_test",
+    size = "small",
+    srcs = ["params_test.cc"],
+    deps = [
+        ":access",
+        ":node",
+        ":testing",
+        "//talOS/introspection:describe",
         "@googletest//:gtest_main",
     ],
 )
