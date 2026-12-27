@@ -68,6 +68,7 @@ py_library(
     data = [
         "//tools:deploy.sh",
         "//tools:deploy_helper.py",
+        "//tools:deploy_vision_sign.py",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -288,6 +289,7 @@ py_test(
         "launcher_runner.py",
         "//tools:deploy.sh",
         "//tools:deploy_helper.py",
+        "//tools:deploy_vision_sign.py",
         "//tools:workspace_status.sh",
     ],
     legacy_create_init = False,
@@ -326,6 +328,7 @@ py_test(
     data = [
         "//tools:deploy.sh",
         "//tools:deploy_helper.py",
+        "//tools:deploy_vision_sign.py",
     ],
     legacy_create_init = False,
     tags = ["integration"],

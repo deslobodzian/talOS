@@ -90,6 +90,7 @@ def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
             root_tmp = "/tmp" if os.geteuid() == 0 else None
             deploy_src = eff_req.pop("deploy_sh_source", None)
             deploy_helper_src = eff_req.pop("deploy_helper_py_source", None)
+            deploy_vision_sign_src = eff_req.pop("deploy_vision_sign_py_source", None)
             if isinstance(deploy_src, str) and deploy_src:
                 td = tempfile.mkdtemp(prefix="talos-deploy-", dir=root_tmp)
                 os.chmod(td, 0o700)
@@ -103,6 +104,11 @@ def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
                     with open(hp, "w", encoding="utf-8") as f:
                         f.write(deploy_helper_src)
                     os.chmod(hp, 0o600)
+                if isinstance(deploy_vision_sign_src, str) and deploy_vision_sign_src:
+                    vp = os.path.join(td, "deploy_vision_sign.py")
+                    with open(vp, "w", encoding="utf-8") as f:
+                        f.write(deploy_vision_sign_src)
+                    os.chmod(vp, 0o600)
                 eff_req["deploy_sh"] = dp
             setup_src = eff_req.pop("setup_sh_source", None)
             clang18_src = eff_req.pop("clang18_sh_source", None)

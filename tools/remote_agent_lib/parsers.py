@@ -78,12 +78,39 @@ def parse_bluetooth_profiler(text: str) -> str:
 
 
 def parse_launchctl_print(text: str) -> Dict[str, str]:
+    """Parse top-level `key = value` fields from `launchctl print` output.
+
+    Ignores nested `{ ... }` blocks (such as macOS 26.5's
+    `resource coalition = { state = active }`) so inner keys never overwrite
+    the service's top-level `state = running` or `pid`.
+    """
     out: Dict[str, str] = {}
+    depth = 0
+    has_outer_block = False
     for line in text.splitlines():
         s = line.strip()
+        if not s:
+            continue
+        if s in ("}", "};"):
+            depth = max(0, depth - 1)
+            continue
         if " = " in s:
             k, v = s.split(" = ", 1)
-            out[k.strip()] = v.strip()
+            k, v = k.strip(), v.strip()
+            if v.endswith("{"):
+                if depth == 0 and not has_outer_block and not out:
+                    has_outer_block = True
+                depth += 1
+                continue
+            if v.startswith("{") and v.endswith("}"):
+                continue
+            top_depth = 1 if has_outer_block else 0
+            if depth == top_depth:
+                out[k] = v
+        elif s.endswith("{"):
+            if depth == 0 and not has_outer_block and not out:
+                has_outer_block = True
+            depth += 1
     return out
 
 

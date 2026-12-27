@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""macOS Camera TCC codesigning helper for `tools/deploy.sh install`.
+
+Unlocks `~/Library/Keychains/frc-vision-signing.keychain-db`, codesigns
+`<bundle>/bin/theia` as `com.frc.vision.server` with the
+`com.apple.security.device.camera` entitlement, and refreshes its
+`binary_sha256` entry in `<bundle>/bundle_manifest.toml` before the launcher's
+graph/integrity check and final read-only seal.
+
+Runs under macOS's system `python3 -I` (Python 3.9+ stdlib only).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+from typing import List, Optional, Sequence, Tuple
+
+VISION_BINARY_RELPATH = os.path.join("bin", "theia")
+VISION_BUNDLE_IDENTIFIER = "com.frc.vision.server"
+VISION_KEYCHAIN_RELPATH = os.path.join(
+    "Library", "Keychains", "frc-vision-signing.keychain-db"
+)
+VISION_SIGN_TIMEOUT_S = 30.0
+SHA256_CHUNK_BYTES = 65536
+SHA_DISPLAY_LEN = 16
+IDENTITY_SHA1_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"')
+
+VISION_ENTITLEMENTS_PLIST = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    '<plist version="1.0">\n'
+    "<dict>\n"
+    "  <key>com.apple.security.device.camera</key>\n"
+    "  <true/>\n"
+    "</dict>\n"
+    "</plist>\n"
+)
+
+
+def _sha256_file(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(SHA256_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def select_signing_identity(find_output: str) -> str:
+    """Select the SHA-1 hash of the vision codesigning identity from `security find-identity`."""
+    matches = [
+        (m.group(1), m.group(2))
+        for line in find_output.splitlines()
+        for m in (IDENTITY_SHA1_RE.match(line),)
+        if m
+    ]
+    if not matches:
+        return ""
+    for sha1, name in matches:
+        low = name.lower()
+        if "frc.vision" in low or "frc-vision" in low or "frc vision" in low:
+            return sha1
+    return matches[0][0]
+
+
+def update_manifest_binary_sha256(
+    bundle: str, rel_binary: str, new_sha256: str
+) -> bool:
+    """Atomically update `binary_sha256` for `rel_binary` inside `bundle_manifest.toml`."""
+    manifest_path = os.path.join(bundle, "bundle_manifest.toml")
+    if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+        raise RuntimeError(
+            f"bundle_manifest.toml is missing or not a regular file in {bundle}"
+        )
+    with open(manifest_path, encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+
+    want_rel = os.path.normpath(rel_binary)
+    blocks: List[Tuple[int, int]] = []
+    start: Optional[int] = None
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if s.startswith("["):
+            if start is not None:
+                blocks.append((start, idx))
+            start = idx if s == "[[nodes]]" else None
+    if start is not None:
+        blocks.append((start, len(lines)))
+
+    changed = False
+    for b_start, b_end in blocks:
+        bin_match = False
+        sha_idx: Optional[int] = None
+        for i in range(b_start + 1, b_end):
+            k, sep, v_raw = lines[i].strip().partition(" = ")
+            if not sep:
+                continue
+            try:
+                val = json.loads(v_raw)
+            except ValueError:
+                continue
+            if (
+                k == "binary"
+                and isinstance(val, str)
+                and os.path.normpath(val) == want_rel
+            ):
+                bin_match = True
+            elif k == "binary_sha256" and isinstance(val, str):
+                sha_idx = i
+        if bin_match and sha_idx is not None:
+            lines[sha_idx] = f"binary_sha256 = {json.dumps(new_sha256)}"
+            changed = True
+
+    if not changed:
+        return False
+
+    os.chmod(bundle, os.stat(bundle).st_mode | stat.S_IWUSR)
+    os.chmod(manifest_path, os.stat(manifest_path).st_mode | stat.S_IWUSR)
+    tmp_path = f"{manifest_path}.tmp.{uuid.uuid4().hex}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+        os.replace(tmp_path, manifest_path)
+    finally:
+        if os.path.lexists(tmp_path):
+            os.unlink(tmp_path)
+    return True
+
+
+def sign_vision_binary(
+    bundle: str, *, platform_name: Optional[str] = None
+) -> int:
+    """Unlock the vision signing keychain, codesign `bin/theia`, and update manifest."""
+    if (sys.platform if platform_name is None else platform_name) != "darwin":
+        return 0
+    theia_path = os.path.join(bundle, VISION_BINARY_RELPATH)
+    if not os.path.lexists(theia_path):
+        return 0
+    if os.path.islink(theia_path) or not os.path.isfile(theia_path):
+        print(
+            f"deploy: error: refusing symlink or non-file {theia_path}",
+            file=sys.stderr,
+        )
+        return 1
+
+    override_kc = os.environ.get("TALOS_VISION_KEYCHAIN", "").strip()
+    home = os.environ.get("TALOS_HOME_OVERRIDE") or os.path.expanduser("~")
+    keychain_path = override_kc or os.path.join(home, VISION_KEYCHAIN_RELPATH)
+    if not os.path.isfile(keychain_path):
+        print(
+            f"deploy: warning: vision signing keychain not found at {keychain_path}; "
+            f"leaving {VISION_BINARY_RELPATH} unsigned",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
+
+    password = os.environ.get("TALOS_VISION_KEYCHAIN_PASSWORD", "")
+    ul = subprocess.run(
+        ["security", "unlock-keychain", "-p", password, keychain_path],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=VISION_SIGN_TIMEOUT_S,
+    )
+    if ul.returncode != 0:
+        detail = (ul.stderr or ul.stdout).strip() or f"exit {ul.returncode}"
+        print(
+            f"deploy: error: failed to unlock {keychain_path}: {detail}",
+            file=sys.stderr,
+        )
+        return 1
+
+    identity = os.environ.get("TALOS_VISION_SIGN_IDENTITY", "").strip()
+    if not identity:
+        fi = subprocess.run(
+            ["security", "find-identity", "-v", "-p", "codesigning", keychain_path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=VISION_SIGN_TIMEOUT_S,
+        )
+        identity = select_signing_identity(fi.stdout) if fi.returncode == 0 else ""
+        if not identity:
+            detail = (fi.stderr or fi.stdout).strip() or "no valid codesigning identity found"
+            print(
+                f"deploy: error: no codesigning identity in {keychain_path}: {detail}",
+                file=sys.stderr,
+            )
+            return 1
+
+    os.chmod(theia_path, os.stat(theia_path).st_mode | stat.S_IWUSR)
+    fd, ent_path = tempfile.mkstemp(prefix="talos-vision-ent-", suffix=".plist")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(VISION_ENTITLEMENTS_PLIST)
+        cs = subprocess.run(
+            [
+                "codesign",
+                "--force",
+                "--sign",
+                identity,
+                "--keychain",
+                keychain_path,
+                "--identifier",
+                VISION_BUNDLE_IDENTIFIER,
+                "--entitlements",
+                ent_path,
+                "--timestamp=none",
+                theia_path,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=VISION_SIGN_TIMEOUT_S,
+        )
+        if cs.returncode != 0:
+            detail = (cs.stderr or cs.stdout).strip() or f"exit {cs.returncode}"
+            print(
+                f"deploy: error: codesign failed for {theia_path}: {detail}",
+                file=sys.stderr,
+            )
+            return 1
+    finally:
+        if os.path.lexists(ent_path):
+            os.unlink(ent_path)
+
+    try:
+        new_sha = _sha256_file(theia_path)
+        update_manifest_binary_sha256(bundle, VISION_BINARY_RELPATH, new_sha)
+    except (OSError, RuntimeError) as exc:
+        print(
+            f"deploy: error: updating bundle_manifest.toml after codesign: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(
+        f"deploy: signed {VISION_BINARY_RELPATH} as {VISION_BUNDLE_IDENTIFIER} "
+        f"(sha256 {new_sha[:SHA_DISPLAY_LEN]})",
+        flush=True,
+    )
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) != 1:
+        sys.stderr.write("deploy: error: usage: deploy_vision_sign.py BUNDLE\n")
+        return 2
+    return sign_vision_binary(args[0])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -217,6 +217,52 @@ class RemoteAgentTest(unittest.TestCase):
         self.assertEqual(ra_parsers.parse_macos_version("26.3"), (26, 3))
         self.assertEqual(ra_parsers.parse_macos_version("13.4.1"), (13, 4))
 
+        # macOS 26.5 `launchctl print` nests `resource coalition = { state = active }`
+        # inside the outer service block; nested blocks must NOT overwrite top-level
+        # `state = running` or `pid`.
+        macos_26_5_launchctl = (
+            "gui/501/org.talos.robot = {\n"
+            "\tactive count = 1\n"
+            "\tpath = /Users/outliers/Library/LaunchAgents/org.talos.robot.plist\n"
+            "\ttype = LaunchAgent\n"
+            "\tstate = running\n"
+            "\tpid = 4242\n"
+            "\tresource coalition = {\n"
+            "\t\tID = 99\n"
+            "\t\ttype = resource\n"
+            "\t\tstate = active\n"
+            "\t\tactive count = 2\n"
+            "\t}\n"
+            "\tjetsam coalition {\n"
+            "\t\tstate = active\n"
+            "\t}\n"
+            "\tenvironment = {\n"
+            "\t\tTALOS_LOG_DIR => /opt/talos/logs\n"
+            "\t}\n"
+            "}\n"
+        )
+        parsed_lc = ra_parsers.parse_launchctl_print(macos_26_5_launchctl)
+        self.assertEqual(parsed_lc.get("state"), "running")
+        self.assertEqual(parsed_lc.get("pid"), "4242")
+        self.assertEqual(parsed_lc.get("type"), "LaunchAgent")
+        self.assertEqual(parsed_lc.get("active count"), "1")
+
+        # detect_service_state must report running=True on macOS 26.5 output.
+        def fake_26_5_print(argv, **_kw):
+            if argv == ["launchctl", "print", "gui/501/org.talos.robot"]:
+                return subprocess.CompletedProcess(argv, 0, macos_26_5_launchctl, "")
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        with mock.patch.dict(os.environ, {"TALOS_UID_OVERRIDE": "501"}, clear=False), \
+             mock.patch.object(ra_host, "host_os", return_value="Darwin"), \
+             mock.patch.object(ra_common, "run_cmd", side_effect=fake_26_5_print):
+            svc_26_5 = ra_host.detect_service_state(os.path.join(self.tmp, "mac26_prefix"))
+        self.assertTrue(svc_26_5["loaded"])
+        self.assertTrue(svc_26_5["running"])
+        self.assertEqual(svc_26_5["state"], "running")
+        self.assertEqual(svc_26_5["pid"], "4242")
+        self.assertEqual(svc_26_5["service_domain"], "gui/501")
+
     # REQ-OPS-56
     def test_deploy_sh_boot_check_json_contract(self):
         for label, os_name, fv, expect_ok in (
@@ -550,6 +596,8 @@ class RemoteAgentTest(unittest.TestCase):
         with open(plist_path, encoding="utf-8") as fh:
             plist_body = fh.read()
         self.assertIn("<string>Aqua</string>", plist_body)
+        self.assertIn("<key>AssociatedBundleIdentifiers</key>", plist_body)
+        self.assertIn("<string>com.frc.vision.server</string>", plist_body)
         self.assertIn(run_sh, plist_body)
         self.assertIn(["launchctl", "bootstrap", "gui/501", plist_path], mac_cmds)
         self.assertFalse(any(c[0] == "sudo" for c in mac_cmds), mac_cmds)
@@ -572,6 +620,44 @@ class RemoteAgentTest(unittest.TestCase):
             })
         self.assertTrue(res_rs["ok"], res_rs)
         self.assertIn(["launchctl", "kickstart", "-k", "gui/501/org.talos.robot"], restart_cmds)
+
+        # Restart upgrades a legacy LaunchAgent plist missing AssociatedBundleIdentifiers.
+        with open(plist_path, "w", encoding="utf-8") as fh:
+            fh.write("<plist><dict><key>Label</key><string>org.talos.robot</string></dict></plist>\n")
+        upgrade_cmds = []
+        upgrade_state = {"loaded": True}
+
+        def fake_mac_upgrade(argv, **_kw):
+            upgrade_cmds.append(list(argv))
+            if argv == ["launchctl", "print", "gui/501"]:
+                return subprocess.CompletedProcess(argv, 0, "gui/501 = {}\n", "")
+            if argv == ["launchctl", "print", "system/org.talos.robot"]:
+                return subprocess.CompletedProcess(argv, 113, "", "")
+            if argv == ["launchctl", "print", "gui/501/org.talos.robot"]:
+                return subprocess.CompletedProcess(
+                    argv, 0 if upgrade_state["loaded"] else 113,
+                    "state = running\npid = 4242\n" if upgrade_state["loaded"] else "", "",
+                )
+            if argv == ["launchctl", "bootout", "gui/501/org.talos.robot"]:
+                upgrade_state["loaded"] = False
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"TALOS_UID_OVERRIDE": "501"}, clear=False), \
+             mock.patch.object(ra_host, "host_os", return_value="Darwin"), \
+             mock.patch.object(ra_host, "user_home_dir", return_value=mac_home), \
+             mock.patch.object(ra_lifecycle.time, "sleep"), \
+             mock.patch.object(ra_common, "run_cmd", side_effect=fake_mac_upgrade):
+            res_up = ra_lifecycle.verb_gate_and_restart({
+                "prefix": mac_prefix, "studio_port": 0, "action": "restart",
+                "user": "outliers", "user_agent": True, "allow_unknown_enabled": True,
+            })
+        self.assertTrue(res_up["ok"], res_up)
+        self.assertIn(["launchctl", "bootstrap", "gui/501", plist_path], upgrade_cmds)
+        with open(plist_path, encoding="utf-8") as fh:
+            upgraded_plist = fh.read()
+        self.assertIn("<key>AssociatedBundleIdentifiers</key>", upgraded_plist)
+        self.assertIn("<string>com.frc.vision.server</string>", upgraded_plist)
 
         # Fail closed if a conflicting root LaunchDaemon system/org.talos.robot is loaded.
         def fake_mac_conflict(argv, **_kw):

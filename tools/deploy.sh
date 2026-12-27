@@ -459,6 +459,15 @@ cmd_install() {
     chmod u+w "$dest" 2>/dev/null || true
     rm -f "$dest/.warmed"
   fi
+  if [ "$DRY_RUN" != "1" ] && [ "$(uname -s)" = "Darwin" ] && [ -e "$dest/bin/theia" -o -L "$dest/bin/theia" ]; then
+    local sign_helper="$SCRIPT_DIR/deploy_vision_sign.py"
+    if [ ! -f "$sign_helper" ] || ! python3 -I "$sign_helper" "$dest"; then
+      release_stops; discard_copy "$dest"
+      die "$bundle not installed (vision codesign failed for $dest); $(kept_selection)"
+    fi
+  elif [ "$DRY_RUN" = "1" ] && [ "$(uname -s)" = "Darwin" ] && [ -e "$bundle/bin/theia" -o -L "$bundle/bin/theia" ]; then
+    printf '+ sign-vision-binary %s\n' "$dest"
+  fi
   warm_up "$dest"
   if ! check_graph "$dest"; then
     release_stops
@@ -645,6 +654,8 @@ WantedBy=multi-user.target
 <dict>
   <key>Label</key>
   <string>org.talos.robot</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array><string>com.frc.vision.server</string></array>
   <key>UserName</key>
   <string>$user</string>
   <key>ProgramArguments</key>

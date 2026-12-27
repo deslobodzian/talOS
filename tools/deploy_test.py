@@ -464,6 +464,9 @@ exit 1
             out[out.index("<?xml"):out.index("</plist>") + len("</plist>")].encode("utf-8")
         )
         self.assertEqual(plist["Label"], "org.talos.robot")
+        self.assertEqual(
+            plist["AssociatedBundleIdentifiers"], ["com.frc.vision.server"]
+        )
         self.assertEqual(plist["ThrottleInterval"], 2)
         self.assertEqual(plist["ProcessType"], "Interactive")
         self.assertEqual(plist["ExitTimeOut"], 90)

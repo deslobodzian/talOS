@@ -355,6 +355,12 @@ class SshSession:
             if "deploy_helper_py_source" not in req_payload:
                 with open(config.find_tool_file("deploy_helper.py"), encoding="utf-8") as f:
                     req_payload["deploy_helper_py_source"] = f.read()
+            if "deploy_vision_sign_py_source" not in req_payload:
+                try:
+                    with open(config.find_tool_file("deploy_vision_sign.py"), encoding="utf-8") as f:
+                        req_payload["deploy_vision_sign_py_source"] = f.read()
+                except FileNotFoundError:
+                    pass
         if need_setup_sh and "setup_sh" not in req_payload and "setup_sh_source" not in req_payload:
             with open(config.find_tool_file("setup.sh"), encoding="utf-8") as f:
                 req_payload["setup_sh_source"] = f.read()

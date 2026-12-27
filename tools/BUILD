@@ -10,6 +10,7 @@ load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 exports_files([
     "deploy.sh",
     "deploy_helper.py",
+    "deploy_vision_sign.py",
     "remote_agent.py",
     "robot.py",
     "robot_prepush.sh",
@@ -1403,6 +1404,28 @@ py_library(
     srcs = ["deploy_helper.py"],
 )
 
+py_library(
+    name = "deploy_vision_sign_lib",
+    srcs = ["deploy_vision_sign.py"],
+)
+
+py_test(
+    name = "deploy_vision_sign_test",
+    size = "small",
+    srcs = ["deploy_vision_sign_test.py"],
+    data = [
+        "deploy.sh",
+        "deploy_helper.py",
+        "deploy_vision_sign.py",
+    ],
+    legacy_create_init = False,
+    deps = [
+        ":deploy_vision_sign_lib",
+        ":test_support",
+        "@rules_python//python/runfiles",
+    ],
+)
+
 # Direct unit tests for tools/deploy_helper.py subcommands and tools/deploy.sh
 # missing-helper fail-closed guard (REQ-OPS-47, REQ-OPS-48, REQ-OPS-50,
 # REQ-OPS-53, REQ-OPS-56).
@@ -1431,6 +1454,7 @@ py_test(
     data = [
         "deploy.sh",
         "deploy_helper.py",
+        "deploy_vision_sign.py",
         "//talOS/launcher",
     ],
     legacy_create_init = False,
@@ -1503,6 +1527,7 @@ py_binary(
         "clang18.sh",
         "deploy.sh",
         "deploy_helper.py",
+        "deploy_vision_sign.py",
         "setup.sh",
         "//talOS/launcher:log_dump",
         "//talOS/launcher:session_report",
@@ -1527,6 +1552,7 @@ py_test(
     data = [
         "deploy.sh",
         "deploy_helper.py",
+        "deploy_vision_sign.py",
         "remote_agent.py",
     ],
     legacy_create_init = False,
@@ -1555,6 +1581,7 @@ py_test(
         "clang18.sh",
         "deploy.sh",
         "deploy_helper.py",
+        "deploy_vision_sign.py",
         "remote_agent.py",
         "robot.py",
         "setup.sh",
@@ -1644,6 +1671,7 @@ py_test(
         "clang18.sh",
         "deploy.sh",
         "deploy_helper.py",
+        "deploy_vision_sign.py",
         "remote_agent.py",
         "robot.py",
         "setup.sh",

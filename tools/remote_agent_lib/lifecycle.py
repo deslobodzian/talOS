@@ -104,6 +104,7 @@ def _check_gate_allowed(prefix: str, port: int, hint_bundle: str,
 
 LAUNCH_AGENT_LABEL = "org.talos.robot"
 STANDALONE_VISION_AGENT_LABEL = "com.frc.vision"
+VISION_BUNDLE_IDENTIFIER = "com.frc.vision.server"
 LAUNCH_AGENT_BOOTOUT_POLL_COUNT = 150
 LAUNCH_AGENT_BOOTOUT_POLL_INTERVAL_S = 0.1
 LAUNCH_AGENT_TEARDOWN_GRACE_S = 0.25
@@ -196,6 +197,8 @@ def _enable_macos_user_agent(prefix: str, user: str) -> Tuple[bool, str]:
         '<plist version="1.0">\n'
         "<dict>\n"
         f"  <key>Label</key><string>{LAUNCH_AGENT_LABEL}</string>\n"
+        "  <key>AssociatedBundleIdentifiers</key>\n"
+        f"  <array><string>{VISION_BUNDLE_IDENTIFIER}</string></array>\n"
         "  <key>ProgramArguments</key>\n"
         f"  <array><string>{_xml_escape(run_sh)}</string><string>--serve-refusal</string></array>\n"
         "  <key>EnvironmentVariables</key>\n"
@@ -285,6 +288,30 @@ def verb_gate_and_restart(req: Dict[str, Any]) -> Dict[str, Any]:
                         "action_taken": "restart_failed",
                         "error": handover_err,
                     }
+                plist_path = os.path.join(
+                    agent_home, "Library", "LaunchAgents", f"{LAUNCH_AGENT_LABEL}.plist"
+                )
+                needs_plist_refresh = False
+                if req_user and os.path.isfile(plist_path) and not os.path.islink(plist_path):
+                    try:
+                        with open(plist_path, encoding="utf-8", errors="replace") as fh:
+                            plist_text = fh.read()
+                        needs_plist_refresh = (
+                            "AssociatedBundleIdentifiers" not in plist_text
+                            or VISION_BUNDLE_IDENTIFIER not in plist_text
+                        )
+                    except OSError:
+                        needs_plist_refresh = False
+                if needs_plist_refresh:
+                    ok, msg = _enable_macos_user_agent(prefix, common.validate_user(req_user))
+                    if not ok:
+                        return {
+                            "ok": False,
+                            "gate": gate,
+                            "action_taken": "restart_failed",
+                            "error": msg,
+                        }
+                    return {"ok": True, "gate": gate, "action_taken": "restarted", "output": msg}
                 common.run_cmd(["launchctl", "enable", f"{domain}/{LAUNCH_AGENT_LABEL}"])
                 p = common.run_cmd(["launchctl", "kickstart", "-k", f"{domain}/{LAUNCH_AGENT_LABEL}"])
             elif user_agent and domain == "system":
