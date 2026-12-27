@@ -79,12 +79,18 @@ class DeployVisionSignTest(unittest.TestCase):
             fh.write("\n".join(manifest_lines) + "\n")
         return bundle, _sha256_bytes(other_bytes)
 
-    def _make_keychain(self, home: str) -> str:
+    def _make_keychain(self, home: str, *, password: str = "") -> str:
         kc_dir = os.path.join(home, "Library", "Keychains")
         os.makedirs(kc_dir, exist_ok=True)
         kc_path = os.path.join(kc_dir, "frc-vision-signing.keychain-db")
         with open(kc_path, "wb") as fh:
             fh.write(b"fake-keychain")
+        if password:
+            pw_dir = os.path.join(home, ".config", "frc-vision")
+            os.makedirs(pw_dir, exist_ok=True)
+            pw_path = os.path.join(pw_dir, "signing-keychain.pass")
+            with open(pw_path, "w", encoding="utf-8") as fh:
+                fh.write(password + "\n")
         return kc_path
 
     # REQ-OPS-56
@@ -113,9 +119,13 @@ class DeployVisionSignTest(unittest.TestCase):
     # REQ-OPS-56
     def test_signs_theia_with_camera_entitlement_and_updates_manifest_sha256(self):
         bundle, other_sha = self._make_bundle(with_theia=True)
+        # Bazel stages bin/ read-only (0555); codesign writes sibling .cstemp files there.
+        os.chmod(os.path.join(bundle, "bin"), 0o555)
         home = os.path.join(self.tmp, "mac_home")
-        kc_path = self._make_keychain(home)
+        secret_pw = "deadbeef01234567"
+        kc_path = self._make_keychain(home, password=secret_pw)
         log_path = os.path.join(self.tmp, "cmds.log")
+        stdin_capture = os.path.join(self.tmp, "security_stdin.log")
         ent_capture = os.path.join(self.tmp, "captured_entitlements.plist")
         sha1 = "A" * 40
 
@@ -123,11 +133,12 @@ class DeployVisionSignTest(unittest.TestCase):
             fb.add(
                 "security",
                 f"""printf 'security %s\\n' "$*" >> {shlex.quote(log_path)}
-if [ "$1" = "unlock-keychain" ]; then
+if [ "$1" = "-i" ]; then
+  cat > {shlex.quote(stdin_capture)}
   exit 0
 fi
 if [ "$1" = "find-identity" ]; then
-  printf '  1) {sha1} "FRC Vision Signing"\\n     1 valid identities found\\n'
+  printf '  1) {sha1} "FRC Vision Local Signer"\\n     1 valid identities found\\n'
   exit 0
 fi
 exit 1
@@ -145,13 +156,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 cp "$ent" {shlex.quote(ent_capture)}
-printf '# signed-by-test\\n' >> "$target"
+cp "$target" "$target.cstemp"
+printf '# signed-by-test\\n' >> "$target.cstemp"
+mv -f "$target.cstemp" "$target"
 exit 0
 """,
             )
             env = fb.env()
             env["TALOS_HOME_OVERRIDE"] = home
             env.pop("TALOS_VISION_KEYCHAIN", None)
+            env.pop("TALOS_VISION_KEYCHAIN_PASSWORD", None)
+            env.pop("TALOS_VISION_KEYCHAIN_PASS_FILE", None)
             env.pop("TALOS_VISION_SIGN_IDENTITY", None)
             with mock.patch.dict(os.environ, env, clear=True):
                 rc = deploy_vision_sign.sign_vision_binary(bundle, platform_name="darwin")
@@ -159,8 +174,13 @@ exit 0
         self.assertEqual(rc, 0)
         with open(log_path, encoding="utf-8") as fh:
             cmds = fh.read()
-        self.assertIn(f"security unlock-keychain -p  {kc_path}", cmds)
+        with open(stdin_capture, encoding="utf-8") as fh:
+            sec_stdin = fh.read()
+        self.assertIn("security -i", cmds)
+        self.assertNotIn(secret_pw, cmds)
+        self.assertEqual(sec_stdin, f'unlock-keychain -p "{secret_pw}" "{kc_path}"\n')
         self.assertIn(f"security find-identity -v -p codesigning {kc_path}", cmds)
+        self.assertIn("--options runtime", cmds)
         self.assertIn("--identifier com.frc.vision.server", cmds)
         self.assertIn(f"--sign {sha1}", cmds)
         self.assertIn(f"--keychain {kc_path}", cmds)
@@ -204,7 +224,7 @@ exit 0
             fb.add("uname", "echo Darwin\n")
             fb.add(
                 "security",
-                f"""if [ "$1" = "unlock-keychain" ]; then exit 0; fi
+                f"""if [ "$1" = "-i" ]; then cat >/dev/null; exit 0; fi
 if [ "$1" = "find-identity" ]; then
   printf '  1) {sha1} "com.frc.vision.server"\\n'
   exit 0
@@ -254,6 +274,20 @@ exit 0
                 self.assertEqual(
                     deploy_vision_sign.sign_vision_binary(bundle2, platform_name="darwin"), 1
                 )
+
+        # Symlink passphrase file must fail closed.
+        home_sym = os.path.join(self.tmp, "sym_pw_home")
+        self._make_keychain(home_sym)
+        pw_dir = os.path.join(home_sym, ".config", "frc-vision")
+        os.makedirs(pw_dir, exist_ok=True)
+        os.symlink("/etc/hosts", os.path.join(pw_dir, "signing-keychain.pass"))
+        with mock.patch.dict(os.environ, {"TALOS_HOME_OVERRIDE": home_sym}, clear=False):
+            os.environ.pop("TALOS_VISION_KEYCHAIN", None)
+            os.environ.pop("TALOS_VISION_KEYCHAIN_PASSWORD", None)
+            os.environ.pop("TALOS_VISION_KEYCHAIN_PASS_FILE", None)
+            self.assertEqual(
+                deploy_vision_sign.sign_vision_binary(bundle2, platform_name="darwin"), 1
+            )
 
 
 if __name__ == "__main__":

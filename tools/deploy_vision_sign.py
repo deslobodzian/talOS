@@ -28,6 +28,9 @@ VISION_BUNDLE_IDENTIFIER = "com.frc.vision.server"
 VISION_KEYCHAIN_RELPATH = os.path.join(
     "Library", "Keychains", "frc-vision-signing.keychain-db"
 )
+VISION_KEYCHAIN_PASS_RELPATH = os.path.join(
+    ".config", "frc-vision", "signing-keychain.pass"
+)
 VISION_SIGN_TIMEOUT_S = 30.0
 SHA256_CHUNK_BYTES = 65536
 SHA_DISPLAY_LEN = 16
@@ -55,6 +58,35 @@ def _sha256_file(path: str) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _security_quote(value: str) -> str:
+    """Quote an argument for macOS `security -i` stdin (rejects control chars)."""
+    if "\n" in value or "\r" in value or "\x00" in value:
+        raise ValueError("control character in security -i argument")
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _read_keychain_password(home: str) -> Tuple[Optional[str], str]:
+    """Resolve the vision signing keychain passphrase from env or ~/.config/frc-vision."""
+    if "TALOS_VISION_KEYCHAIN_PASSWORD" in os.environ:
+        return None, os.environ["TALOS_VISION_KEYCHAIN_PASSWORD"]
+    override_pw = os.environ.get("TALOS_VISION_KEYCHAIN_PASS_FILE", "").strip()
+    pass_path = override_pw or os.path.join(home, VISION_KEYCHAIN_PASS_RELPATH)
+    if os.path.islink(pass_path):
+        return f"refusing symlink passphrase file {pass_path}", ""
+    if not os.path.lexists(pass_path):
+        return None, ""
+    if not os.path.isfile(pass_path):
+        return f"passphrase path is not a regular file: {pass_path}", ""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(pass_path, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            return None, handle.read().strip()
+    except OSError as exc:
+        return f"failed reading passphrase file {pass_path}: {exc}", ""
 
 
 def select_signing_identity(find_output: str) -> str:
@@ -166,10 +198,21 @@ def sign_vision_binary(
         )
         return 0
 
-    password = os.environ.get("TALOS_VISION_KEYCHAIN_PASSWORD", "")
+    pw_err, password = _read_keychain_password(home)
+    if pw_err:
+        print(f"deploy: error: {pw_err}", file=sys.stderr)
+        return 1
+    try:
+        unlock_cmd = (
+            f"unlock-keychain -p {_security_quote(password)} "
+            f"{_security_quote(keychain_path)}\n"
+        )
+    except ValueError as exc:
+        print(f"deploy: error: invalid keychain unlock input: {exc}", file=sys.stderr)
+        return 1
     ul = subprocess.run(
-        ["security", "unlock-keychain", "-p", password, keychain_path],
-        stdin=subprocess.DEVNULL,
+        ["security", "-i"],
+        input=unlock_cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -177,6 +220,8 @@ def sign_vision_binary(
     )
     if ul.returncode != 0:
         detail = (ul.stderr or ul.stdout).strip() or f"exit {ul.returncode}"
+        if password:
+            detail = detail.replace(password, "<redacted>")
         print(
             f"deploy: error: failed to unlock {keychain_path}: {detail}",
             file=sys.stderr,
@@ -202,6 +247,10 @@ def sign_vision_binary(
             )
             return 1
 
+    # codesign creates a sibling temporary file alongside the target binary,
+    # so both bin/ (often 0555 from Bazel) and bin/theia must be user-writable.
+    theia_dir = os.path.dirname(theia_path)
+    os.chmod(theia_dir, os.stat(theia_dir).st_mode | stat.S_IWUSR)
     os.chmod(theia_path, os.stat(theia_path).st_mode | stat.S_IWUSR)
     fd, ent_path = tempfile.mkstemp(prefix="talos-vision-ent-", suffix=".plist")
     try:
@@ -211,6 +260,8 @@ def sign_vision_binary(
             [
                 "codesign",
                 "--force",
+                "--options",
+                "runtime",
                 "--sign",
                 identity,
                 "--keychain",
