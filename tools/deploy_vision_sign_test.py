@@ -45,6 +45,11 @@ class DeployVisionSignTest(unittest.TestCase):
             fh.write("#!/bin/sh\nexit 0\n")
         os.chmod(run_sh, 0o755)
 
+        launcher_bin = os.path.join(bundle, "launcher")
+        with open(launcher_bin, "wb") as fh:
+            fh.write(b"#!/bin/sh\nexit 0\n")
+        os.chmod(launcher_bin, 0o555)
+
         other_bin = os.path.join(bundle, "bin", "other")
         other_bytes = b"#!/bin/sh\nexit 0\n"
         with open(other_bin, "wb") as fh:
@@ -196,6 +201,10 @@ exit 0
             manifest_text = fh.read()
         self.assertIn(f'binary_sha256 = "{signed_sha}"', manifest_text)
         self.assertIn(f'binary_sha256 = "{other_sha}"', manifest_text)
+        # macOS TCC attributes child camera access to the top-level LaunchAgent
+        # responsible process (`launcher`), so `launcher` must also be signed.
+        with open(os.path.join(bundle, "launcher"), "rb") as fh:
+            self.assertIn(b"# signed-by-test", fh.read())
 
     # REQ-OPS-56
     def test_deploy_sh_install_signs_theia_before_graph_check_and_seal(self):

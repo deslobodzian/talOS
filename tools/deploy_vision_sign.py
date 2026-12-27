@@ -24,6 +24,7 @@ import uuid
 from typing import List, Optional, Sequence, Tuple
 
 VISION_BINARY_RELPATH = os.path.join("bin", "theia")
+LAUNCHER_BINARY_RELPATH = "launcher"
 VISION_BUNDLE_IDENTIFIER = "com.frc.vision.server"
 VISION_KEYCHAIN_RELPATH = os.path.join(
     "Library", "Keychains", "frc-vision-signing.keychain-db"
@@ -247,45 +248,61 @@ def sign_vision_binary(
             )
             return 1
 
-    # codesign creates a sibling temporary file alongside the target binary,
-    # so both bin/ (often 0555 from Bazel) and bin/theia must be user-writable.
-    theia_dir = os.path.dirname(theia_path)
-    os.chmod(theia_dir, os.stat(theia_dir).st_mode | stat.S_IWUSR)
-    os.chmod(theia_path, os.stat(theia_path).st_mode | stat.S_IWUSR)
+    # macOS TCC attributes child camera access to the top-level LaunchAgent
+    # responsible process (`launcher`), so sign both `bin/theia` and `launcher`
+    # (when present) with the same stable `com.frc.vision.server` identity and
+    # camera entitlement. codesign creates a sibling temporary file alongside
+    # each target, so both the parent dir (often 0555 from Bazel) and target
+    # must be user-writable.
+    targets: List[str] = [theia_path]
+    launcher_path = os.path.join(bundle, LAUNCHER_BINARY_RELPATH)
+    if os.path.lexists(launcher_path):
+        if os.path.islink(launcher_path) or not os.path.isfile(launcher_path):
+            print(
+                f"deploy: error: refusing symlink or non-file {launcher_path}",
+                file=sys.stderr,
+            )
+            return 1
+        targets.append(launcher_path)
+
     fd, ent_path = tempfile.mkstemp(prefix="talos-vision-ent-", suffix=".plist")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(VISION_ENTITLEMENTS_PLIST)
-        cs = subprocess.run(
-            [
-                "codesign",
-                "--force",
-                "--options",
-                "runtime",
-                "--sign",
-                identity,
-                "--keychain",
-                keychain_path,
-                "--identifier",
-                VISION_BUNDLE_IDENTIFIER,
-                "--entitlements",
-                ent_path,
-                "--timestamp=none",
-                theia_path,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=VISION_SIGN_TIMEOUT_S,
-        )
-        if cs.returncode != 0:
-            detail = (cs.stderr or cs.stdout).strip() or f"exit {cs.returncode}"
-            print(
-                f"deploy: error: codesign failed for {theia_path}: {detail}",
-                file=sys.stderr,
+        for target_path in targets:
+            target_dir = os.path.dirname(target_path)
+            os.chmod(target_dir, os.stat(target_dir).st_mode | stat.S_IWUSR)
+            os.chmod(target_path, os.stat(target_path).st_mode | stat.S_IWUSR)
+            cs = subprocess.run(
+                [
+                    "codesign",
+                    "--force",
+                    "--options",
+                    "runtime",
+                    "--sign",
+                    identity,
+                    "--keychain",
+                    keychain_path,
+                    "--identifier",
+                    VISION_BUNDLE_IDENTIFIER,
+                    "--entitlements",
+                    ent_path,
+                    "--timestamp=none",
+                    target_path,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=VISION_SIGN_TIMEOUT_S,
             )
-            return 1
+            if cs.returncode != 0:
+                detail = (cs.stderr or cs.stdout).strip() or f"exit {cs.returncode}"
+                print(
+                    f"deploy: error: codesign failed for {target_path}: {detail}",
+                    file=sys.stderr,
+                )
+                return 1
     finally:
         if os.path.lexists(ent_path):
             os.unlink(ent_path)
