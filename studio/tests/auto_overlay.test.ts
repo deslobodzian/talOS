@@ -28,6 +28,7 @@ import {
   resolveAutoField,
   wrapAngleRad,
 } from '../src/data/auto_overlay';
+import {registerSimDisableHandler} from '../src/data/sim_ds';
 
 function makeGate(overrides: Record<string, unknown> = {}) {
   return {
@@ -472,6 +473,75 @@ test('AutoOverlayStore stageAtStartPose disables an enabled robot before resetti
   posts.length = 0;
   assert.equal(await store.stageAtStartPose(routine, 'Red'), false);
   assert.equal(posts.length, 1);
+});
+
+// REQ-DEV-05, REQ-SAFE-35: 409 "robot e-stopped" fails fast without spinning
+// the 2 s retry loop, disable failures surface immediately, and stagingBusy
+// always clears via try/finally even if a disable handler throws.
+test('AutoOverlayStore stageAtStartPose fast-fails on 409 robot e-stopped, surfaces disable failure, and clears stagingBusy on throw', async () => {
+  let resetPosts = 0;
+  let sleepCalls = 0;
+  let simDsStatus = 200;
+  let resetError = 'robot e-stopped';
+
+  const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const post = init?.method === 'POST';
+    if (url.endsWith('/api/sim/ds')) {
+      if (post) {
+        return jsonResponse(
+            simDsStatus === 200 ? {ok: true, sequence: 2, port: 40000} :
+                                  {ok: false, error: 'sim_gateway virtual DS port not ready'},
+            simDsStatus);
+      }
+      return jsonResponse({
+        simulation: true,
+        sim_ds_enabled: true,
+        port_ready: true,
+        reset_pose_available: true,
+        last_sequence: 1,
+        last_sent_age_ms: 10
+      });
+    }
+    if (url.endsWith('/api/sim/reset_pose')) {
+      resetPosts++;
+      return jsonResponse({ok: false, error: resetError}, 409);
+    }
+    return jsonResponse(makeEnrichedPayload({phase: 'IDLE'}));
+  };
+
+  const store = new AutoOverlayStore(
+      'http://127.0.0.1:5800', fakeFetch, 500, async () => { sleepCalls++; });
+  await store.refresh();
+  const routine = activeRoutineFromOverlay(store.getSnapshot()) as EnrichedAutoRoutine;
+
+  // 1. 409 "robot e-stopped" does NOT sleep or retry.
+  assert.equal(await store.stageAtStartPose(routine, 'Blue', null, true), false);
+  assert.equal(resetPosts, 1);
+  assert.equal(sleepCalls, 0);
+  assert.equal(store.getSnapshot().stagingBusy, false);
+  assert.match(store.getSnapshot().feedbackError, /robot e-stopped/);
+
+  // 2. Disable failure surfaces immediately without calling /api/sim/reset_pose.
+  resetPosts = 0;
+  sleepCalls = 0;
+  simDsStatus = 503;
+  assert.equal(await store.stageAtStartPose(routine, 'Blue', null, true), false);
+  assert.equal(resetPosts, 0);
+  assert.equal(sleepCalls, 0);
+  assert.equal(store.getSnapshot().stagingBusy, false);
+  assert.match(store.getSnapshot().feedbackError, /port not ready/);
+
+  // 3. Thrown exception from a registered disable handler clears stagingBusy cleanly.
+  const unregThrow = registerSimDisableHandler(async () => {
+    throw new Error('boom');
+  });
+  try {
+    await assert.rejects(
+        () => store.stageAtStartPose(routine, 'Blue', null, true), /boom/);
+    assert.equal(store.getSnapshot().stagingBusy, false);
+  } finally {
+    unregThrow();
+  }
 });
 
 // REQ-DEV-05, REQ-SAFE-35, REQ-SAFE-49: even when the cached poll still shows

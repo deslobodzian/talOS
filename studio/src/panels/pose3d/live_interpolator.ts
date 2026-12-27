@@ -439,7 +439,8 @@ export class SwerveSmoothState {
       stale: boolean,
       nowSec: number,
       smooth: boolean,
-      absentGraceSec = SWERVE_ABSENT_GRACE_SEC): boolean {
+      absentGraceSec = SWERVE_ABSENT_GRACE_SEC,
+      showForces = true): boolean {
     if (!wheels.available) {
       if (smooth && this.initialized && Number.isFinite(nowSec) && absentGraceSec > 0) {
         if (this.absentSinceSec === null) this.absentSinceSec = nowSec;
@@ -497,7 +498,7 @@ export class SwerveSmoothState {
       this.elapsedSec = 0;
       this.cadence.reset();
       if (root) {
-        updateSwerveModulesGroup(root, wheels, this.spins, stale, true);
+        updateSwerveModulesGroup(root, wheels, this.spins, stale, showForces);
       }
       return false;
     }
@@ -520,7 +521,7 @@ export class SwerveSmoothState {
       this.elapsedSec = 0;
       this.durationSec = duration;
       if (root) {
-        updateSwerveModulesGroup(root, wheels, this.spins, stale, true, this.currentSteer);
+        updateSwerveModulesGroup(root, wheels, this.spins, stale, showForces, this.currentSteer);
       }
       return this.hasActiveSpin();
     }
@@ -545,7 +546,7 @@ export class SwerveSmoothState {
     if (root) {
       // Update slip colors, opacity, and load bars immediately while preserving
       // smoothly interpolated steer & wheel spin angles.
-      updateSwerveModulesGroup(root, wheels, this.spins, stale, true, this.currentSteer);
+      updateSwerveModulesGroup(root, wheels, this.spins, stale, showForces, this.currentSteer);
     }
     return this.isActive();
   }

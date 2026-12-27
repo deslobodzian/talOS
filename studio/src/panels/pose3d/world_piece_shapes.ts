@@ -131,6 +131,18 @@ export class TrackedPieceShapes {
     return dirty;
   }
 
+  clear(): boolean {
+    let dirty = false;
+    for (const shape of Object.values(PieceShape)) {
+      const mesh = this.meshes[shape];
+      if (mesh.count === 0 && !mesh.visible) continue;
+      mesh.count = 0;
+      mesh.visible = false;
+      dirty = true;
+    }
+    return dirty;
+  }
+
   private write(
       attribute: THREE.InstancedBufferAttribute, at: number, values: Float32Array): boolean {
     const offset = at * values.length;

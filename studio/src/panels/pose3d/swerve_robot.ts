@@ -428,7 +428,7 @@ export function updateSwerveModulesGroup(
       h.steerPivot.rotation.z =
           steersOverride && i < steersOverride.length ? steersOverride[i] : sample.steer_rad;
       h.wheelSpinGroup.rotation.y = i < spins.length ? spins[i] : 0;
-      h.tireMat.color.set(wheelSlipColor(sample.severity));
+      h.tireMat.color.set(wheelSlipColor(showForces ? sample.severity : 'neutral'));
       h.tireMat.opacity = opacity;
       h.spokeMat.opacity = opacity;
       const barH = showForces ? normalForceHeightM(sample.normal_force_n) : 0;

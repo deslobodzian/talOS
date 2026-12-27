@@ -27,6 +27,7 @@ import {
   SIM_DS_POV_NEUTRAL,
   SIM_DS_STATUS_POLL_MS,
   type SimDsAlliance,
+  type SimDsFetchFn,
   type SimDsMode,
   type SimDsRequestPayload,
   type SimDsStation,
@@ -128,7 +129,7 @@ export function createSimDsFlushQueue<T>(
 export async function postSimDsPayload(
     bridgeHttpUrl: string,
     payload: SimDsRequestPayload,
-    fetchFn: typeof fetch = globalThis.fetch): Promise<SimDsDispatchResult> {
+    fetchFn: SimDsFetchFn = globalThis.fetch): Promise<SimDsDispatchResult> {
   const res = await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {
     jsonBody: payload,
     fetchFn
@@ -171,6 +172,17 @@ export interface ControlState {
   station: SimDsStation;
   keyboardEnabled: boolean;
   axisProfile: GamepadAxisProfile;
+}
+
+// Preserves the selected mode (`teleop`/`autonomous`/`test`) so the Enable
+// button stays clickable after Reset Sim disables the robot.
+export function applySimDsDisableControlState(prev: ControlState): ControlState {
+  return {
+    ...prev,
+    controlling: true,
+    enabled: false,
+    keyboardEnabled: false
+  };
 }
 
 export interface SimDsKeyHandlers {
@@ -219,6 +231,7 @@ export interface SimDsKeyDownParams {
   getState: () => ControlState;
   setState: (next: ControlState) => void;
   resetKeyboardInput: () => void;
+  releasePads?: () => void;
   pressedKeys: Set<string>;
   sendPayload: (
       nextState: ControlState,
@@ -231,6 +244,7 @@ export function createSimDsKeyDownHandler({
   getState,
   setState,
   resetKeyboardInput,
+  releasePads,
   pressedKeys,
   sendPayload,
   sampleInput,
@@ -245,6 +259,7 @@ export function createSimDsKeyDownHandler({
       e.preventDefault();
       e.stopPropagation();
       resetKeyboardInput();
+      releasePads?.();
       const next: ControlState = {
         ...state,
         controlling: true,
@@ -385,9 +400,10 @@ function SimDsPanel() {
   type DispatchRequest = {
     nextState: ControlState;
     extra?: {clearEstop?: boolean; release?: boolean; force?: boolean; zero?: boolean};
+    onResult?: (result: SimDsDispatchResult) => void;
   };
 
-  const executePayload = useCallback(async ({nextState, extra}: DispatchRequest) => {
+  const executePayload = useCallback(async ({nextState, extra, onResult}: DispatchRequest) => {
     if (!bridgeHttpUrl || !simDsEnabledRef.current) return;
     const input = sampleInput(nextState, {zero: extra?.zero});
     setGamepadName(prev => prev === input.gamepadName ? prev : input.gamepadName);
@@ -415,6 +431,7 @@ function SimDsPanel() {
     });
 
     const result = await postSimDsPayload(bridgeHttpUrl, payload);
+    onResult?.(result);
     if (!mountedRef.current) return;
     if (result.ok) {
       setOffline(false);
@@ -560,6 +577,7 @@ function SimDsPanel() {
         setControl(next);
       },
       resetKeyboardInput,
+      releasePads,
       pressedKeys: pressedKeysRef.current,
       sendPayload,
       sampleInput,
@@ -621,17 +639,38 @@ function SimDsPanel() {
     void sendPayload(next, {...extra, force: true});
   };
 
-  // "Reset Sim" in the Auto panel stops the robot first.
+  // "Reset Sim" in the Auto panel stops the robot first while keeping the
+  // selected mode so Enable remains clickable afterwards.
   useEffect(() => {
-    if (!simDsEnabled) return;
+    if (!simDsEnabled || !bridgeHttpUrl) return;
     return registerSimDisableHandler(async () => {
-      const next: ControlState =
-          {...controlRef.current, controlling: true, mode: 'disabled', enabled: false};
+      resetKeyboardInput();
+      releasePads();
+      const next = applySimDsDisableControlState(controlRef.current);
       controlRef.current = next;
       setControl(next);
-      await sendPayload(next, {force: true});
+      let dispatchResult: SimDsDispatchResult|null = null;
+      await flushQueueRef.current?.send(
+          {
+            nextState: next,
+            extra: {force: true, zero: true},
+            onResult: res => {
+              dispatchResult = res;
+            }
+          },
+          {force: true});
+      if (dispatchResult !== null && !(dispatchResult as SimDsDispatchResult).ok) {
+        const failed = dispatchResult as Exclude<SimDsDispatchResult, {ok: true}>;
+        return {
+          ok: false,
+          error: failed.error,
+          networkError: failed.status === 0,
+          status: failed.status
+        };
+      }
+      return {ok: true};
     });
-  }, [simDsEnabled, sendPayload]);
+  }, [simDsEnabled, bridgeHttpUrl, resetKeyboardInput, releasePads]);
 
   const handleSelectMode = (mode: SimDsMode) => {
     updateAndSend(prev => ({
@@ -653,6 +692,7 @@ function SimDsPanel() {
 
   const handleEStop = () => {
     resetKeyboardInput();
+    releasePads();
     updateAndSend(
         prev => ({
           ...prev,

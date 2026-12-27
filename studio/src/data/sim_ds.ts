@@ -6,7 +6,8 @@ import {
   DEFAULT_BRIDGE_FIELD_GLB_PATH,
   DEFAULT_BRIDGE_ROBOT_GLB_PATH,
   isRecord,
-  parseGlbCapabilityPath
+  parseGlbCapabilityPath,
+  parseWriteErrorPayload
 } from './disabled_writes';
 import {fetchJsonResult} from './http';
 import type {DriverStationMode} from './types';
@@ -452,14 +453,21 @@ export function describeRequestedVsActual(
 // --- Disabling the simulated robot from another panel -----------------------
 
 // The Sim DS panel resends its own mode at 60 Hz, so a disable sent past it
-// would be overruled at once: while mounted, it does the disabling itself.
-type SimDisableHandler = () => Promise<void>;
-let simDisableHandler: SimDisableHandler|null = null;
+// would be overruled at once: while mounted, each panel disables itself.
+export type SimDsFetchFn = (url: string, init?: RequestInit) => Promise<Response>;
+
+export type SimDisableResult =
+    {ok: true}|
+    {ok: false; error: string; networkError?: boolean; status?: number};
+
+export type SimDisableHandler = () => Promise<SimDisableResult|void>;
+
+const simDisableHandlers = new Set<SimDisableHandler>();
 
 export function registerSimDisableHandler(handler: SimDisableHandler): () => void {
-  simDisableHandler = handler;
+  simDisableHandlers.add(handler);
   return () => {
-    if (simDisableHandler === handler) simDisableHandler = null;
+    simDisableHandlers.delete(handler);
   };
 }
 
@@ -467,13 +475,35 @@ export function registerSimDisableHandler(handler: SimDisableHandler): () => voi
 export async function requestSimDisable(
     bridgeHttpUrl: string,
     alliance: SimDsAlliance,
-    fetchFn: typeof fetch = globalThis.fetch): Promise<void> {
-  if (simDisableHandler) {
-    await simDisableHandler();
-    return;
+    fetchFn: SimDsFetchFn = globalThis.fetch): Promise<SimDisableResult> {
+  if (simDisableHandlers.size > 0) {
+    let firstFailure: SimDisableResult|null = null;
+    for (const handler of [...simDisableHandlers]) {
+      const res = await handler();
+      if (res && !res.ok && firstFailure === null) {
+        firstFailure = res;
+      }
+    }
+    return firstFailure ?? {ok: true};
   }
-  await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {
+  const res = await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {
     jsonBody: buildSimDsPayload({mode: 'disabled', enabled: false, alliance, station: 1}),
     fetchFn
   });
+  if (res.ok) return {ok: true};
+  if (res.networkError) {
+    return {
+      ok: false,
+      networkError: true,
+      status: 0,
+      error: 'Cannot reach bridge to disable simulated robot'
+    };
+  }
+  const {error: errText} = parseWriteErrorPayload(res.body);
+  return {
+    ok: false,
+    networkError: false,
+    status: res.status,
+    error: errText || `Failed to disable simulated robot (HTTP ${res.status})`
+  };
 }

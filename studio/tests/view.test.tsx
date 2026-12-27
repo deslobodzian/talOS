@@ -711,7 +711,8 @@ test('Pose3dHud renders — on non-finite pose, slip, and normal-force telemetry
   });
   const html = renderToStaticMarkup(
       <StudioProvider studio={studio}>
-        <Pose3dHud simScene={EMPTY_SIM_SCENE_STATE} dictionary={[]}
+        <Pose3dHud robotOnly={false} robotModelMissing={false}
+                   simScene={EMPTY_SIM_SCENE_STATE} dictionary={[]}
                    poseTopic={undefined} mechanismRig={null}
                    mechanismsEnabled={false} connection="live"
                    reloadSimScene={() => {}}/>

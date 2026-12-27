@@ -816,6 +816,8 @@ export class WorldObjectsPool {
               PIECE_TENTATIVE_OPACITY, 1)) {
         dirty = true;
       }
+      if (this.confirmedShapes.clear()) dirty = true;
+      if (this.tentativeShapes.clear()) dirty = true;
       if (this.pruneRetired(EMPTY_ID_SET)) dirty = true;
       return dirty;
     }
@@ -910,6 +912,8 @@ export class WorldObjectsPool {
     this.pruneRetired(EMPTY_ID_SET);
     this.group.remove(this.confirmedPiecesMesh);
     this.group.remove(this.tentativePiecesMesh);
+    this.group.remove(this.confirmedShapes.group);
+    this.group.remove(this.tentativeShapes.group);
     this.confirmedPiecesMesh.dispose();
     this.tentativePiecesMesh.dispose();
     this.confirmedShapes.dispose();

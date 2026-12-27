@@ -381,6 +381,20 @@ export type CameraRigHandle = {
   chaseUpdate(pose: Pose|null, snap?: boolean): void;
 };
 
+// Key governing when CameraRig snaps back to a preset. In robot-only view
+// (`robotPreset !== null`), field metadata changes (`centre`, `fieldSpanM`)
+// must not reset the user's orbit around the robot.
+export function cameraRigSnapKey(
+    preset: CameraPreset,
+    robotPreset: RobotCameraPreset|null,
+    presetVersion: number,
+    centre: [number, number],
+    fieldSpanM: number): string {
+  return robotPreset !== null ?
+      `robot:${robotPreset}:${presetVersion}` :
+      `field:${preset}:${presetVersion}:${centre[0]}:${centre[1]}:${fieldSpanM}`;
+}
+
 // Orbit navigation with camera preset switching (`Iso`, `Top`, `Chase`).
 // `Chase` snaps immediately on mount/preset switch and smoothly converges via
 // exponential damping inside R3F `useFrame` during live driving.
@@ -457,14 +471,15 @@ export function CameraRig({
     };
   }, [camera, gl, invalidate, rigRef]);
 
-  // Snap to selected preset on mount, preset click, or field-centre change.
+  // Snap to selected preset on mount, preset click, or (in field view) field-centre change.
+  const snapKey = cameraRigSnapKey(preset, robotPreset, presetVersion, centre, fieldSpanM);
   useEffect(() => {
     const controls = controlsRef.current;
     if (!controls) return;
     const robotPose = getRobotPoseRef.current();
     const view = robotPreset ?
         robotCameraView(robotPreset) :
-        cameraPresetView(preset, centre, fieldSpanM, robotPose);
+        cameraPresetView(preset, centreRef.current, fieldSpanRef.current, robotPose);
     controls.minDistance = robotPreset ? ROBOT_MIN_ORBIT_M : FIELD_MIN_ORBIT_M;
     camera.position.set(view.position[0], view.position[1], view.position[2]);
     controls.target.set(view.target[0], view.target[1], view.target[2]);
@@ -483,7 +498,7 @@ export function CameraRig({
     suppressChangeRef.current = false;
     invalidate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preset, robotPreset, presetVersion, centre[0], centre[1], fieldSpanM, camera, invalidate]);
+  }, [snapKey, camera, invalidate]);
 
   useFrame((_state, delta) => {
     if (presetRef.current !== 'chase' || !chaseActiveRef.current ||
@@ -561,6 +576,8 @@ export function Pose3dSceneController({
   const renderedPoseRef = useRef<Pose>({x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0});
   const layersRef = useRef(layers);
   layersRef.current = layers;
+  const robotOnlyRef = useRef(robotOnly);
+  robotOnlyRef.current = robotOnly;
   const mechanismRigRef = useRef(mechanismRig);
   mechanismRigRef.current = mechanismRig;
 
@@ -588,6 +605,7 @@ export function Pose3dSceneController({
     lastWheelsGroup: null as THREE.Group|null,
     lastWheelsStale: false,
     lastWheelsSmooth: false,
+    lastWheelsShowForces: true,
     lastMechChannels: null as Readonly<Record<string, number>>|null,
     lastMechTs: null as string|null,
     lastMechEnabled: true,
@@ -719,39 +737,46 @@ export function Pose3dSceneController({
     }
     cache.robotPoseKey = nextRobotKey;
 
-    // 2. Pose comparison ghost.
-    const nextGhostVisible = layers.ghost && poses.ghost !== null;
-    const nextGhostKind = poses.ghost?.kind ?? null;
-    const nextGhostKey = poses.ghost ?
-        `${poses.ghost.pose.x}:${poses.ghost.pose.y}:${poses.ghost.pose.yaw}:${poses.ghost.kind}` :
-        'none';
+    // 2. Pose comparison ghost (field view only; unmounted in robotOnly mode).
     const ghostGroup = ghostGroupRef.current;
-    if (ghostGroup && ghostGroup.visible !== nextGhostVisible) {
-      ghostGroup.visible = nextGhostVisible;
-      dirty = true;
-    }
-    if (!nextGhostVisible || !poses.ghost) {
-      ghostInterp.reset();
+    if (robotOnly && !ghostGroup) {
+      if (ghostInterp.isActive()) ghostInterp.reset();
+      cache.lastGhostGroup = null;
+      cache.ghostVisible = false;
+      cache.ghostPoseKey = '';
     } else {
-      const ghostChanged = cache.ghostPoseKey !== nextGhostKey ||
-          smoothTransitionedOff ||
-          (!isLiveSmooth && ghostInterp.isActive());
-      if (ghostChanged) {
-        ghostInterp.setTarget(poses.ghost.pose, nowSec, isLiveSmooth, ghostGroup);
-        dirty = true;
-      } else if (ghostGroup && ghostGroup !== cache.lastGhostGroup) {
-        ghostInterp.flush(ghostGroup);
+      const nextGhostVisible = layers.ghost && poses.ghost !== null;
+      const nextGhostKind = poses.ghost?.kind ?? null;
+      const nextGhostKey = poses.ghost ?
+          `${poses.ghost.pose.x}:${poses.ghost.pose.y}:${poses.ghost.pose.yaw}:${poses.ghost.kind}` :
+          'none';
+      if (ghostGroup && ghostGroup.visible !== nextGhostVisible) {
+        ghostGroup.visible = nextGhostVisible;
         dirty = true;
       }
+      if (!nextGhostVisible || !poses.ghost) {
+        ghostInterp.reset();
+      } else {
+        const ghostChanged = cache.ghostPoseKey !== nextGhostKey ||
+            smoothTransitionedOff ||
+            (!isLiveSmooth && ghostInterp.isActive());
+        if (ghostChanged) {
+          ghostInterp.setTarget(poses.ghost.pose, nowSec, isLiveSmooth, ghostGroup);
+          dirty = true;
+        } else if (ghostGroup && ghostGroup !== cache.lastGhostGroup) {
+          ghostInterp.flush(ghostGroup);
+          dirty = true;
+        }
+      }
+      cache.lastGhostGroup = ghostGroup;
+      if (cache.ghostKind !== nextGhostKind) {
+        cache.ghostKind = nextGhostKind;
+        callbacksRef.current.onGhostKindChange(nextGhostKind);
+        dirty = true;
+      }
+      cache.ghostVisible = nextGhostVisible;
+      cache.ghostPoseKey = nextGhostKey;
     }
-    cache.lastGhostGroup = ghostGroup;
-    if (cache.ghostKind !== nextGhostKind) {
-      cache.ghostKind = nextGhostKind;
-      callbacksRef.current.onGhostKindChange(nextGhostKind);
-      dirty = true;
-    }
-    cache.ghostVisible = nextGhostVisible;
-    cache.ghostPoseKey = nextGhostKey;
 
     // 3. Robot GLB mechanism articulation.
     const channels = snapshot?.channels ?? null;
@@ -773,25 +798,30 @@ export function Pose3dSceneController({
       dirty = true;
     }
 
-    // 4. Swerve modules steer/spin/load.
+    // 4. Swerve modules steer/spin/load. In robotOnly mode, update procedural
+    //    wheels whenever mounted even if Field view's `layers.wheels` toggle
+    //    is off, and suppress load bars / slip color cues (`showForces = !robotOnly`).
     const swerveGroup = swerveGroupRef.current;
-    if (layers.wheels && swerveGroup) {
+    const showForces = !robotOnly;
+    if ((robotOnly || layers.wheels) && swerveGroup) {
       const swerveSmoothActive = isLiveSmooth && !nextRobotStale;
       const wheelChanged = swerveGroup !== cache.lastWheelsGroup ||
           snapshotChanged ||
           timestampNs !== cache.lastSnapshotWheelsTs ||
           nextRobotStale !== cache.lastWheelsStale ||
           cache.wheels.available !== cache.lastWheelsAvailable ||
-          swerveSmoothActive !== cache.lastWheelsSmooth;
+          swerveSmoothActive !== cache.lastWheelsSmooth ||
+          showForces !== cache.lastWheelsShowForces;
       if (wheelChanged) {
         swerveSmooth.applyTelemetry(
             swerveGroup, cache.wheels, timestampNs, nextRobotStale,
-            nowSec, swerveSmoothActive);
+            nowSec, swerveSmoothActive, undefined, showForces);
         cache.lastWheelsGroup = swerveGroup;
         cache.lastSnapshotWheelsTs = timestampNs;
         cache.lastWheelsStale = nextRobotStale;
         cache.lastWheelsAvailable = cache.wheels.available;
         cache.lastWheelsSmooth = swerveSmoothActive;
+        cache.lastWheelsShowForces = showForces;
         dirty = true;
       }
     } else if (swerveSmooth.isActive()) {
@@ -921,7 +951,7 @@ export function Pose3dSceneController({
     }
 
     const swerveGroup = swerveGroupRef.current;
-    if (layersRef.current.wheels && swerveGroup) {
+    if ((robotOnlyRef.current || layersRef.current.wheels) && swerveGroup) {
       if (swerveSmooth.step(delta, swerveGroup)) {
         needsMoreFrames = true;
       }

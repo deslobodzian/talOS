@@ -98,3 +98,42 @@ test('a tracked piece of no simulated type stays a plain ball', () => {
   assert.equal(mesh(pool, 'world-typed-pieces-confirmed-tubes').count, 0);
   pool.dispose();
 });
+
+// REQ-DEV-56: empty-world early return clears confirmed/tentative typed piece
+// meshes and dispose() removes both typed shape groups from the pool root.
+test('WorldObjectsPool clears typed piece shapes on empty world and detaches their groups on dispose', () => {
+  const pool = new WorldObjectsPool();
+  const tentativeBall: WorldObjectEntry = {
+    ...track(2, 2, 3),
+    tracking_state: WORLD_TRACKING_STATE.Tentative
+  };
+  assert.equal(pool.update(worldOf(track(1, 1, 0), tentativeBall), options), true);
+
+  const confirmedTubes = mesh(pool, 'world-typed-pieces-confirmed-tubes');
+  const tentativeBalls = mesh(pool, 'world-typed-pieces-tentative-spheres');
+  assert.equal(confirmedTubes.count, 1);
+  assert.equal(confirmedTubes.visible, true);
+  assert.equal(tentativeBalls.count, 1);
+  assert.equal(tentativeBalls.visible, true);
+
+  // Empty world clears both confirmed and tentative typed meshes.
+  const emptyWorld: WorldStateView = {
+    available: false, owner: null, valid: false, pose_valid: false,
+    sample_time_ns: '2', object_count: 0, objects: []
+  };
+  assert.equal(pool.update(emptyWorld, options), true);
+  assert.equal(pool.group.visible, false);
+  assert.equal(confirmedTubes.count, 0);
+  assert.equal(confirmedTubes.visible, false);
+  assert.equal(tentativeBalls.count, 0);
+  assert.equal(tentativeBalls.visible, false);
+
+  // Repeat empty-world update is a zero-dirty no-op.
+  assert.equal(pool.update(emptyWorld, options), false);
+
+  // dispose() removes confirmedShapes.group and tentativeShapes.group from pool.group.
+  pool.dispose();
+  assert.equal(pool.group.getObjectByName('world-typed-pieces-confirmed'), undefined);
+  assert.equal(pool.group.getObjectByName('world-typed-pieces-tentative'), undefined);
+  assert.equal(pool.group.children.length, 0);
+});
