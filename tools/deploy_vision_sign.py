@@ -25,6 +25,8 @@ from typing import List, Optional, Sequence, Tuple
 
 VISION_BINARY_RELPATH = os.path.join("bin", "theia")
 LAUNCHER_BINARY_RELPATH = "launcher"
+VISION_APP_NAME = "TalosVision.app"
+VISION_APP_EXEC_RELPATH = os.path.join(VISION_APP_NAME, "Contents", "MacOS", "launcher")
 VISION_BUNDLE_IDENTIFIER = "com.frc.vision.server"
 VISION_KEYCHAIN_RELPATH = os.path.join(
     "Library", "Keychains", "frc-vision-signing.keychain-db"
@@ -36,6 +38,34 @@ VISION_SIGN_TIMEOUT_S = 30.0
 SHA256_CHUNK_BYTES = 65536
 SHA_DISPLAY_LEN = 16
 IDENTITY_SHA1_RE = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"([^"]+)"')
+
+VISION_INFO_PLIST = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    '<plist version="1.0">\n'
+    "<dict>\n"
+    "  <key>CFBundleDevelopmentRegion</key>\n"
+    "  <string>en</string>\n"
+    "  <key>CFBundleExecutable</key>\n"
+    "  <string>launcher</string>\n"
+    "  <key>CFBundleIdentifier</key>\n"
+    f"  <string>{VISION_BUNDLE_IDENTIFIER}</string>\n"
+    "  <key>CFBundleInfoDictionaryVersion</key>\n"
+    "  <string>6.0</string>\n"
+    "  <key>CFBundleName</key>\n"
+    "  <string>FRCVisionServer</string>\n"
+    "  <key>CFBundlePackageType</key>\n"
+    "  <string>APPL</string>\n"
+    "  <key>CFBundleShortVersionString</key>\n"
+    "  <string>1.0.0</string>\n"
+    "  <key>CFBundleVersion</key>\n"
+    "  <string>1</string>\n"
+    "  <key>NSCameraUsageDescription</key>\n"
+    "  <string>Vision captures camera frames for AprilTag detection and pose estimation.</string>\n"
+    "</dict>\n"
+    "</plist>\n"
+)
 
 VISION_ENTITLEMENTS_PLIST = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -171,6 +201,48 @@ def update_manifest_binary_sha256(
     return True
 
 
+def _wrap_launcher_in_app_bundle(bundle: str) -> Optional[str]:
+    """Wrap `<bundle>/launcher` in `TalosVision.app` so macOS TCC uses type=0 bundle ID.
+
+    A bare Mach-O executable with no Info.plist is tracked by macOS TCC as
+    `kTCCClientTypeAbsolutePath` (type 1), keyed on its timestamped bundle path
+    so every deploy re-prompts for Camera permission. Placing `launcher` inside
+    a `.app` bundle with `CFBundleIdentifier = com.frc.vision.server` makes TCC
+    attribute the LaunchAgent process tree to the permanent bundle ID (type 0).
+    """
+    launcher_path = os.path.join(bundle, LAUNCHER_BINARY_RELPATH)
+    if not os.path.lexists(launcher_path):
+        return None
+    if os.path.islink(launcher_path) or not os.path.isfile(launcher_path):
+        raise RuntimeError(f"refusing symlink or non-file {launcher_path}")
+
+    os.chmod(bundle, os.stat(bundle).st_mode | stat.S_IWUSR)
+    app_dir = os.path.join(bundle, VISION_APP_NAME)
+    contents_dir = os.path.join(app_dir, "Contents")
+    macos_dir = os.path.join(contents_dir, "MacOS")
+    os.makedirs(macos_dir, exist_ok=True)
+    app_exec = os.path.join(macos_dir, "launcher")
+    os.chmod(launcher_path, os.stat(launcher_path).st_mode | stat.S_IWUSR)
+    os.replace(launcher_path, app_exec)
+    os.symlink(VISION_APP_EXEC_RELPATH, launcher_path)
+    with open(os.path.join(contents_dir, "Info.plist"), "w", encoding="utf-8") as handle:
+        handle.write(VISION_INFO_PLIST)
+
+    run_sh = os.path.join(bundle, "run.sh")
+    if os.path.isfile(run_sh) and not os.path.islink(run_sh):
+        os.chmod(run_sh, os.stat(run_sh).st_mode | stat.S_IWUSR)
+        with open(run_sh, "r", encoding="utf-8") as handle:
+            script = handle.read()
+        updated = script.replace(
+            'exec "./launcher"',
+            f'exec "./{VISION_APP_EXEC_RELPATH}"',
+        )
+        if updated != script:
+            with open(run_sh, "w", encoding="utf-8") as handle:
+                handle.write(updated)
+    return app_dir
+
+
 def sign_vision_binary(
     bundle: str, *, platform_name: Optional[str] = None
 ) -> int:
@@ -248,35 +320,33 @@ def sign_vision_binary(
             )
             return 1
 
-    # macOS TCC attributes child camera access to the top-level LaunchAgent
-    # responsible process (`launcher`), so sign both `bin/theia` and `launcher`
-    # (when present) with the same stable `com.frc.vision.server` identity and
-    # camera entitlement. codesign creates a sibling temporary file alongside
-    # each target, so both the parent dir (often 0555 from Bazel) and target
-    # must be user-writable.
-    targets: List[str] = [theia_path]
-    launcher_path = os.path.join(bundle, LAUNCHER_BINARY_RELPATH)
-    if os.path.lexists(launcher_path):
-        if os.path.islink(launcher_path) or not os.path.isfile(launcher_path):
-            print(
-                f"deploy: error: refusing symlink or non-file {launcher_path}",
-                file=sys.stderr,
-            )
-            return 1
-        targets.append(launcher_path)
+    # Wrap `launcher` in `TalosVision.app` (`CFBundleIdentifier = com.frc.vision.server`)
+    # so macOS TCC tracks the LaunchAgent responsible process by bundle ID (type 0)
+    # rather than its per-deploy timestamped absolute path (type 1), then sign both
+    # `bin/theia` and `TalosVision.app` with the same identity and camera entitlement.
+    try:
+        app_dir = _wrap_launcher_in_app_bundle(bundle)
+    except (OSError, RuntimeError) as exc:
+        print(f"deploy: error: preparing {VISION_APP_NAME}: {exc}", file=sys.stderr)
+        return 1
+
+    sign_jobs: List[Tuple[str, bool]] = [(theia_path, False)]
+    if app_dir is not None:
+        sign_jobs.append((app_dir, True))
 
     fd, ent_path = tempfile.mkstemp(prefix="talos-vision-ent-", suffix=".plist")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(VISION_ENTITLEMENTS_PLIST)
-        for target_path in targets:
+        for target_path, is_app_bundle in sign_jobs:
             target_dir = os.path.dirname(target_path)
             os.chmod(target_dir, os.stat(target_dir).st_mode | stat.S_IWUSR)
             os.chmod(target_path, os.stat(target_path).st_mode | stat.S_IWUSR)
-            cs = subprocess.run(
+            argv = ["codesign", "--force"]
+            if is_app_bundle:
+                argv.append("--deep")
+            argv.extend(
                 [
-                    "codesign",
-                    "--force",
                     "--options",
                     "runtime",
                     "--sign",
@@ -289,7 +359,10 @@ def sign_vision_binary(
                     ent_path,
                     "--timestamp=none",
                     target_path,
-                ],
+                ]
+            )
+            cs = subprocess.run(
+                argv,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

@@ -42,7 +42,7 @@ class DeployVisionSignTest(unittest.TestCase):
         os.makedirs(os.path.join(bundle, "bin"), exist_ok=True)
         run_sh = os.path.join(bundle, "run.sh")
         with open(run_sh, "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\nexit 0\n")
+            fh.write('#!/bin/sh\nexec "./launcher" "$@"\n')
         os.chmod(run_sh, 0o755)
 
         launcher_bin = os.path.join(bundle, "launcher")
@@ -161,9 +161,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 cp "$ent" {shlex.quote(ent_capture)}
-cp "$target" "$target.cstemp"
-printf '# signed-by-test\\n' >> "$target.cstemp"
-mv -f "$target.cstemp" "$target"
+if [ -d "$target" ]; then
+  exec_bin="$target/Contents/MacOS/launcher"
+  cp "$exec_bin" "$exec_bin.cstemp"
+  printf '# signed-by-test\\n' >> "$exec_bin.cstemp"
+  mv -f "$exec_bin.cstemp" "$exec_bin"
+else
+  cp "$target" "$target.cstemp"
+  printf '# signed-by-test\\n' >> "$target.cstemp"
+  mv -f "$target.cstemp" "$target"
+fi
 exit 0
 """,
             )
@@ -201,10 +208,18 @@ exit 0
             manifest_text = fh.read()
         self.assertIn(f'binary_sha256 = "{signed_sha}"', manifest_text)
         self.assertIn(f'binary_sha256 = "{other_sha}"', manifest_text)
-        # macOS TCC attributes child camera access to the top-level LaunchAgent
-        # responsible process (`launcher`), so `launcher` must also be signed.
-        with open(os.path.join(bundle, "launcher"), "rb") as fh:
+        # macOS TCC requires a `.app` Info.plist to track the responsible
+        # process by bundle ID (type 0) instead of per-deploy absolute path.
+        app_exec = os.path.join(bundle, "TalosVision.app", "Contents", "MacOS", "launcher")
+        with open(app_exec, "rb") as fh:
             self.assertIn(b"# signed-by-test", fh.read())
+        with open(os.path.join(bundle, "TalosVision.app", "Contents", "Info.plist"), "rb") as fh:
+            info_pl = plistlib.load(fh)
+        self.assertEqual(info_pl["CFBundleIdentifier"], "com.frc.vision.server")
+        self.assertIn("NSCameraUsageDescription", info_pl)
+        with open(os.path.join(bundle, "run.sh"), encoding="utf-8") as fh:
+            self.assertIn('exec "./TalosVision.app/Contents/MacOS/launcher"', fh.read())
+        self.assertTrue(os.path.islink(os.path.join(bundle, "launcher")))
 
     # REQ-OPS-56
     def test_deploy_sh_install_signs_theia_before_graph_check_and_seal(self):
@@ -245,7 +260,11 @@ exit 1
                 "codesign",
                 """target=""
 for a in "$@"; do target="$a"; done
-printf '# signed-during-install\\n' >> "$target"
+if [ -d "$target" ]; then
+  printf '# signed-during-install\\n' >> "$target/Contents/MacOS/launcher"
+else
+  printf '# signed-during-install\\n' >> "$target"
+fi
 exit 0
 """,
             )
