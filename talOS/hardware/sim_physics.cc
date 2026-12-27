@@ -205,6 +205,7 @@ bool PhysicsSimBackend::Configure(const Config& config) {
   axes_.fill(AxisState{});
   frame_origin_rot_.fill(0.0);
   profiles_.fill(Profile{});
+  restart_reads_ = 0;
   gyro_override_ = false;
   gyro_attitude_override_ = false;
   modules_.clear();
@@ -229,6 +230,7 @@ bool PhysicsSimBackend::Configure(const Config& config) {
   if (plant_ == nullptr) previous_time_.reset();
   owned_.fill(false);
   bound_world_inputs_.clear();
+  bound_world_ranges_.clear();
   digital_inputs_.clear();
   digital_outputs_.clear();
   analog_inputs_.clear();
@@ -429,6 +431,7 @@ void PhysicsSimBackend::RestartController() {
   axes_.fill(AxisState{});
   frame_origin_rot_.fill(0.0);
   profiles_.fill(Profile{});
+  restart_reads_ = 0;
   gyro_override_ = false;
   gyro_attitude_override_ = false;
   commands_.fill(MotorRequest{});
@@ -474,10 +477,22 @@ void PhysicsSimBackend::RestartController() {
 
 bool PhysicsSimBackend::TeleportChassis(double x_m, double y_m,
                                         double yaw_rad) {
+  return MoveChassis(x_m, y_m, yaw_rad, /*restart_match=*/false);
+}
+
+bool PhysicsSimBackend::RestartMatch(double x_m, double y_m, double yaw_rad) {
+  return MoveChassis(x_m, y_m, yaw_rad, /*restart_match=*/true);
+}
+
+bool PhysicsSimBackend::MoveChassis(double x_m, double y_m, double yaw_rad,
+                                    bool restart_match) {
   if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(yaw_rad)) {
     return false;
   }
   const double prev_yaw_rad = truth_.yaw_rad;
+  // Neutralize active motor/output demands before moving or resetting the plant
+  // so a same-tick Disable + Reset never steps MuJoCo under prior drive.
+  Neutral();
   chassis_vx_body_mps_ = 0.0;
   chassis_vy_body_mps_ = 0.0;
   chassis_omega_radps_ = 0.0;
@@ -488,9 +503,38 @@ bool PhysicsSimBackend::TeleportChassis(double x_m, double y_m,
     axes_[module.drive].rotor_velocity_rps = 0.0;
     axes_[module.steer].rotor_velocity_rps = 0.0;
   }
+  if (restart_match) {
+    // Clear stale CAN-jitter caches, reset-shifted rotor origins, frozen
+    // feedback, and unbound analytic mechanism axes so pre-reset samples cannot
+    // survive past the restart-read window and trigger spurious resets.
+    frame_origin_rot_.fill(0.0);
+    frozen_.fill(false);
+    drives_.fill(PlantDrive{});
+    plant_amperes_.fill(0.0);
+    held_.fill(MotorSample{});
+    held_at_us_.fill(0);
+    for (std::size_t i = 0; i < config_.motors.size(); ++i) {
+      held_[i].id = config_.motors[i].id;
+      held_[i].valid = true;
+      const bool in_module = std::any_of(
+          modules_.begin(), modules_.end(),
+          [i](const Module& m) { return m.drive == i || m.steer == i; });
+      if (!owned_[i] && !in_module) {
+        axes_[i] = AxisState{};
+      }
+    }
+    held_sensor_.fill(SensorSample{});
+    sensor_read_at_us_.fill(0);
+    motor_can_schedule_.fill(CanFrameSchedule{});
+    sensor_can_schedule_.fill(CanFrameSchedule{});
+    for (BoundWorldRange& w : bound_world_ranges_) w.detected = false;
+  }
   if (plant_ != nullptr && plant_bound_ && !plant_failed_ &&
       plant_->chassis().has_value()) {
-    if (!plant_->TeleportChassis(x_m, y_m, yaw_rad)) {
+    const bool moved = restart_match
+                           ? plant_->RestartMatch(x_m, y_m, yaw_rad)
+                           : plant_->TeleportChassis(x_m, y_m, yaw_rad);
+    if (!moved) {
       if (const std::string_view err = plant_->failure(); !err.empty()) {
         plant_failed_ = true;
         plant_bound_ = false;
@@ -514,6 +558,9 @@ bool PhysicsSimBackend::TeleportChassis(double x_m, double y_m,
     truth_.roll_rad = 0.0;
     truth_.pitch_rad = 0.0;
   }
+  // The mechanisms jump back in the frames their encoders already have.
+  constexpr int kReadsUntilPhysical = 2;
+  if (restart_match) restart_reads_ = kReadsUntilPhysical;
   // Keep reported Pigeon2 yaw continuous across instantaneous sim staging so a
   // concurrent PoseSeed locks onto the exact target heading regardless of the
   // 5 ms tick alignment, while zeroing angular velocity and refreshing tilt.

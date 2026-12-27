@@ -15,6 +15,10 @@ import type {
 
 export type CameraPreset = 'iso'|'top'|'chase';
 
+// What the viewport shows: the robot on the field, or the robot alone.
+export type ViewportView = 'field'|'robot';
+export type RobotCameraPreset = 'iso'|'side'|'front';
+
 // Converts a MuJoCo `[w, x, y, z]` quaternion into a normalized Three.js
 // Quaternion (`(x, y, z, w)` constructor order).
 export function quatFromWxyz(q: QuatWxyz): THREE.Quaternion {
@@ -183,5 +187,31 @@ export function cameraPresetView(
       span * 0.52
     ],
     target: [centre[0], centre[1], 0]
+  };
+}
+
+// Robot view: the robot stands at the origin facing +X on a small floor grid.
+export const ROBOT_VIEW_GRID_M = 3;
+export const ROBOT_VIEW_GRID_CELL_M = 0.25;
+// Half the height of an FRC robot with its mechanisms up, so both the stowed
+// and the extended robot stay in frame without moving the camera.
+const ROBOT_VIEW_TARGET_Z_M = 1.05;
+const ROBOT_VIEW_DISTANCE_M = 3.2;
+const ROBOT_VIEW_ISO_DIRECTION: Vec3 = [0.68, -0.66, 0.32];
+
+// Camera for the robot view. `side` looks at the robot's right side (from -Y),
+// so +X, the robot's front, points right on screen; `front` looks at its face.
+export function robotCameraView(preset: RobotCameraPreset): CameraViewTarget {
+  const target: Vec3 = [0, 0, ROBOT_VIEW_TARGET_Z_M];
+  const direction: Vec3 = preset === 'side' ? [0, -1, 0] :
+      preset === 'front' ? [1, 0, 0] :
+      ROBOT_VIEW_ISO_DIRECTION;
+  return {
+    position: [
+      direction[0] * ROBOT_VIEW_DISTANCE_M,
+      direction[1] * ROBOT_VIEW_DISTANCE_M,
+      ROBOT_VIEW_TARGET_Z_M + direction[2] * ROBOT_VIEW_DISTANCE_M
+    ],
+    target
   };
 }

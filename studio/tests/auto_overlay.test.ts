@@ -28,6 +28,7 @@ import {
   resolveAutoField,
   wrapAngleRad,
 } from '../src/data/auto_overlay';
+import {registerSimDisableHandler} from '../src/data/sim_ds';
 
 function makeGate(overrides: Record<string, unknown> = {}) {
   return {
@@ -416,8 +417,131 @@ test('AutoOverlayStore stageAtStartPose teleports (alliance-flipped), waits for 
   assert.ok(Math.abs(resetBody.yaw_rad - Math.PI) < 1e-9);
 
   assert.deepEqual(calls[selectIdx].body, {routine_index: 0, seed_pose: true});
-  assert.match(store.getSnapshot().feedbackNote, /Staged & seeded center_score \(#7\)/);
+  assert.match(store.getSnapshot().feedbackNote, /Sim reset for center_score \(#7\)/);
   assert.equal(store.getSnapshot().feedbackError, '');
+});
+
+// REQ-DEV-05, REQ-SAFE-35: resetting while a run is enabled disables the robot
+// first, keeps the alliance, and resets only once the bridge sees it disabled.
+test('AutoOverlayStore stageAtStartPose disables an enabled robot before resetting', async () => {
+  const posts: Array<{url: string; body: Record<string, unknown>}> = [];
+  let refusals = 0;
+  const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const post = init?.method === 'POST';
+    if (post) posts.push({url, body: JSON.parse(String(init?.body))});
+    if (url.endsWith('/api/sim/ds')) {
+      return jsonResponse(post ? {ok: true, sequence: 2, port: 40000} : {
+        simulation: true,
+        sim_ds_enabled: true,
+        port_ready: true,
+        reset_pose_available: true,
+        last_sequence: 1,
+        last_sent_age_ms: 10
+      });
+    }
+    if (url.endsWith('/api/sim/reset_pose')) {
+      if (refusals < 2) {
+        refusals++;
+        return jsonResponse({ok: false, error: 'robot enabled'}, 409);
+      }
+      return jsonResponse(
+          {ok: true, reset_nonce: 9, sequence: 3, port: 40000, pose: posts.at(-1)?.body});
+    }
+    if (url.endsWith('/api/auto/select')) {
+      return jsonResponse({
+        ok: true, requested_index: 0, request_id: 4, seed_pose: true, disabled_gate: makeGate()
+      });
+    }
+    return jsonResponse(makeEnrichedPayload({phase: 'IDLE'}));
+  };
+
+  const store = new AutoOverlayStore('http://127.0.0.1:5800', fakeFetch, 500, async () => {});
+  await store.refresh();
+  const routine = activeRoutineFromOverlay(store.getSnapshot()) as EnrichedAutoRoutine;
+  assert.equal(await store.stageAtStartPose(routine, 'Red', null, true), true);
+
+  assert.deepEqual(
+      posts.map(p => p.url.replace(/^.*\/api/, '')),
+      ['/sim/ds', '/sim/reset_pose', '/sim/reset_pose', '/sim/reset_pose', '/auto/select']);
+  assert.equal(posts[0].body.mode, 'disabled');
+  assert.equal(posts[0].body.enabled, false);
+  assert.equal(posts[0].body.alliance, 'red');
+  assert.equal(store.getSnapshot().feedbackError, '');
+
+  // Without the request to disable, a refusal is final.
+  refusals = 0;
+  posts.length = 0;
+  assert.equal(await store.stageAtStartPose(routine, 'Red'), false);
+  assert.equal(posts.length, 1);
+});
+
+// REQ-DEV-05, REQ-SAFE-35: 409 "robot e-stopped" fails fast without spinning
+// the 2 s retry loop, disable failures surface immediately, and stagingBusy
+// always clears via try/finally even if a disable handler throws.
+test('AutoOverlayStore stageAtStartPose fast-fails on 409 robot e-stopped, surfaces disable failure, and clears stagingBusy on throw', async () => {
+  let resetPosts = 0;
+  let sleepCalls = 0;
+  let simDsStatus = 200;
+  let resetError = 'robot e-stopped';
+
+  const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+    const post = init?.method === 'POST';
+    if (url.endsWith('/api/sim/ds')) {
+      if (post) {
+        return jsonResponse(
+            simDsStatus === 200 ? {ok: true, sequence: 2, port: 40000} :
+                                  {ok: false, error: 'sim_gateway virtual DS port not ready'},
+            simDsStatus);
+      }
+      return jsonResponse({
+        simulation: true,
+        sim_ds_enabled: true,
+        port_ready: true,
+        reset_pose_available: true,
+        last_sequence: 1,
+        last_sent_age_ms: 10
+      });
+    }
+    if (url.endsWith('/api/sim/reset_pose')) {
+      resetPosts++;
+      return jsonResponse({ok: false, error: resetError}, 409);
+    }
+    return jsonResponse(makeEnrichedPayload({phase: 'IDLE'}));
+  };
+
+  const store = new AutoOverlayStore(
+      'http://127.0.0.1:5800', fakeFetch, 500, async () => { sleepCalls++; });
+  await store.refresh();
+  const routine = activeRoutineFromOverlay(store.getSnapshot()) as EnrichedAutoRoutine;
+
+  // 1. 409 "robot e-stopped" does NOT sleep or retry.
+  assert.equal(await store.stageAtStartPose(routine, 'Blue', null, true), false);
+  assert.equal(resetPosts, 1);
+  assert.equal(sleepCalls, 0);
+  assert.equal(store.getSnapshot().stagingBusy, false);
+  assert.match(store.getSnapshot().feedbackError, /robot e-stopped/);
+
+  // 2. Disable failure surfaces immediately without calling /api/sim/reset_pose.
+  resetPosts = 0;
+  sleepCalls = 0;
+  simDsStatus = 503;
+  assert.equal(await store.stageAtStartPose(routine, 'Blue', null, true), false);
+  assert.equal(resetPosts, 0);
+  assert.equal(sleepCalls, 0);
+  assert.equal(store.getSnapshot().stagingBusy, false);
+  assert.match(store.getSnapshot().feedbackError, /port not ready/);
+
+  // 3. Thrown exception from a registered disable handler clears stagingBusy cleanly.
+  const unregThrow = registerSimDisableHandler(async () => {
+    throw new Error('boom');
+  });
+  try {
+    await assert.rejects(
+        () => store.stageAtStartPose(routine, 'Blue', null, true), /boom/);
+    assert.equal(store.getSnapshot().stagingBusy, false);
+  } finally {
+    unregThrow();
+  }
 });
 
 // REQ-DEV-05, REQ-SAFE-35, REQ-SAFE-49: even when the cached poll still shows

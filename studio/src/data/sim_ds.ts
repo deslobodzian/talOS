@@ -6,8 +6,10 @@ import {
   DEFAULT_BRIDGE_FIELD_GLB_PATH,
   DEFAULT_BRIDGE_ROBOT_GLB_PATH,
   isRecord,
-  parseGlbCapabilityPath
+  parseGlbCapabilityPath,
+  parseWriteErrorPayload
 } from './disabled_writes';
+import {fetchJsonResult} from './http';
 import type {DriverStationMode} from './types';
 
 export const SIM_DS_HEARTBEAT_MS = 16;
@@ -21,7 +23,11 @@ export const KEYBOARD_TURN_DECEL_RATE = 22.0;
 const KEYBOARD_MAX_DT_S = 0.1;
 export const SIM_DS_DISPLAY_AXIS_COUNT = 6;
 export const SIM_DS_DISPLAY_BUTTON_COUNT = 8;
-export const SIM_DS_HOLD_BUTTON_COUNT = 6;
+export const SIM_DS_HOLD_BUTTON_COUNT = 8;
+// The eight directions of a controller's D-pad, clockwise from up, and the
+// value a POV reports when nothing is pressed.
+export const SIM_DS_POV_DIRECTIONS_DEG = [0, 45, 90, 135, 180, 225, 270, 315] as const;
+export const SIM_DS_POV_NEUTRAL = -1;
 export const SIM_DS_MAX_AXES = 12;
 export const SIM_DS_MAX_POVS = 4;
 
@@ -105,6 +111,26 @@ function clampTrigger(button: BrowserGamepadButtonLike|undefined): number {
     return Object.is(clamped, -0) ? 0 : clamped;
   }
   return button.pressed ? 1 : 0;
+}
+
+// The held D-pad pad after one is pressed or released. Releasing a pad must not
+// cancel another pressed since.
+export function nextVirtualPov(
+    currentDeg: number, padDeg: number, pressed: boolean): number {
+  if (pressed) return padDeg;
+  return currentDeg === padDeg ? SIM_DS_POV_NEUTRAL : currentDeg;
+}
+
+// Whether Studio's virtual controller is plugged in. It stays plugged in, at
+// rest, the whole time Studio runs the Driver Station: robot code ignores a
+// controller until it has seen it at rest, so one that appeared only while a
+// pad was held would arrive with a button down and never be obeyed.
+export function virtualControllerConnected(input: {
+  controlling: boolean;
+  keyboardEnabled: boolean;
+  gamepadConnected: boolean;
+}): boolean {
+  return input.controlling || input.keyboardEnabled || input.gamepadConnected;
 }
 
 function sanitizePov(value: number): number {
@@ -422,4 +448,62 @@ export function describeRequestedVsActual(
       'bad' :
       mismatch ? 'warn' : 'good';
   return {requestedLabel, actualLabel, mismatch, tone};
+}
+
+// --- Disabling the simulated robot from another panel -----------------------
+
+// The Sim DS panel resends its own mode at 60 Hz, so a disable sent past it
+// would be overruled at once: while mounted, each panel disables itself.
+export type SimDsFetchFn = (url: string, init?: RequestInit) => Promise<Response>;
+
+export type SimDisableResult =
+    {ok: true}|
+    {ok: false; error: string; networkError?: boolean; status?: number};
+
+export type SimDisableHandler = () => Promise<SimDisableResult|void>;
+
+const simDisableHandlers = new Set<SimDisableHandler>();
+
+export function registerSimDisableHandler(handler: SimDisableHandler): () => void {
+  simDisableHandlers.add(handler);
+  return () => {
+    simDisableHandlers.delete(handler);
+  };
+}
+
+// Disables the simulated robot, keeping `alliance`.
+export async function requestSimDisable(
+    bridgeHttpUrl: string,
+    alliance: SimDsAlliance,
+    fetchFn: SimDsFetchFn = globalThis.fetch): Promise<SimDisableResult> {
+  if (simDisableHandlers.size > 0) {
+    let firstFailure: SimDisableResult|null = null;
+    for (const handler of [...simDisableHandlers]) {
+      const res = await handler();
+      if (res && !res.ok && firstFailure === null) {
+        firstFailure = res;
+      }
+    }
+    return firstFailure ?? {ok: true};
+  }
+  const res = await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {
+    jsonBody: buildSimDsPayload({mode: 'disabled', enabled: false, alliance, station: 1}),
+    fetchFn
+  });
+  if (res.ok) return {ok: true};
+  if (res.networkError) {
+    return {
+      ok: false,
+      networkError: true,
+      status: 0,
+      error: 'Cannot reach bridge to disable simulated robot'
+    };
+  }
+  const {error: errText} = parseWriteErrorPayload(res.body);
+  return {
+    ok: false,
+    networkError: false,
+    status: res.status,
+    error: errText || `Failed to disable simulated robot (HTTP ${res.status})`
+  };
 }

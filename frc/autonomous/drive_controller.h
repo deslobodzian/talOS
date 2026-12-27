@@ -55,6 +55,9 @@ struct DriveConfig {
   double max_linear_mps = kDefaultMaxLinearMps;
   double max_angular_radps = kDefaultMaxAngularRadps;
   double max_linear_accel_mps2 = kDefaultMaxLinearAccelMps2;
+  // On paths, which slow for their bends and take a live limit; straight
+  // drive_to lines keep to max_linear_accel_mps2, which paths use too if unset.
+  std::optional<double> path_max_linear_accel_mps2;
   double max_angular_accel_radps2 = kDefaultMaxAngularAccelRadps2;
   double replan_step_m = kDefaultReplanStepM;
   double replan_step_rad = kDefaultReplanStepRad;

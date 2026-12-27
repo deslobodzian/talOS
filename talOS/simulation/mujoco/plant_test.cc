@@ -433,9 +433,15 @@ TEST(MujocoPlant, WorldInputsFollowTheirSensors) {
   <touch name="bumper" site="zone"/>
 </sensor></mujoco>)";
   auto plant = Make("inputs", robot, {});
-  const std::vector<PlantInput> inputs = {
-      {"intake_beam", "beam"}, {"bumper", "bumper"}, {"sky", "sky"}};
+  const std::vector<PlantInput> inputs = {{"intake_beam", "beam"},
+                                          {"bumper", "bumper"},
+                                          {"sky", "sky"},
+                                          {"range", "beam", /*ranging=*/true}};
   Bind(*plant, {}, inputs);
+  // Beyond the cutoff, no surface, and a sensor that measures none.
+  EXPECT_FALSE(plant->input_distance_m(3).has_value());
+  EXPECT_FALSE(plant->input_distance_m(2).has_value());
+  EXPECT_FALSE(plant->input_distance_m(1).has_value());
   // 0.5 m above the carpet, in the air.
   EXPECT_FALSE(plant->input_closed(0));
   EXPECT_FALSE(plant->input_closed(1));
@@ -445,6 +451,30 @@ TEST(MujocoPlant, WorldInputsFollowTheirSensors) {
   EXPECT_TRUE(plant->input_closed(0));
   EXPECT_TRUE(plant->input_closed(1));
   EXPECT_FALSE(plant->input_closed(2));
+  const std::optional<double> resting_m = plant->input_distance_m(3);
+  ASSERT_TRUE(resting_m.has_value());
+  constexpr double kSinkageM = 0.005;
+  EXPECT_NEAR(*resting_m, 0.06, kSinkageM);
+  EXPECT_FALSE(plant->input_distance_m(2).has_value());
+}
+
+// REQ-DEV-37: a CANrange needs a sensor that measures distance.
+TEST(MujocoPlant, RefusesARangingInputOnATouchSensor) {
+  const std::string robot = R"(<mujoco><worldbody>
+  <body name="base" pos="0 0 0.5">
+    <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+    <site name="zone" type="sphere" size="0.08"/>
+  </body>
+</worldbody>
+<sensor><touch name="bumper" site="zone"/></sensor></mujoco>)";
+  auto plant = Make("ranging_touch", robot, {});
+  const std::vector<PlantInput> inputs = {
+      {"coral_back", "bumper", /*ranging=*/true}};
+  hardware::ConfigError error;
+  EXPECT_FALSE(plant->Bind({}, inputs, {}, error));
+  EXPECT_EQ(error.device_name, "coral_back");
+  EXPECT_NE(error.message.find("not a rangefinder"), std::string::npos)
+      << error.message;
 }
 
 // A rotor above Gateway::kMaxRotorRps counts one excursion, however long it

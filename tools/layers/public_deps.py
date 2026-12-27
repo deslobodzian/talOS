@@ -56,7 +56,7 @@ def _main_repo_label(pkg, label):
 # hosted_framework_test (an analysis test rule; AnalysisTestResultInfo
 # only), link_refusal_test (a test rule whose only provider is
 # DefaultInfo: its script and the status and messages of a rerun link), and
-# talos_mujoco_gateway (a macro over cc_binary). A
+# talos_mujoco_gateway and talos_mujoco_stepped_sim (macros over cc_binary). A
 # kind not listed, or a listed name loaded from another file,
 # fails closed: a macro may make a library.
 def _rules_cc(kind):
@@ -106,6 +106,7 @@ RULE_SOURCES = {
     "talos_graph_test": _TALOS_SIM,
     "talos_messages": _TALOS_MESSAGES,
     "talos_mujoco_gateway": _TALOS_MUJOCO,
+    "talos_mujoco_stepped_sim": _TALOS_MUJOCO,
     "talos_py_node": _TALOS_NODE,
     "talos_robot": _TALOS_SIM,
     "talos_sim": _TALOS_SIM,

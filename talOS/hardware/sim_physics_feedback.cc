@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 #include "feedback.h"
 #include "sim_physics.h"
@@ -16,6 +17,13 @@ constexpr double kAmbientTemperatureC = 25.0;
 constexpr double kDefaultStatusHz = 200.0;
 constexpr uint64_t kCanScheduleSkipThresholdPeriods = 16;
 constexpr int kCanScheduleMaxCatchupSteps = 32;
+// A CANrange's return falls with the square of distance. Scaled to meet
+// Phoenix's default MinSignalStrengthForValidMeasurement at the sensor's rated
+// range; the device reports it as an unsigned 16-bit value. An approximation:
+// CTRE publishes no curve, and a real return also depends on the surface.
+constexpr double kCanRangeRatedRangeM = 3.0;
+constexpr double kCanRangeSignalAtRatedRange = 2500.0;
+constexpr double kCanRangeMaxSignal = 65535.0;
 // Domain-separation tags mixed with noise_model_.seed for per-device PRNGs.
 constexpr uint64_t kGyroRngSeedTag = 0x100000001ULL;
 constexpr uint64_t kMotorRngSeedTag = 0x200000000ULL;
@@ -35,7 +43,44 @@ uint32_t SaturateAgeUs(uint32_t a, uint32_t b) {
   return b > kMaxKnownAgeUs - a ? kMaxKnownAgeUs : a + b;
 }
 
+double CanRangeSignalStrength(double distance_m) {
+  if (distance_m <= 0.0) return kCanRangeMaxSignal;
+  const double ratio = kCanRangeRatedRangeM / distance_m;
+  return std::min(kCanRangeSignalAtRatedRange * ratio * ratio,
+                  kCanRangeMaxSignal);
+}
+
 }  // namespace
+
+// Sets each plant-bound CANrange from the plant's rangefinder. Phoenix trips
+// proximity below threshold - hysteresis, clears it above threshold +
+// hysteresis, and never trips on a return weaker than min_signal_strength.
+// A failed plant's CANranges hold their last reading (Read reports them
+// invalid).
+void PhysicsSimBackend::UpdateWorldRanges() {
+  if (plant_failed_) return;
+  for (BoundWorldRange& w : bound_world_ranges_) {
+    const SensorConfig& s = config_.sensors[w.sensor];
+    SimCanRange& range = canranges_[s.id];
+    const std::optional<double> distance_m =
+        plant_->input_distance_m(w.plant_input);
+    if (!distance_m || !std::isfinite(*distance_m) || *distance_m < 0.0) {
+      w.detected = false;
+      range = {};
+      continue;
+    }
+    const double signal_strength = CanRangeSignalStrength(*distance_m);
+    const double limit_m =
+        s.proximity_threshold_m +
+        (w.detected ? s.proximity_hysteresis_m : -s.proximity_hysteresis_m);
+    w.detected =
+        signal_strength >= s.min_signal_strength && *distance_m < limit_m;
+    range = {.distance_m = *distance_m,
+             .detected = w.detected,
+             .signal_strength = signal_strength,
+             .std_dev_m = 0.0};
+  }
+}
 
 // Without a plant, the models advance by the time since the last Read, at
 // most kMaxReadStepUs; time past that is dropped and counted in plant_time()
@@ -43,6 +88,7 @@ uint32_t SaturateAgeUs(uint32_t a, uint32_t b) {
 // every motor and CAN sensor sample is as old as the plant lags the sample
 // time; after the plant failed, every one reads invalid and Read returns false.
 bool PhysicsSimBackend::Read(State& state) {
+  if (restart_reads_ > 0) --restart_reads_;
   ReadSimulatedCanBus(state.health, can_bus_count_);
   uint64_t delta_us = 0;
   if (previous_time_ && state.sample_time_us > *previous_time_) {
@@ -130,6 +176,7 @@ bool PhysicsSimBackend::Read(State& state) {
       held_at_us_[i] = state.sample_time_us;
     }
   }
+  UpdateWorldRanges();
   for (std::size_t i = 0; i < config_.sensors.size(); ++i) {
     const auto& s = config_.sensors[i];
     auto& out = state.sensors[i];

@@ -189,7 +189,8 @@ RoutineRunner::BranchStatus RoutineRunner::StepMpcc(
           : 0.0;
   const MpccOutput mpcc_out =
       mpcc_.step(path, in.pose, in.vx_mps, in.vy_mps, in.omega_radps, cmd_dt_s,
-                 SpeedsFrame::kRobot, in.velocity_frame, supply_voltage_v);
+                 SpeedsFrame::kRobot, in.velocity_frame, supply_voltage_v,
+                 in.max_linear_accel_mps2.value_or(0.0));
 
   motion_.mpcc_progress_s_m =
       std::max(motion_.mpcc_progress_s_m, mpcc_out.progress_s_m);
@@ -398,8 +399,13 @@ RoutineRunner::BranchStatus RoutineRunner::StepDriveTo(
   double step_dt_s = 0.0;
   if (need_replan) {
     follower_.reset();
-    const auto res = MakeStraightLine(in.pose, target, config_.straight_line,
-                                      straight_line_traj_);
+    frc::trajectory::StraightLineLimits limits = config_.straight_line;
+    if (compiled_pose.max_linear_mps.has_value()) {
+      limits.max_linear_mps =
+          std::min(limits.max_linear_mps, *compiled_pose.max_linear_mps);
+    }
+    const auto res =
+        MakeStraightLine(in.pose, target, limits, straight_line_traj_);
     if (!res) {
       straight_line_traj_.clear();
       motion_.initialized = false;
@@ -427,7 +433,9 @@ RoutineRunner::BranchStatus RoutineRunner::StepDriveTo(
     drive_out = {};
     return BranchStatus::kRunning;
   }
-  if (out.finished) {
+  if (out.finished && (!compiled_pose.position_tolerance_m.has_value() ||
+                       std::hypot(out.x_error_m, out.y_error_m) <=
+                           *compiled_pose.position_tolerance_m)) {
     drive_out = {};
     return BranchStatus::kSucceeded;
   }

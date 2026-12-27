@@ -299,6 +299,7 @@ STUDIO_TESTS = {
     "pieces_test": "pieces.test.ts",
     "plot_test": "plot.test.tsx",
     "pose3d_live_interp_test": "pose3d_live_interp.test.ts",
+    "pose3d_piece_shapes_test": "pose3d_piece_shapes.test.ts",
     "pose3d_scene_test": "pose3d_scene.test.tsx",
     "pose3d_world_test": "pose3d_world.test.tsx",
     "readiness_test": "readiness.test.tsx",

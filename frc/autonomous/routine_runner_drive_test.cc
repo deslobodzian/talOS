@@ -231,6 +231,88 @@ TEST(RoutineRunnerDriveTest, DriveToPoseOutageReplansFromRestAndConverges) {
   EXPECT_NEAR(talos::geometry::WrapAngle(plant.pose.angle()), 0.0, kYawTolRad);
 }
 
+// REQ-CONTRACT-18: a pose's own max_linear_mps holds for the drive to it alone.
+TEST(RoutineRunnerDriveTest, PoseSpeedLimitAppliesToThatDriveOnly) {
+  constexpr double kSlowMps = 0.6;
+  constexpr double kTrackingMarginMps = 0.05;
+  ActionRegistry registry;
+  RoutineAssets assets;
+  assets.actions = &registry;
+  assets.poses["goal"] = MakePose(4.0, 2.0, 0.0);
+  assets.poses["slow_goal"] = MakePose(4.0, 2.0, 0.0);
+  assets.pose_max_linear_mps["slow_goal"] = kSlowMps;
+
+  const auto top_speed_mps = [&](const std::string& step) {
+    auto runner = RoutineRunner::Create(std::vector<RoutineSpec>{{"r", {step}}},
+                                        assets, MakeBaseMotionConfig());
+    if (!runner.has_value()) return 0.0;
+    KinematicPlant plant{.pose = MakePose(1.0, 2.0, 0.0)};
+    runner->Start(0, TickTime(0), /*alliance_red=*/false);
+    double top_mps = 0.0;
+    constexpr int kMaxTicks = 1000;
+    for (int t = 0; t < kMaxTicks; ++t) {
+      const RunnerOutput out = StepPlant(*runner, plant, t);
+      if (out.phase == RunnerPhase::kFinished) break;
+      top_mps =
+          std::max(top_mps, std::hypot(out.drive.vx_mps, out.drive.vy_mps));
+    }
+    EXPECT_NEAR(plant.pose.translation().x(), 4.0, kPosTolM);
+    return top_mps;
+  };
+  EXPECT_NEAR(top_speed_mps("drive_to slow_goal"), kSlowMps,
+              kTrackingMarginMps);
+  EXPECT_GT(top_speed_mps("drive_to goal"), 2.0 * kSlowMps);
+
+  assets.pose_max_linear_mps["slow_goal"] =
+      std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(RoutineRunner::Compile({"r", {"drive_to slow_goal"}}, assets)
+                   .has_value());
+}
+
+// REQ-CONTRACT-18: a pose's own position_tolerance_m keeps the drive to it
+// going until it is that close.
+TEST(RoutineRunnerDriveTest, PoseToleranceHoldsTheStepUntilThatClose) {
+  constexpr double kCoarseM = 0.20;
+  constexpr double kFineM = 0.005;
+  constexpr double kGoalXM = 4.0;
+  constexpr double kShoveM = 0.10;
+  ActionRegistry registry;
+  RoutineAssets assets;
+  assets.actions = &registry;
+  assets.poses["goal"] = MakePose(kGoalXM, 2.0, 0.0);
+  assets.poses["fine_goal"] = MakePose(kGoalXM, 2.0, 0.0);
+  assets.pose_position_tolerance_m["fine_goal"] = kFineM;
+  RoutineMotionConfig motion = MakeBaseMotionConfig();
+  motion.follower.position_tolerance_m = kCoarseM;
+
+  // The error left when the step ends, after a shove just short of the pose.
+  const auto final_error_m = [&](const std::string& step) {
+    auto runner = RoutineRunner::Create(std::vector<RoutineSpec>{{"r", {step}}},
+                                        assets, motion);
+    if (!runner.has_value()) return kGoalXM;
+    KinematicPlant plant{.pose = MakePose(1.0, 2.0, 0.0)};
+    runner->Start(0, TickTime(0), /*alliance_red=*/false);
+    bool shoved = false;
+    constexpr int kMaxTicks = 1000;
+    for (int t = 0; t < kMaxTicks; ++t) {
+      const RunnerOutput out = StepPlant(*runner, plant, t);
+      const double error_m = std::abs(plant.pose.translation().x() - kGoalXM);
+      if (out.phase == RunnerPhase::kFinished) return error_m;
+      if (!shoved && error_m < kFineM) {
+        plant.pose = MakePose(kGoalXM - kShoveM, 2.0, 0.0);
+        shoved = true;
+      }
+    }
+    return kGoalXM;
+  };
+  EXPECT_GT(final_error_m("drive_to goal"), 2.0 * kFineM);
+  EXPECT_LE(final_error_m("drive_to fine_goal"), kFineM);
+
+  assets.pose_position_tolerance_m["fine_goal"] = 0.0;
+  EXPECT_FALSE(RoutineRunner::Compile({"r", {"drive_to fine_goal"}}, assets)
+                   .has_value());
+}
+
 TEST(RoutineRunnerDriveTest,
      UnplannablePoseIsNonFatalRecoversAndBoundsByDeadline) {
   ActionRegistry registry;
@@ -1289,6 +1371,15 @@ TEST(RoutineRunnerDriveTest, MpccPredictionStepDecoupledFromControlPeriod) {
                    direct_cfg.delay_compensation_s);
   EXPECT_DOUBLE_EQ(motion_cfg.mpcc.velocity_lag_compensation_s,
                    direct_cfg.velocity_lag_compensation_s);
+
+  // Paths can take a limit of their own; drive_to lines keep the general one.
+  constexpr double kPathAccelMps2 = 6.5;
+  drive_cfg.path_max_linear_accel_mps2 = kPathAccelMps2;
+  const RoutineMotionConfig path_cfg =
+      DriveController(drive_cfg).BuildRoutineMotionConfig();
+  EXPECT_DOUBLE_EQ(path_cfg.mpcc.max_linear_accel_mps2, kPathAccelMps2);
+  EXPECT_DOUBLE_EQ(path_cfg.straight_line.max_linear_accel_mps2,
+                   drive_cfg.max_linear_accel_mps2);
 }
 
 }  // namespace

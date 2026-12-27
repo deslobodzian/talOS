@@ -19,15 +19,20 @@ import {
   isTextInputTarget,
   type KeyboardDriveState,
   mapBrowserGamepad,
+  nextVirtualPov,
   parseSimCapabilities,
   parseSimDsStatus,
+  registerSimDisableHandler,
   SIM_DS_HEARTBEAT_MS,
+  SIM_DS_POV_NEUTRAL,
   SIM_DS_STATUS_POLL_MS,
   type SimDsAlliance,
+  type SimDsFetchFn,
   type SimDsMode,
   type SimDsRequestPayload,
   type SimDsStation,
   stepKeyboardDrive,
+  virtualControllerConnected,
   zeroKeyboardDriveState,
 } from '../../data/sim_ds';
 import type {PanelDefinition} from '../types';
@@ -124,7 +129,7 @@ export function createSimDsFlushQueue<T>(
 export async function postSimDsPayload(
     bridgeHttpUrl: string,
     payload: SimDsRequestPayload,
-    fetchFn: typeof fetch = globalThis.fetch): Promise<SimDsDispatchResult> {
+    fetchFn: SimDsFetchFn = globalThis.fetch): Promise<SimDsDispatchResult> {
   const res = await fetchJsonResult(`${bridgeHttpUrl}/api/sim/ds`, {
     jsonBody: payload,
     fetchFn
@@ -167,6 +172,17 @@ export interface ControlState {
   station: SimDsStation;
   keyboardEnabled: boolean;
   axisProfile: GamepadAxisProfile;
+}
+
+// Preserves the selected mode (`teleop`/`autonomous`/`test`) so the Enable
+// button stays clickable after Reset Sim disables the robot.
+export function applySimDsDisableControlState(prev: ControlState): ControlState {
+  return {
+    ...prev,
+    controlling: true,
+    enabled: false,
+    keyboardEnabled: false
+  };
 }
 
 export interface SimDsKeyHandlers {
@@ -215,6 +231,7 @@ export interface SimDsKeyDownParams {
   getState: () => ControlState;
   setState: (next: ControlState) => void;
   resetKeyboardInput: () => void;
+  releasePads?: () => void;
   pressedKeys: Set<string>;
   sendPayload: (
       nextState: ControlState,
@@ -227,6 +244,7 @@ export function createSimDsKeyDownHandler({
   getState,
   setState,
   resetKeyboardInput,
+  releasePads,
   pressedKeys,
   sendPayload,
   sampleInput,
@@ -241,6 +259,7 @@ export function createSimDsKeyDownHandler({
       e.preventDefault();
       e.stopPropagation();
       resetKeyboardInput();
+      releasePads?.();
       const next: ControlState = {
         ...state,
         controlling: true,
@@ -305,6 +324,7 @@ function SimDsPanel() {
   const [displayAxes, setDisplayAxes] = useState<number[]>([0, 0, 0, 0, 0, 0]);
   const [buttonsMask, setButtonsMask] = useState(0);
   const [virtualButtonsMask, setVirtualButtonsMask] = useState(0);
+  const [virtualPov, setVirtualPov] = useState<number>(SIM_DS_POV_NEUTRAL);
 
   const controlRef = useRef(control);
   controlRef.current = control;
@@ -314,6 +334,7 @@ function SimDsPanel() {
   const kbdDriveRef = useRef<KeyboardDriveState>(createKeyboardDriveState());
   const lastSampleMsRef = useRef<number|null>(null);
   const virtualButtonsRef = useRef(0);
+  const virtualPovRef = useRef<number>(SIM_DS_POV_NEUTRAL);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -329,9 +350,17 @@ function SimDsPanel() {
     lastSampleMsRef.current = null;
   }, []);
 
+  const releasePads = useCallback(() => {
+    virtualButtonsRef.current = 0;
+    virtualPovRef.current = SIM_DS_POV_NEUTRAL;
+    setVirtualButtonsMask(0);
+    setVirtualPov(SIM_DS_POV_NEUTRAL);
+  }, []);
+
   const sampleInput = useCallback((state: ControlState, opts?: {zero?: boolean}) => {
     const pad = readActiveBrowserGamepad();
     const virtualMask = virtualButtonsRef.current;
+    const padPov = virtualPovRef.current;
     const keys = pressedKeysRef.current;
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     let dtSec = 0;
@@ -356,25 +385,25 @@ function SimDsPanel() {
         overrideJoysticks: true,
         axes: useKbdAxes ? kbdSample.axes : gp.axes,
         buttons: (gp.buttons | (state.keyboardEnabled ? kbdSample.buttons : 0)) >>> 0,
-        povs: gp.povs
+        povs: padPov === SIM_DS_POV_NEUTRAL ? gp.povs : [padPov]
       };
     }
-    const override = state.keyboardEnabled || virtualMask !== 0;
     return {
       gamepadName: null,
-      overrideJoysticks: override,
+      overrideJoysticks: virtualControllerConnected({...state, gamepadConnected: false}),
       axes: state.keyboardEnabled ? kbdSample.axes : [0, 0, 0, 0, 0, 0],
-      buttons: override ? kbdSample.buttons : 0,
-      povs: [-1]
+      buttons: kbdSample.buttons,
+      povs: [padPov]
     };
   }, []);
 
   type DispatchRequest = {
     nextState: ControlState;
     extra?: {clearEstop?: boolean; release?: boolean; force?: boolean; zero?: boolean};
+    onResult?: (result: SimDsDispatchResult) => void;
   };
 
-  const executePayload = useCallback(async ({nextState, extra}: DispatchRequest) => {
+  const executePayload = useCallback(async ({nextState, extra, onResult}: DispatchRequest) => {
     if (!bridgeHttpUrl || !simDsEnabledRef.current) return;
     const input = sampleInput(nextState, {zero: extra?.zero});
     setGamepadName(prev => prev === input.gamepadName ? prev : input.gamepadName);
@@ -402,6 +431,7 @@ function SimDsPanel() {
     });
 
     const result = await postSimDsPayload(bridgeHttpUrl, payload);
+    onResult?.(result);
     if (!mountedRef.current) return;
     if (result.ok) {
       setOffline(false);
@@ -452,8 +482,7 @@ function SimDsPanel() {
       setError('');
       resetKeyboardInput();
       flushQueueRef.current?.reset();
-      virtualButtonsRef.current = 0;
-      setVirtualButtonsMask(0);
+      releasePads();
       setControl(prev => ({
         ...prev,
         controlling: false,
@@ -548,6 +577,7 @@ function SimDsPanel() {
         setControl(next);
       },
       resetKeyboardInput,
+      releasePads,
       pressedKeys: pressedKeysRef.current,
       sendPayload,
       sampleInput,
@@ -573,11 +603,11 @@ function SimDsPanel() {
     const onBlur = () => {
       const hadInput = pressedKeysRef.current.size > 0 ||
           isKeyboardDriveActive(kbdDriveRef.current) ||
-          virtualButtonsRef.current !== 0;
+          virtualButtonsRef.current !== 0 ||
+          virtualPovRef.current !== SIM_DS_POV_NEUTRAL;
       resetKeyboardInput();
       flushQueueRef.current?.reset();
-      virtualButtonsRef.current = 0;
-      setVirtualButtonsMask(0);
+      releasePads();
       const state = controlRef.current;
       const input = sampleInput(state, {zero: true});
       setDisplayAxes(prev => axesEqual(prev, input.axes) ? prev : input.axes);
@@ -598,7 +628,7 @@ function SimDsPanel() {
       onBlur,
       onGamepadChange,
     });
-  }, [simDsEnabled, sendPayload, sampleInput, resetKeyboardInput]);
+  }, [simDsEnabled, sendPayload, sampleInput, resetKeyboardInput, releasePads]);
 
   const updateAndSend = (
       updater: (prev: ControlState) => ControlState,
@@ -608,6 +638,39 @@ function SimDsPanel() {
     setControl(next);
     void sendPayload(next, {...extra, force: true});
   };
+
+  // "Reset Sim" in the Auto panel stops the robot first while keeping the
+  // selected mode so Enable remains clickable afterwards.
+  useEffect(() => {
+    if (!simDsEnabled || !bridgeHttpUrl) return;
+    return registerSimDisableHandler(async () => {
+      resetKeyboardInput();
+      releasePads();
+      const next = applySimDsDisableControlState(controlRef.current);
+      controlRef.current = next;
+      setControl(next);
+      let dispatchResult: SimDsDispatchResult|null = null;
+      await flushQueueRef.current?.send(
+          {
+            nextState: next,
+            extra: {force: true, zero: true},
+            onResult: res => {
+              dispatchResult = res;
+            }
+          },
+          {force: true});
+      if (dispatchResult !== null && !(dispatchResult as SimDsDispatchResult).ok) {
+        const failed = dispatchResult as Exclude<SimDsDispatchResult, {ok: true}>;
+        return {
+          ok: false,
+          error: failed.error,
+          networkError: failed.status === 0,
+          status: failed.status
+        };
+      }
+      return {ok: true};
+    });
+  }, [simDsEnabled, bridgeHttpUrl, resetKeyboardInput, releasePads]);
 
   const handleSelectMode = (mode: SimDsMode) => {
     updateAndSend(prev => ({
@@ -629,6 +692,7 @@ function SimDsPanel() {
 
   const handleEStop = () => {
     resetKeyboardInput();
+    releasePads();
     updateAndSend(
         prev => ({
           ...prev,
@@ -647,8 +711,7 @@ function SimDsPanel() {
 
   const handleRelease = () => {
     resetKeyboardInput();
-    virtualButtonsRef.current = 0;
-    setVirtualButtonsMask(0);
+    releasePads();
     updateAndSend(
         prev => ({
           ...prev,
@@ -693,14 +756,19 @@ function SimDsPanel() {
     if (nextMask === prevMask) return;
     virtualButtonsRef.current = nextMask;
     setVirtualButtonsMask(nextMask);
-    const nextState: ControlState = {...controlRef.current, controlling: true};
-    controlRef.current = nextState;
-    setControl(nextState);
-    void sendPayload(nextState, {force: true});
+    updateAndSend(prev => ({...prev, controlling: true}));
   };
 
-  const overrideJoysticks =
-      control.keyboardEnabled || gamepadName !== null || virtualButtonsMask !== 0;
+  const handleVirtualPovChange = (directionDeg: number, pressed: boolean) => {
+    const next = nextVirtualPov(virtualPovRef.current, directionDeg, pressed);
+    if (next === virtualPovRef.current) return;
+    virtualPovRef.current = next;
+    setVirtualPov(next);
+    updateAndSend(prev => ({...prev, controlling: true}));
+  };
+
+  const overrideJoysticks = virtualControllerConnected(
+      {...control, gamepadConnected: gamepadName !== null});
 
   return (
     <SimDsPanelView
@@ -723,6 +791,7 @@ function SimDsPanel() {
         axes={displayAxes}
         buttonsMask={buttonsMask}
         virtualButtonsMask={virtualButtonsMask}
+        virtualPov={virtualPov}
         lastSequence={lastSequence}
         error={error}
         actual={{
@@ -739,7 +808,8 @@ function SimDsPanel() {
         onSelectStation={handleSelectStation}
         onToggleKeyboard={handleToggleKeyboard}
         onSelectAxisProfile={handleSelectAxisProfile}
-        onVirtualButtonChange={handleVirtualButtonChange}/>
+        onVirtualButtonChange={handleVirtualButtonChange}
+        onVirtualPovChange={handleVirtualPovChange}/>
   );
 }
 

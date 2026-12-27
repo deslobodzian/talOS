@@ -115,7 +115,7 @@ MpccDriveParams BuildDriveParamsForRollout(const WorkspaceState& state,
   if (state.auto_drive_limits) {
     const AutoDriveLimits& lim = *state.auto_drive_limits;
     params.max_linear_mps = lim.max_linear_mps;
-    params.max_linear_accel_mps2 = lim.max_linear_accel_mps2;
+    params.max_linear_accel_mps2 = lim.path_max_linear_accel_mps2;
     params.max_angular_radps = lim.max_angular_radps;
     params.max_angular_accel_radps2 = lim.max_angular_accel_radps2;
     params.position_tolerance_m = lim.position_tolerance_m;

@@ -142,6 +142,62 @@ cc_library(
     deps = [":game"],
 )
 
+# The bundled field model of a talos_mujoco_gateway or stepped simulator.
+cc_library(
+    name = "default_field",
+    srcs = ["default_field.cc"],
+    hdrs = ["default_field.h"],
+    deps = ["@rules_cc//cc/runfiles"],
+)
+
+# A robot's nodes and its MuJoCo world on one simulated clock (stepped_sim.h;
+# talos_mujoco_stepped_sim in //talOS/build:mujoco.bzl).
+cc_library(
+    name = "stepped_sim",
+    testonly = True,
+    srcs = ["stepped_sim.cc"],
+    hdrs = ["stepped_sim.h"],
+    implementation_deps = [
+        ":default_field",
+        ":gateway_extension",
+        ":plant",
+        "//talOS/configuration",
+        "//talOS/devices:testing",
+        "//talOS/driver_station",
+        "//talOS/driver_station:schedule",
+        "//talOS/hardware:sim_messages",
+        "//talOS/hardware:sim_physics",
+        "//talOS/msgs:geometry",
+        "//talOS/simulation:gateway_main",
+        "//talOS/simulation:schedules",
+    ],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":game",
+        "//talOS/node:testing",
+    ],
+)
+
+# REQ-DEV-63: RunSteppedSim null/empty argv guards, --seed noise propagation
+# and overflow rejection, --speed validation, and same-tick FmsStamp delivery.
+cc_test(
+    name = "stepped_sim_test",
+    size = "small",
+    srcs = ["stepped_sim_test.cc"],
+    deps = [
+        ":game",
+        ":stepped_sim",
+        ":world_rules",
+        "//talOS/devices",
+        "//talOS/driver_station",
+        "//talOS/hardware:codecs",
+        "//talOS/node",
+        "//talOS/node:testing",
+        "//talOS/process:test_support",
+        "@googletest//:gtest_main",
+    ],
+)
+
 # Public entry point for talos_mujoco_gateway binaries. Confined gateway and
 # MuJoCo dependencies stay in implementation_deps so external callers receive
 # only game.h and gateway_runner.h.
@@ -150,10 +206,10 @@ cc_library(
     srcs = ["gateway_runner.cc"],
     hdrs = ["gateway_runner.h"],
     implementation_deps = [
+        ":default_field",
         ":gateway_extension",
         ":plant",
         "//talOS/simulation:gateway_main",
-        "@rules_cc//cc/runfiles",
     ],
     visibility = ["//visibility:public"],
     deps = [":game"],
@@ -344,6 +400,8 @@ cc_library(
     srcs = [
         "gateway_extension.cc",
         "gateway_extension_tick.cc",
+        "tag_layout_origin.cc",
+        "tag_layout_origin.h",
         "plant_internal.h",
         "synthetic_detections.cc",
     ],

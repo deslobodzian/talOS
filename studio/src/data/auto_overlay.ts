@@ -20,10 +20,14 @@ import {
 } from './disabled_writes';
 import {fetchJsonResult} from './http';
 import type {FieldSize} from './manifest';
+import {requestSimDisable} from './sim_ds';
 
 export const AUTO_OVERLAY_POLL_INTERVAL_MS = 500;
 export const RESET_IDLE_POLL_INTERVAL_MS = 25;
 export const RESET_IDLE_MAX_ATTEMPTS = 8;
+// How long the bridge may take to see that the robot has been disabled.
+export const SIM_DISABLE_POLL_INTERVAL_MS = 50;
+export const SIM_DISABLE_MAX_ATTEMPTS = 40;
 export const DEFAULT_FIELD_LENGTH_M = 16.0;
 export const DEFAULT_FIELD_WIDTH_M = 8.0;
 export const DEFAULT_START_POSE_TOLERANCE_M = 0.5;
@@ -37,6 +41,18 @@ export type AutoOverlaySleepFn = (ms: number) => Promise<void>;
 
 const defaultSleep: AutoOverlaySleepFn = ms =>
     new Promise(resolve => setTimeout(resolve, ms));
+
+// Retries a 409 conflict after requesting disable only when telemetry has not
+// yet reflected the disable ("robot enabled"). E-Stop conflicts cannot clear
+// without an explicit Clear E-Stop, so fail fast instead of spinning 2 s.
+function isRetryableResetConflict(
+    res: {ok: boolean; status: number; body: unknown}): boolean {
+  if (res.ok || res.status !== 409) return false;
+  const {error: errText} = parseWriteErrorPayload(res.body);
+  const normalized = errText.toLowerCase();
+  if (normalized.includes('e-stop') || normalized.includes('estop')) return false;
+  return normalized === '' || normalized.includes('enabled');
+}
 
 export type AllianceFlipMode = 'rotate'|'mirror';
 
@@ -151,7 +167,8 @@ export interface AutoOverlayActions {
   stageAtStartPose: (
       routine: EnrichedAutoRoutine,
       alliance: string|null|undefined,
-      fallbackField?: FieldSize|null) => Promise<boolean>;
+      fallbackField?: FieldSize|null,
+      disableFirst?: boolean) => Promise<boolean>;
   selectAndMaybeStage: (
       routineIndex: number,
       options: {
@@ -562,8 +579,8 @@ export class AutoOverlayStore {
     this.actions = {
       refresh: () => this.refresh(),
       selectRoutine: (idx, seedPose = false) => this.selectRoutine(idx, seedPose),
-      stageAtStartPose: (routine, alliance, fallbackField) =>
-          this.stageAtStartPose(routine, alliance, fallbackField),
+      stageAtStartPose: (routine, alliance, fallbackField, disableFirst) =>
+          this.stageAtStartPose(routine, alliance, fallbackField, disableFirst),
       selectAndMaybeStage: (idx, options) => this.selectAndMaybeStage(idx, options),
       clearFeedback: () => this.clearFeedback()
     };
@@ -747,13 +764,14 @@ export class AutoOverlayStore {
     return false;
   }
 
-  // Teleports the simulated chassis via POST /api/sim/reset_pose to the
-  // alliance-flipped start pose, then calls POST /api/auto/select with
+  // Starts a new simulated match via POST /api/sim/reset_pose, with the robot at
+  // the alliance-flipped start pose and every game piece back in place, then calls POST /api/auto/select with
   // seed_pose: true so both MuJoCo and the pose estimator lock onto the mark.
   async stageAtStartPose(
       routine: EnrichedAutoRoutine,
       alliance: string|null|undefined,
-      fallbackField?: FieldSize|null): Promise<boolean> {
+      fallbackField?: FieldSize|null,
+      disableFirst = false): Promise<boolean> {
     if (!this.snapshot.resetPoseAvailable) {
       this.setError('Sim staging is unavailable on this connection');
       return false;
@@ -782,105 +800,129 @@ export class AutoOverlayStore {
       feedbackNote: ''
     });
 
-    const resetPayload: SimResetPoseRequest = {
-      x_m: targetPose.x_m,
-      y_m: targetPose.y_m,
-      yaw_rad: targetPose.yaw_rad
-    };
-    const resetRes = await fetchJsonResult(`${this.bridgeHttpUrl}/api/sim/reset_pose`, {
-      jsonBody: resetPayload,
-      fetchFn: this.fetchFn
-    });
-
-    if (!resetRes.ok) {
-      if (resetRes.networkError) {
-        this.setError('Cannot reach bridge to stage sim chassis', {offline: true, stagingBusy: false});
-        return false;
-      }
-      const {error: errText} = parseWriteErrorPayload(resetRes.body);
-      const fallbackMsg = resetRes.status === 409 ?
-          'Disable robot (and clear E-stop) before staging start pose' :
-          resetRes.status === 405 ?
-          'Sim staging is only available in --sim mode' :
-          `Sim reset pose failed (HTTP ${resetRes.status})`;
-      this.setError(errText || fallbackMsg, {stagingBusy: false});
-      return false;
-    }
-
-    const resetOk = parseSimResetPoseSuccess(resetRes.body);
-    if (!resetOk) {
-      this.setError('Unexpected /api/sim/reset_pose response', {stagingBusy: false});
-      return false;
-    }
-
-    const data = this.snapshot.data;
-    if (!data || !data.writes_enabled) {
-      this.patchState({
-        offline: false,
-        stagingBusy: false,
-        feedbackError: '',
-        feedbackNote: `Staged sim chassis for ${routine.name} (#${resetOk.reset_nonce})`
-      });
-      void this.refresh();
-      return true;
-    }
-
-    // After a completed, aborted, or paused mid-run auto (HOLD/ABORTED/DRIVE/…),
-    // POST /api/sim/reset_pose advances the simulated match number on
-    // sim_gateway's next tick so autonomous resets back to IDLE (~10-25 ms).
-    // Always probe /api/auto briefly (never trusting the cached poll snapshot,
-    // which may still show IDLE right after disabling) until autonomous no
-    // longer holds a prior run (!autoRunHoldsSelection) before issuing
-    // POST /api/auto/select so the autonomous node accepts the new selection &
-    // pose seed cleanly.
-    for (let attempt = 0; attempt < RESET_IDLE_MAX_ATTEMPTS; attempt++) {
-      await this.sleepFn(RESET_IDLE_POLL_INTERVAL_MS);
-      const probe = await fetchJsonResult(`${this.bridgeHttpUrl}/api/auto`, {
-        cache: 'no-store',
+    try {
+      const resetPayload: SimResetPoseRequest = {
+        x_m: targetPose.x_m,
+        y_m: targetPose.y_m,
+        yaw_rad: targetPose.yaw_rad
+      };
+      const postReset = () => fetchJsonResult(`${this.bridgeHttpUrl}/api/sim/reset_pose`, {
+        jsonBody: resetPayload,
         fetchFn: this.fetchFn
       });
-      if (!probe.ok) continue;
-      const parsedProbe = parseEnrichedAutoResponse(probe.body);
-      if (parsedProbe && !autoRunHoldsSelection(parsedProbe)) {
-        this.patchState({data: parsedProbe});
-        break;
+      if (disableFirst) {
+        const disableRes = await requestSimDisable(
+            this.bridgeHttpUrl, isRedAlliance(alliance) ? 'red' : 'blue', this.fetchFn);
+        if (!disableRes.ok) {
+          this.setError(disableRes.error, {
+            offline: disableRes.networkError === true ? true : this.snapshot.offline,
+            stagingBusy: false
+          });
+          return false;
+        }
+      }
+      let resetRes = await postReset();
+      // The bridge refuses (409 "robot enabled") until telemetry shows the robot disabled.
+      for (let attempt = 1; disableFirst && isRetryableResetConflict(resetRes) &&
+               attempt < SIM_DISABLE_MAX_ATTEMPTS; attempt++) {
+        await this.sleepFn(SIM_DISABLE_POLL_INTERVAL_MS);
+        resetRes = await postReset();
+      }
+
+      if (!resetRes.ok) {
+        if (resetRes.networkError) {
+          this.setError('Cannot reach bridge to stage sim chassis', {offline: true, stagingBusy: false});
+          return false;
+        }
+        const {error: errText} = parseWriteErrorPayload(resetRes.body);
+        const fallbackMsg = resetRes.status === 409 ?
+            'Disable the robot (and clear E-stop) before resetting the sim' :
+            resetRes.status === 405 ?
+            'Sim staging is only available in --sim mode' :
+            `Sim reset pose failed (HTTP ${resetRes.status})`;
+        this.setError(errText || fallbackMsg, {stagingBusy: false});
+        return false;
+      }
+
+      const resetOk = parseSimResetPoseSuccess(resetRes.body);
+      if (!resetOk) {
+        this.setError('Unexpected /api/sim/reset_pose response', {stagingBusy: false});
+        return false;
+      }
+
+      const data = this.snapshot.data;
+      if (!data || !data.writes_enabled) {
+        this.patchState({
+          offline: false,
+          stagingBusy: false,
+          feedbackError: '',
+          feedbackNote: `Sim reset for ${routine.name} (#${resetOk.reset_nonce})`
+        });
+        void this.refresh();
+        return true;
+      }
+
+      // After a completed, aborted, or paused mid-run auto (HOLD/ABORTED/DRIVE/…),
+      // POST /api/sim/reset_pose advances the simulated match number on
+      // sim_gateway's next tick so autonomous resets back to IDLE (~10-25 ms).
+      // Always probe /api/auto briefly (never trusting the cached poll snapshot,
+      // which may still show IDLE right after disabling) until autonomous no
+      // longer holds a prior run (!autoRunHoldsSelection) before issuing
+      // POST /api/auto/select so the autonomous node accepts the new selection &
+      // pose seed cleanly.
+      for (let attempt = 0; attempt < RESET_IDLE_MAX_ATTEMPTS; attempt++) {
+        await this.sleepFn(RESET_IDLE_POLL_INTERVAL_MS);
+        const probe = await fetchJsonResult(`${this.bridgeHttpUrl}/api/auto`, {
+          cache: 'no-store',
+          fetchFn: this.fetchFn
+        });
+        if (!probe.ok) continue;
+        const parsedProbe = parseEnrichedAutoResponse(probe.body);
+        if (parsedProbe && !autoRunHoldsSelection(parsedProbe)) {
+          this.patchState({data: parsedProbe});
+          break;
+        }
+      }
+
+      const selectRes = await fetchJsonResult(`${this.bridgeHttpUrl}/api/auto/select`, {
+        jsonBody: {routine_index: routine.index, seed_pose: true},
+        fetchFn: this.fetchFn
+      });
+
+      if (selectRes.ok) {
+        const ack = parseAutoSelectAck(selectRes.body);
+        const current = this.snapshot.data ?? data;
+        this.patchState({
+          offline: false,
+          stagingBusy: false,
+          selectedIndex: ack ? ack.requested_index : routine.index,
+          feedbackError: '',
+          feedbackNote: `Sim reset for ${routine.name} (#${resetOk.reset_nonce})`,
+          data: ack ? {
+            ...current,
+            disabled_gate: ack.disabled_gate,
+            requested_index: ack.requested_index,
+            last_request_id: ack.request_id
+          } : current
+        });
+        void this.refresh();
+        return true;
+      }
+
+      const {error: selectErr, gate} = parseWriteErrorPayload(selectRes.body);
+      const current = this.snapshot.data ?? data;
+      this.setError(
+          selectRes.networkError ?
+              'Staged chassis, but bridge became unreachable while seeding pose' :
+              `Staged chassis, but auto select/seed failed: ${selectErr || `HTTP ${selectRes.status}`}`,
+          {stagingBusy: false, data: gate ? {...current, disabled_gate: gate} : current});
+      void this.refresh();
+      return false;
+    } finally {
+      if (this.snapshot.stagingBusy) {
+        this.patchState({stagingBusy: false});
       }
     }
-
-    const selectRes = await fetchJsonResult(`${this.bridgeHttpUrl}/api/auto/select`, {
-      jsonBody: {routine_index: routine.index, seed_pose: true},
-      fetchFn: this.fetchFn
-    });
-
-    if (selectRes.ok) {
-      const ack = parseAutoSelectAck(selectRes.body);
-      const current = this.snapshot.data ?? data;
-      this.patchState({
-        offline: false,
-        stagingBusy: false,
-        selectedIndex: ack ? ack.requested_index : routine.index,
-        feedbackError: '',
-        feedbackNote: `Staged & seeded ${routine.name} (#${resetOk.reset_nonce})`,
-        data: ack ? {
-          ...current,
-          disabled_gate: ack.disabled_gate,
-          requested_index: ack.requested_index,
-          last_request_id: ack.request_id
-        } : current
-      });
-      void this.refresh();
-      return true;
-    }
-
-    const {error: selectErr, gate} = parseWriteErrorPayload(selectRes.body);
-    const current = this.snapshot.data ?? data;
-    this.setError(
-        selectRes.networkError ?
-            'Staged chassis, but bridge became unreachable while seeding pose' :
-            `Staged chassis, but auto select/seed failed: ${selectErr || `HTTP ${selectRes.status}`}`,
-        {stagingBusy: false, data: gate ? {...current, disabled_gate: gate} : current});
-    void this.refresh();
-    return false;
   }
 
   async selectAndMaybeStage(

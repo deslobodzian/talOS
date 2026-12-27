@@ -327,10 +327,106 @@ void SimHardware::Impl::Collect() {
   }
 }
 
+template <class Fn>
+void SimHardware::Impl::PeekUnread(std::string_view node, Fn&& fn) const {
+  const std::string topic = hardware::RequestTopic(node);
+  const std::uint64_t timeout_us = config.hardware.command_timeout_us;
+  const std::uint64_t external_epoch = ExternalEpoch(last_gateway_epoch);
+  for (const auto& owner : merger.owners()) {
+    if (owner.topic != topic) continue;
+    const std::uint64_t count =
+        SimAccess::message_count(sim, owner.topic, sizeof(Packet));
+    for (std::uint64_t cursor = owner.cursor; cursor < count; ++cursor) {
+      Packet packet{};
+      SimAccess::read_raw(sim, owner.topic, sizeof packet, cursor, &packet);
+      hardware::Command command{};
+      if (!hardware::Decode(packet.bytes(), command)) continue;
+      if (command.config_id != config_id || command.boot_id != boot_id ||
+          command.epoch != external_epoch ||
+          !owner.merge.Admits(command.observed_time_us, latest_sample_us,
+                              timeout_us) ||
+          !CommandMerger::OwnsRequestDevices(owner, command)) {
+        continue;
+      }
+      fn(command);
+    }
+    break;
+  }
+}
+
+hardware::MotorRequest SimHardware::Impl::RawMotor(std::string_view node,
+                                                   std::uint16_t id) {
+  if (physics == nullptr) {
+    Collect();
+    return merger.RawMotor(id);
+  }
+  hardware::MotorRequest out = merger.RawMotor(id);
+  PeekUnread(node, [&](const hardware::Command& command) {
+    for (std::size_t i = 0; i < command.count; ++i) {
+      if (command.motors[i].id == id) out = command.motors[i];
+    }
+  });
+  return out;
+}
+
+bool SimHardware::Impl::RawDigitalOutput(std::string_view node,
+                                         std::uint16_t id) {
+  if (physics == nullptr) {
+    Collect();
+    return merger.RawDigitalOutput(id);
+  }
+  bool out = merger.RawDigitalOutput(id);
+  PeekUnread(node, [&](const hardware::Command& command) {
+    for (std::size_t i = 0; i < command.digital_output_count; ++i) {
+      if (command.digital_outputs[i].id == id) {
+        out = command.digital_outputs[i].value;
+      }
+    }
+  });
+  return out;
+}
+
+std::optional<double> SimHardware::Impl::RawPwm(std::string_view node,
+                                                std::uint16_t id) {
+  if (physics == nullptr) {
+    Collect();
+    return merger.RawPwm(id);
+  }
+  std::optional<double> out = merger.RawPwm(id);
+  PeekUnread(node, [&](const hardware::Command& command) {
+    for (std::size_t i = 0; i < command.pwm_output_count; ++i) {
+      if (command.pwm_outputs[i].id == id) {
+        out = command.pwm_outputs[i].mode == hardware::PwmMode::kOff
+                  ? std::nullopt
+                  : std::optional<double>{command.pwm_outputs[i].output};
+      }
+    }
+  });
+  return out;
+}
+
+hardware::LedRequest SimHardware::Impl::RawLed(std::string_view node,
+                                               std::uint16_t id) {
+  if (physics == nullptr) {
+    Collect();
+    return merger.RawLed(id);
+  }
+  hardware::LedRequest out = merger.RawLed(id);
+  PeekUnread(node, [&](const hardware::Command& command) {
+    for (std::size_t i = 0; i < command.led_count; ++i) {
+      if (command.leds[i].id == id) out = command.leds[i];
+    }
+  });
+  return out;
+}
+
 void SimHardware::Impl::Publish() {
   if (!gateway) return;
   const bool enable_edge = first_tick_done && (enabled != last_ticked_enabled);
-  if (!enable_edge) Collect();
+  // A physics plant moves under the last tick's command: like the RoboRIO it
+  // takes a new one only once the tick has read its devices.
+  const bool collect_after = enable_edge || physics != nullptr;
+  if (!collect_after) Collect();
   const std::uint64_t sample_time_us = GatewayUs(latency);
   backend.SetSimNowUs(Micros(sim.now()));
   gateway->Tick(sample_time_us, enabled);
@@ -346,7 +442,7 @@ void SimHardware::Impl::Publish() {
     last_gateway_epoch = state.epoch;
     merger.Reset();
   }
-  if (enable_edge) Collect();
+  if (collect_after) Collect();
   state.epoch = ExternalEpoch(state.epoch);
 
   if (lost_states > 0) {
@@ -362,7 +458,11 @@ void SimHardware::Impl::Publish() {
       static_cast<std::uint32_t>(hardware::Encode(state, packet.data));
   sim.publish(hardware::kStateTopic, packet);
   ++states_sent;
-  if (ds_packet) PublishDriverStation(*ds_packet);
+  if (ds_packet) {
+    driver_station::DriverStationData ds = *ds_packet;
+    if (stamp_driver_station) stamp_driver_station(ds);
+    PublishDriverStation(ds);
+  }
 
   // In-process SimHardware knows the exact clock relation. Keep the normal
   // convergence gate, but publish truth rather than a one-way delay guess.

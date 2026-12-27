@@ -30,6 +30,7 @@
 #include "talOS/hardware/sim_rings.h"
 #include "talOS/simulation/mujoco/plant_internal.h"
 #include "talOS/simulation/mujoco/scripted_shooter.h"
+#include "talOS/simulation/mujoco/tag_layout_origin.h"
 
 namespace talos::simulation::mujoco {
 
@@ -491,7 +492,9 @@ void MujocoGatewayExtension::Configure(
         .body_id = pm.body_id,
         .target_ignore_body_id = pm.body_id,
         .object_class = world::ObjectClass::GamePiece,
-        .class_id = pm.class_id,
+        // From 1: a detection's 0 is "type unknown", which the world tracker
+        // lets join a track of any type.
+        .class_id = pm.class_id + 1U,
         .radius_m = target_radius_m,
     });
   }
@@ -503,6 +506,12 @@ void MujocoGatewayExtension::Configure(
     inputs.push_back({.input = input.name.str(),
                       .sensor = input.sim_sensor.sensor,
                       .closed_reads = input.sim_sensor.closed_reads});
+  }
+  std::vector<hardware::sim::PhysicsSimBackend::WorldRange> ranges;
+  for (const hardware::SensorConfig& sensor : config.hardware.sensors) {
+    if (sensor.sim_sensor.sensor.empty()) continue;
+    ranges.push_back(
+        {.range = sensor.name.str(), .sensor = sensor.sim_sensor.sensor});
   }
   // World rules, before the plant's first step: manipulators first (so a piece
   // handed off to a shooter inlet is launched in the same step), then the
@@ -639,6 +648,10 @@ void MujocoGatewayExtension::Configure(
           vision_cfg.field_layout +
           "': missing non-empty 'tags' or 'field-tags' array");
     }
+    const bool blue_wall_origin =
+        UsesBlueWallOrigin(root, *tags_arr, layout_length_m, layout_width_m,
+                           "[simulation.mujoco.vision] field_layout '" +
+                               vision_cfg.field_layout + "'");
     std::unordered_set<int> seen_tag_ids;
     new_vision_tags.reserve(tags_arr->size());
     for (std::size_t idx = 0; idx < tags_arr->size(); ++idx) {
@@ -678,10 +691,8 @@ void MujocoGatewayExtension::Configure(
         throw std::invalid_argument(where + ": rotation missing quaternion");
       }
       const auto& q = rot.at("quaternion");
-      const double tx =
-          RequireJsonFiniteNumber(tr, "x", where + ".translation");
-      const double ty =
-          RequireJsonFiniteNumber(tr, "y", where + ".translation");
+      double tx = RequireJsonFiniteNumber(tr, "x", where + ".translation");
+      double ty = RequireJsonFiniteNumber(tr, "y", where + ".translation");
       const double tz =
           RequireJsonFiniteNumber(tr, "z", where + ".translation");
       double qw = RequireJsonFiniteNumber(q, "W", where + ".quaternion");
@@ -696,6 +707,17 @@ void MujocoGatewayExtension::Configure(
       qx /= qn;
       qy /= qn;
       qz /= qn;
+      if (blue_wall_origin) {
+        // Half a turn about the field's centre: that frame's +X points at the
+        // Blue wall, this one's away from it.
+        tx = 0.5 * layout_length_m - tx;
+        ty = 0.5 * layout_width_m - ty;
+        const std::array<double, 4> q_wall = {qw, qx, qy, qz};
+        qw = -q_wall[3];
+        qx = -q_wall[2];
+        qy = q_wall[1];
+        qz = q_wall[0];
+      }
       double tag_size = vision_cfg.tag_size_m;
       if (item.contains("size")) {
         tag_size = RequireJsonFiniteNumber(item, "size", where);
@@ -893,7 +915,7 @@ void MujocoGatewayExtension::Configure(
   std::optional<ipc::Publisher<::sim::VisionVisibility>> new_vision_publisher;
   std::optional<ipc::Publisher<world::ObjectDetectionFrame>>
       new_detections_publisher;
-  if (!options_.tests_only_skip_writes) {
+  if (!options_.tests_only_skip_writes && !options_.sink) {
     new_publisher.emplace(::sim::topics::kMatchState);
     new_pieces_publisher.emplace(
         ::sim::topics::kPieces,
@@ -914,6 +936,7 @@ void MujocoGatewayExtension::Configure(
   // Commit: nothing below throws.
   backend.SetPlant(new_plant.get());
   backend.SetWorldInputs(std::move(inputs));
+  backend.SetWorldRanges(std::move(ranges));
   rules_ = std::move(new_rules);
   game_ = std::move(new_game);
   manipulators_ = new_manipulators;

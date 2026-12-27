@@ -33,10 +33,10 @@ import type {DriverStationMode} from '../../data/types';
 import {phaseFromSeries} from '../robot';
 import type {PanelDefinition, PanelProps} from '../types';
 import {computeAutoRunElapsedS, discoverAutoTelemetry} from './model';
-import {AutoPanelView, type AutoViewProps} from './view';
+import {AutoPanelView, compactStepLabel, type AutoViewProps} from './view';
 import './auto.css';
 
-export {AutoPanelView};
+export {AutoPanelView, compactStepLabel};
 export type {AutoViewProps};
 
 export type AutoConfig = {
@@ -197,7 +197,8 @@ function AutoPanel({config, setConfig}: PanelProps<AutoConfig>) {
 
   const handleStageAtStartPose = () => {
     if (!selectedRoutine) return;
-    void overlayActions.stageAtStartPose(selectedRoutine, alliance, manifest?.field ?? null);
+    void overlayActions.stageAtStartPose(
+        selectedRoutine, alliance, manifest?.field ?? null, /*disableFirst=*/!canStageNow);
   };
 
   const handleSeedPoseOnly = () => {

@@ -20,10 +20,12 @@ cc_library(
     name = "gateway_main",
     srcs = [
         "gateway_cli.cc",
-        "gateway_internal.h",
         "gateway_main.cc",
     ],
-    hdrs = ["gateway_main.h"],
+    hdrs = [
+        "gateway_internal.h",
+        "gateway_main.h",
+    ],
     visibility = ["//talOS/simulation:__subpackages__"],
     deps = [
         ":gamepad",

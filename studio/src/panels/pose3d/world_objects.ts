@@ -14,6 +14,7 @@ import {
   type WorldObjectEntry,
   type WorldStateView
 } from '../../data/world_state';
+import type {PiecesSnapshot} from '../../data/pieces';
 import {
   BADGE_SCALE_X_M,
   BADGE_SCALE_Y_M,
@@ -46,6 +47,7 @@ import {
   VELOCITY_LOOKAHEAD_S,
   WORLD_COLORS
 } from './world_object_builders';
+import {trackedPieceClass, TrackedPieceShapes} from './world_piece_shapes';
 
 export {
   buildWorldObjectsGroup,
@@ -163,6 +165,10 @@ export class WorldObjectsPool {
   private readonly confirmedPiecesMesh: THREE.InstancedMesh;
   private readonly tentativePiecesMesh: THREE.InstancedMesh;
 
+  // The pieces whose type the simulator lists; the meshes above draw the rest.
+  private readonly confirmedShapes = new TrackedPieceShapes('world-typed-pieces-confirmed');
+  private readonly tentativeShapes = new TrackedPieceShapes('world-typed-pieces-tentative');
+
   private readonly robotMaterials = new Map<string, RobotMaterialSet>();
   private readonly objectiveMaterials = new Map<string, ObjectiveMaterialSet>();
   private readonly velocityMaterials = new Map<boolean, VelocityMaterialSet>();
@@ -175,6 +181,8 @@ export class WorldObjectsPool {
   private readonly _activeIds = new Set<number>();
   private readonly _confirmedPieces: WorldObjectEntry[] = [];
   private readonly _tentativePieces: WorldObjectEntry[] = [];
+  private readonly _confirmedTyped: WorldObjectEntry[] = [];
+  private readonly _tentativeTyped: WorldObjectEntry[] = [];
   private readonly _dirVec = new THREE.Vector3();
   private readonly trackConfirmState =
       new Map<number, {confirmed: boolean; coastedSinceMs: number|null}>();
@@ -230,6 +238,7 @@ export class WorldObjectsPool {
     this.tentativePiecesMesh.count = 0;
     this.tentativePiecesMesh.visible = false;
     this.group.add(this.tentativePiecesMesh);
+    this.group.add(this.confirmedShapes.group, this.tentativeShapes.group);
   }
 
   private getRobotMaterials(
@@ -768,6 +777,8 @@ export class WorldObjectsPool {
         showMeta: boolean;
         stale?: boolean;
         simPiecesActive?: boolean;
+        // The simulated pieces, whose types give tracked pieces their looks.
+        pieces?: PiecesSnapshot|null;
         nowMs?: number;
         coastHysteresisMs?: number;
         absentGraceMs?: number;
@@ -805,6 +816,8 @@ export class WorldObjectsPool {
               PIECE_TENTATIVE_OPACITY, 1)) {
         dirty = true;
       }
+      if (this.confirmedShapes.clear()) dirty = true;
+      if (this.tentativeShapes.clear()) dirty = true;
       if (this.pruneRetired(EMPTY_ID_SET)) dirty = true;
       return dirty;
     }
@@ -822,6 +835,8 @@ export class WorldObjectsPool {
     this._activeIds.clear();
     this._confirmedPieces.length = 0;
     this._tentativePieces.length = 0;
+    this._confirmedTyped.length = 0;
+    this._tentativeTyped.length = 0;
 
     for (const obj of world.objects) {
       this._activeIds.add(obj.track_id);
@@ -829,8 +844,9 @@ export class WorldObjectsPool {
       if (obj.object_class === WORLD_OBJECT_CLASS.GamePiece) {
         if (this.removeRobot(obj.track_id)) dirty = true;
         if (this.removeObjective(obj.track_id)) dirty = true;
-        if (confirmed) this._confirmedPieces.push(obj);
-        else this._tentativePieces.push(obj);
+        const typed = halo && trackedPieceClass(obj, options.pieces) !== null;
+        if (confirmed) (typed ? this._confirmedTyped : this._confirmedPieces).push(obj);
+        else (typed ? this._tentativeTyped : this._tentativePieces).push(obj);
       } else if (obj.object_class === WORLD_OBJECT_CLASS.RobotBlue) {
         if (this.removeObjective(obj.track_id)) dirty = true;
         if (this.updateRobotEntry(obj, WORLD_COLORS.robotBlue, confirmed, stale)) dirty = true;
@@ -871,6 +887,16 @@ export class WorldObjectsPool {
             radiusScale)) {
       dirty = true;
     }
+    if (this.confirmedShapes.update(
+            this._confirmedTyped, options.pieces,
+            stale ? PIECE_HALO_STALE_OPACITY : PIECE_HALO_CONFIRMED_OPACITY, radiusScale)) {
+      dirty = true;
+    }
+    if (this.tentativeShapes.update(
+            this._tentativeTyped, options.pieces,
+            stale ? PIECE_HALO_STALE_OPACITY : PIECE_HALO_TENTATIVE_OPACITY, radiusScale)) {
+      dirty = true;
+    }
 
     if (this.pruneRetired(this._activeIds)) dirty = true;
     return dirty;
@@ -886,8 +912,12 @@ export class WorldObjectsPool {
     this.pruneRetired(EMPTY_ID_SET);
     this.group.remove(this.confirmedPiecesMesh);
     this.group.remove(this.tentativePiecesMesh);
+    this.group.remove(this.confirmedShapes.group);
+    this.group.remove(this.tentativeShapes.group);
     this.confirmedPiecesMesh.dispose();
     this.tentativePiecesMesh.dispose();
+    this.confirmedShapes.dispose();
+    this.tentativeShapes.dispose();
     this.confirmedPieceMat.dispose();
     this.tentativePieceMat.dispose();
 

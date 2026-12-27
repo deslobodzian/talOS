@@ -739,6 +739,22 @@ TEST(AutoCoordinatorTest, BadConfigFailsConstructionNamingExactKey) {
        "routines = ['a']\n[subsystems.autonomous.pose.p1]\n"
        "x_m = 100.0\ny_m = 2.0\nyaw_rad = 0.0\n"
        "[subsystems.autonomous.routine.a]\nsteps = []"},
+      {"pose.p1.max_linear_mps",
+       "routines = ['a']\n[subsystems.autonomous.pose.p1]\n"
+       "x_m = 2.0\ny_m = 2.0\nyaw_rad = 0.0\nmax_linear_mps = 0.0\n"
+       "[subsystems.autonomous.routine.a]\nsteps = []"},
+      {"pose.p1.max_linear_mps",
+       "routines = ['a']\n[subsystems.autonomous.pose.p1]\n"
+       "x_m = 2.0\ny_m = 2.0\nyaw_rad = 0.0\nmax_linear_mps = 100.0\n"
+       "[subsystems.autonomous.routine.a]\nsteps = []"},
+      {"pose.p1.position_tolerance_m",
+       "routines = ['a']\n[subsystems.autonomous.pose.p1]\n"
+       "x_m = 2.0\ny_m = 2.0\nyaw_rad = 0.0\nposition_tolerance_m = 0.0\n"
+       "[subsystems.autonomous.routine.a]\nsteps = []"},
+      {"pose.p1.position_tolerance_m",
+       "routines = ['a']\n[subsystems.autonomous.pose.p1]\n"
+       "x_m = 2.0\ny_m = 2.0\nyaw_rad = 0.0\nposition_tolerance_m = 5.0\n"
+       "[subsystems.autonomous.routine.a]\nsteps = []"},
       {"drive_timeout_s",
        "routines = ['a']\ndrive_timeout_s = 0.0\n"
        "[subsystems.autonomous.routine.a]\nsteps = []"},

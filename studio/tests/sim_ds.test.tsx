@@ -22,9 +22,13 @@ import {
   KEYBOARD_TURN_DECEL_RATE,
   KEYBOARD_TURN_SCALE,
   mapBrowserGamepad,
+  nextVirtualPov,
+  virtualControllerConnected,
   mapDpadToPov,
   parseSimCapabilities,
   parseSimDsStatus,
+  registerSimDisableHandler,
+  requestSimDisable,
   SIM_DS_HEARTBEAT_MS,
   stepKeyboardDrive,
   zeroKeyboardDriveState,
@@ -39,6 +43,7 @@ import {
 import {listPanelIds} from '../src/layout/tree';
 import {panelById} from '../src/panels/registry';
 import {
+  applySimDsDisableControlState,
   createSimDsFlushQueue,
   createSimDsKeyDownHandler,
   postSimDsPayload,
@@ -70,6 +75,7 @@ function baseViewProps(overrides: Partial<SimDsViewProps> = {}): SimDsViewProps 
     axes: [0, 0, 0, 0, 0, 0],
     buttonsMask: 0,
     virtualButtonsMask: 0,
+    virtualPov: -1,
     lastSequence: 12,
     error: '',
     actual: {mode: 'teleop', enabled: true, alliance: 'Blue'},
@@ -83,9 +89,27 @@ function baseViewProps(overrides: Partial<SimDsViewProps> = {}): SimDsViewProps 
     onToggleKeyboard() {},
     onSelectAxisProfile() {},
     onVirtualButtonChange() {},
+    onVirtualPovChange() {},
     ...overrides
   };
 }
+
+// REQ-DEV-05: every button and D-pad direction can be held from the page.
+test('SimDsPanelView offers all eight buttons and D-pad directions, and shows the held one', () => {
+  const html = renderToStaticMarkup(<SimDsPanelView {...baseViewProps({virtualPov: 180})}/>);
+  for (let n = 1; n <= 8; n++) assert.match(html, new RegExp(`Hold button ${n}"`));
+  for (const deg of [0, 45, 90, 135, 180, 225, 270, 315]) {
+    assert.match(html, new RegExp(
+        `aria-pressed="${deg === 180}" aria-label="Hold D-pad ${deg} degrees"`));
+  }
+  // The controller is plugged in before any pad is held, or the robot never arms it.
+  const idle = {controlling: true, keyboardEnabled: false, gamepadConnected: false};
+  assert.equal(virtualControllerConnected(idle), true);
+  assert.equal(virtualControllerConnected({...idle, controlling: false}), false);
+  assert.equal(nextVirtualPov(-1, 180, true), 180);
+  assert.equal(nextVirtualPov(180, 180, false), -1);
+  assert.equal(nextVirtualPov(90, 180, false), 90, 'a late release keeps the newer pad');
+});
 
 // REQ-DEV-05
 test('computeKeyboardJoystick maps WASD/Arrows, Q/E turn profiles, and buttons 1..8', () => {
@@ -385,7 +409,7 @@ test('postSimDsPayload dispatches POST /api/sim/ds and classifies 200, 503, 405,
 });
 
 // REQ-DEV-05, REQ-SAFE-35
-test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + robot, and SSR states stay honest', () => {
+test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + auto, and SSR states stay honest', () => {
   const registered = panelById('sim_ds');
   assert.ok(registered);
   assert.equal(registered.category, 'Robot');
@@ -394,8 +418,8 @@ test('Sim DS panel is registered, Sim preset wires pose3d + sim_ds + robot, and 
 
   const simPreset = presetByName('Sim');
   assert.ok(simPreset);
-  assert.deepEqual(listPanelIds(buildPresetRoot(simPreset)), ['pose3d', 'sim_ds', 'robot']);
-  assert.ok(!DEFAULT_PAGES.includes('Sim'));
+  assert.deepEqual(listPanelIds(buildPresetRoot(simPreset)), ['pose3d', 'sim_ds', 'auto']);
+  assert.ok(DEFAULT_PAGES.includes('Sim'), 'Sim must be a tab on a first launch');
 
   // 1. Disconnected / static studio: zero active DS controls.
   const disconnectedHtml = renderToStaticMarkup(
@@ -504,6 +528,7 @@ test('SimDsPanel capture-phase keydown preempts Shell bubble shortcuts and respe
   const pressedKeys = new Set<string>();
   const sent: Array<{estop: boolean; force?: boolean; zero?: boolean}> = [];
   let resetCount = 0;
+  let releasePadsCount = 0;
 
   const onKeyDown = createSimDsKeyDownHandler({
     getState: () => state,
@@ -511,6 +536,9 @@ test('SimDsPanel capture-phase keydown preempts Shell bubble shortcuts and respe
     resetKeyboardInput: () => {
       resetCount++;
       pressedKeys.clear();
+    },
+    releasePads: () => {
+      releasePadsCount++;
     },
     pressedKeys,
     sendPayload: async (nextState, extra) => {
@@ -571,16 +599,117 @@ test('SimDsPanel capture-phase keydown preempts Shell bubble shortcuts and respe
   assert.equal(shellSawEvent, 1);
 
   // 3. Space outside text input triggers instant E-stop, calls preventDefault +
-  //    stopPropagation, and never reaches Shell transport play/pause.
+  //    stopPropagation, releases virtual pads, and never reaches Shell transport play/pause.
   const spaceRes = dispatch('Space');
   assert.equal(spaceRes.defaultPrevented, true);
   assert.equal(spaceRes.stopped, true);
   assert.equal(state.estop, true);
   assert.equal(state.enabled, false);
   assert.equal(resetCount, 1);
+  assert.equal(releasePadsCount, 1);
   assert.deepEqual(sent.at(-1), {estop: true, force: true, zero: true});
   assert.equal(shellSawEvent, 1);
 
   unregister();
   assert.equal(calls.find(c => c.phase === 'remove' && c.type === 'keydown')?.capture, true);
+});
+
+// REQ-DEV-05, REQ-SAFE-35: registerSimDisableHandler tracks mounted panels in a
+// Set so unmounting a second SimDsPanel never clears the first panel's handler;
+// requestSimDisable surfaces HTTP/network/handler failures; disabling for Reset
+// Sim preserves mode so Enable stays clickable.
+test('registerSimDisableHandler supports multiple panels, surfaces errors, and preserves mode on disable', async () => {
+  const calls: string[] = [];
+  let fetchCalls = 0;
+  const fallbackFetch = async () => {
+    fetchCalls++;
+    return new Response(JSON.stringify({ok: true, sequence: 1, port: 40000}), {
+      status: 200,
+      headers: {'Content-Type': 'application/json'}
+    });
+  };
+
+  const unregA = registerSimDisableHandler(async () => {
+    calls.push('panel-a');
+    return {ok: true};
+  });
+  const unregB = registerSimDisableHandler(async () => {
+    calls.push('panel-b');
+    return {ok: true};
+  });
+
+  try {
+    // Both mounted panels disable themselves; no fallback HTTP call needed.
+    const bothRes = await requestSimDisable('http://127.0.0.1:5800', 'red', fallbackFetch);
+    assert.deepEqual(bothRes, {ok: true});
+    assert.deepEqual(calls, ['panel-a', 'panel-b']);
+    assert.equal(fetchCalls, 0);
+
+    // Unmounting panel B must NOT clear panel A's handler.
+    calls.length = 0;
+    unregB();
+    const afterUnregB = await requestSimDisable('http://127.0.0.1:5800', 'red', fallbackFetch);
+    assert.deepEqual(afterUnregB, {ok: true});
+    assert.deepEqual(calls, ['panel-a']);
+    assert.equal(fetchCalls, 0);
+
+    // Handler failure is surfaced by requestSimDisable.
+    const unregFail = registerSimDisableHandler(async () => ({
+      ok: false,
+      status: 503,
+      error: 'port not ready'
+    }));
+    try {
+      const failRes = await requestSimDisable('http://127.0.0.1:5800', 'blue', fallbackFetch);
+      assert.equal(failRes.ok, false);
+      if (!failRes.ok) {
+        assert.equal(failRes.status, 503);
+        assert.match(failRes.error, /port not ready/);
+      }
+    } finally {
+      unregFail();
+    }
+  } finally {
+    unregB();
+    unregA();
+  }
+
+  // With no panels mounted, fallback POST /api/sim/ds surfaces HTTP and network failures.
+  const okFallback = await requestSimDisable('http://127.0.0.1:5800', 'blue', fallbackFetch);
+  assert.deepEqual(okFallback, {ok: true});
+  assert.equal(fetchCalls, 1);
+
+  const errFallback = await requestSimDisable(
+      'http://127.0.0.1:5800', 'blue',
+      async () => new Response(JSON.stringify({ok: false, error: 'sim ds locked'}), {status: 405}));
+  assert.equal(errFallback.ok, false);
+  if (!errFallback.ok) {
+    assert.equal(errFallback.status, 405);
+    assert.match(errFallback.error, /sim ds locked/);
+  }
+
+  const netFallback = await requestSimDisable(
+      'http://127.0.0.1:5800', 'blue',
+      async () => { throw new Error('ECONNREFUSED'); });
+  assert.equal(netFallback.ok, false);
+  if (!netFallback.ok) {
+    assert.equal(netFallback.networkError, true);
+  }
+
+  // Disabling for Reset Sim keeps mode (`teleop`/`autonomous`) so Enable stays clickable.
+  const next = applySimDsDisableControlState({
+    controlling: true,
+    mode: 'autonomous',
+    enabled: true,
+    estop: false,
+    alliance: 'red',
+    station: 2,
+    keyboardEnabled: true,
+    axisProfile: 'sim_axis2'
+  });
+  assert.equal(next.controlling, true);
+  assert.equal(next.mode, 'autonomous');
+  assert.equal(next.enabled, false);
+  assert.equal(next.keyboardEnabled, false);
+  assert.equal(next.estop, false);
 });

@@ -8,6 +8,7 @@ load("@rules_python//python:defs.bzl", "py_test")
 
 _GATEWAY_ENTRY = Label("//talOS/simulation/mujoco:gateway_entry.cc")
 _GATEWAY_RUNNER = Label("//talOS/simulation/mujoco:gateway_runner")
+_STEPPED_SIM = Label("//talOS/simulation/mujoco:stepped_sim")
 _NO_GAME_RULES = Label("//talOS/simulation/mujoco:no_game_rules")
 _RUNFILES = Label("@rules_cc//cc/runfiles")
 _FIELD_GLB_PARITY_RUNNER = Label("//talOS/simulation/mujoco:field_glb_parity_test_runner")
@@ -95,6 +96,34 @@ def talos_mujoco_gateway(
         data = all_data,
         local_defines = local_defines,
         deps = deps,
+        **kwargs
+    )
+
+def talos_mujoco_stepped_sim(name, srcs, deps, rules = None, field_model = None, data = [], **kwargs):
+    """Declares a robot's stepped simulator (talOS/simulation/mujoco/stepped_sim.h).
+
+    Args:
+      name: target name.
+      srcs: the main() that lists the robot's nodes and calls RunSteppedSim,
+        compiled with TALOS_MUJOCO_DEFAULT_FIELD, `field_model`'s runfile path.
+      deps: the node libraries.
+      rules: as talos_mujoco_gateway's.
+      field_model: as talos_mujoco_gateway's.
+      data: additional runtime data dependencies.
+      **kwargs: forwarded to `cc_binary`.
+    """
+    field = "$(rlocationpath %s)" % field_model if field_model != None else ""
+    cc_binary(
+        name = name,
+        testonly = True,
+        srcs = srcs,
+        data = data + ([field_model] if field_model != None else []),
+        local_defines = ['TALOS_MUJOCO_DEFAULT_FIELD=\\"%s\\"' % field],
+        deps = deps + [
+            _STEPPED_SIM,
+            rules if rules != None else _NO_GAME_RULES,
+            _RUNFILES,
+        ],
         **kwargs
     )
 

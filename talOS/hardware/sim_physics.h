@@ -28,16 +28,8 @@ namespace talos::hardware::sim {
 // Physics-backed Backend. Implemented out-of-line across sim_physics*.cc.
 class PhysicsSimBackend final : public SimBackendBase {
  public:
-  // A digital input the plant's sensor of that name closes: the input named
-  // `input` reads `closed_reads` while ExternalPlant::input_closed says so,
-  // the opposite otherwise, and ignores SetDigitalInput. Matched by name at
-  // each Configure (a config the bridge pushes included); one whose input
-  // the config does not name is inactive.
-  struct WorldInput {
-    std::string input;
-    std::string sensor;
-    bool closed_reads{false};
-  };
+  using WorldInput = sim::WorldInput;
+  using WorldRange = sim::WorldRange;
 
   // The plant's clock against the Reads' sample times. Each Read adds its
   // interval to a signed remainder and steps the plant the nearest whole
@@ -80,6 +72,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   bool Configure(const Config& config) override;
   bool Apply(std::span<const MotorRequest> commands) override;
   bool Read(State& state) override;
+  bool PositionsArePhysical() const override { return restart_reads_ == 0; }
   void Neutral() override;
   bool ApplyMotorTuning(const MotorTuningRequest& request,
                         MotorTuningAck& out_ack) override;
@@ -107,10 +100,10 @@ class PhysicsSimBackend final : public SimBackendBase {
   double supply_voltage() const { return supply_v_; }
   void SetPowerHealth(double battery_v, bool brownout);
   void RestartController();
-  // Teleports the simulated chassis (external plant or analytic) to
-  // (x_m, y_m, yaw_rad) with zero velocity (sim-only staging, REQ-DEV-05).
+  // Sim-only staging (REQ-DEV-05): moves chassis to (x_m, y_m, yaw_rad).
   bool TeleportChassis(double x_m, double y_m, double yaw_rad);
-
+  // The same, putting the plant's world back too (ExternalPlant::RestartMatch).
+  bool RestartMatch(double x_m, double y_m, double yaw_rad);
   // Explicit reported-gyro overrides (rot/s); does not move physical truth_.
   void SetChassisYawRate(double yaw_rate_rps);
   void SetGyro(double yaw_rot, double yaw_rate_rps);
@@ -131,12 +124,16 @@ class PhysicsSimBackend final : public SimBackendBase {
   // Non-owning external plant bound at the next Configure; nullptr detaches.
   void SetPlant(ExternalPlant* plant);
   void SetWorldInputs(std::vector<WorldInput> inputs);
+  // CANranges that measure through the plant's rangefinders; each overrides
+  // SetCanRange for its sensor. Bound at the next Configure.
+  void SetWorldRanges(std::vector<WorldRange> ranges);
   const PlantTime& plant_time() const { return plant_time_; }
   std::optional<ConfigError> last_config_error() const override {
     return config_error_;
   }
 
  private:
+  bool MoveChassis(double x_m, double y_m, double yaw_rad, bool restart_match);
   struct Profile {
     double profile_pos_rot{};
     double profile_vel_rps{};
@@ -191,6 +188,12 @@ class PhysicsSimBackend final : public SimBackendBase {
     double viscous_damping_nm_per_radps{0.0};
     double static_friction_nm{0.0};
   };
+  // plant_input: its index in the last Bind's inputs, after the world inputs.
+  struct BoundWorldRange {
+    std::size_t sensor;
+    std::size_t plant_input;
+    bool detected{false};
+  };
   struct BoundWorldInput {
     std::size_t input;
     bool closed_reads;
@@ -242,6 +245,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   ConfigError MotorRefusal(std::size_t i, std::string message) const;
   std::optional<ConfigError> PlantRefusal() const;
   void SyncFromPlant();
+  void UpdateWorldRanges();
   void AdvancePlantTime(uint64_t delta_us);
   bool StepPlant(int steps, const std::array<double, kMaxMotors>& raw_volts);
   PlantCurrent PlantCurrentAt(std::size_t i, const PlantDrive& d, double rps,
@@ -319,6 +323,7 @@ class PhysicsSimBackend final : public SimBackendBase {
   std::array<double, kMaxMotors> frame_origin_rot_{};
   std::array<Profile, kMaxMotors> profiles_{};
   std::vector<Module> modules_;
+  int restart_reads_{0};  // 2 at a RestartMatch; the next Read's jump is its
   bool gyro_override_{false};
   bool gyro_attitude_override_{false};
   bool brownout_{false};
@@ -387,6 +392,8 @@ class PhysicsSimBackend final : public SimBackendBase {
   std::array<double, kMaxMotors> plant_amperes_{};
   std::vector<WorldInput> world_inputs_;
   std::vector<BoundWorldInput> bound_world_inputs_;
+  std::vector<WorldRange> world_ranges_;
+  std::vector<BoundWorldRange> bound_world_ranges_;
   std::optional<ConfigError> config_error_;
 };
 

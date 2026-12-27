@@ -53,6 +53,8 @@ import {
   bindRobotMechanisms,
   hasArticulatedWheelBindings
 } from '../src/panels/pose3d/robot_mechanisms';
+import {SwerveSmoothState} from '../src/panels/pose3d/live_interpolator';
+import {cameraRigSnapKey} from '../src/panels/pose3d/scene_controller';
 import {shouldRenderProceduralSwerveWheels} from '../src/panels/pose3d/robot_model';
 import {
   autoLoadBridgeFieldGlb,
@@ -65,6 +67,7 @@ import {
   buildFieldSceneGroup,
   buildGeomGeometry,
   cameraPresetView,
+  robotCameraView,
   quatFromWxyz
 } from '../src/panels/pose3d/scene_geometry';
 import {
@@ -311,6 +314,12 @@ test('scene geometry transforms MuJoCo Z-up primitives and wxyz quaternions accu
   const chase = cameraPresetView('chase', [8, 4], 16, {x: 5, y: 2, z: 0.1, roll: 0, pitch: 0, yaw: 0});
   assert.ok(chase.position[0] < 5 && chase.target[0] > 5);
   assert.ok(chase.position[2] > 1.5);
+
+  // The robot view frames the origin at arm's length, whatever the field size.
+  const side = robotCameraView('side');
+  assert.deepEqual(side.target.slice(0, 2), [0, 0]);
+  assert.ok(side.position[1] < -1 && side.position[0] === 0, 'side looks along +Y');
+  assert.ok(robotCameraView('front').position[0] > 1, 'front faces the robot');
 });
 
 // REQ-DEV-56
@@ -553,6 +562,9 @@ test('Pose3dPanel renders SSR-safely with honest HUD readouts and failure states
   const scene: SimScene = parseSimScene(SAMPLE_SCENE_JSON);
   assert.deepEqual(parsePose3dConfig({}), pose3dPanel.defaultConfig);
   assert.equal(parsePose3dConfig({camera: 'invalid'}).camera, 'iso');
+  assert.equal(parsePose3dConfig({}).view, 'field');
+  assert.equal(parsePose3dConfig({view: 'robot'}).view, 'robot');
+  assert.equal(parsePose3dConfig({robotCamera: 'chase'}).robotCamera, 'iso');
 
   const renderPanel = (input: Parameters<typeof createStaticStudio>[0]) =>
       renderToStaticMarkup(createElement(StudioProvider, {
@@ -595,6 +607,23 @@ test('Pose3dPanel renders SSR-safely with honest HUD readouts and failure states
   assert.match(okHtml, /0\.82 m\/s/);
   assert.match(okHtml, /2\/3/);
   assert.match(okHtml, /Scene 4g · 1c · 3t/);
+
+  // The robot view needs no pose or field, but still says when its data is old.
+  const renderRobotView = (clock_ns: string) => renderToStaticMarkup(createElement(StudioProvider, {
+    studio: createStaticStudio({
+      frames: [makeSnapshot({})],
+      playback: {cursor_ns: '2000000000', clock_ns, connection: 'live'}
+    }),
+    children: createElement(pose3dPanel.component, {
+      config: parsePose3dConfig({view: 'robot'}),
+      setConfig: () => {},
+      instanceId: 'p3d-robot'
+    })
+  }));
+  const robotHtml = renderRobotView('2000000000');
+  assert.match(robotHtml, /Held in place/);
+  assert.doesNotMatch(robotHtml, /Pose unavailable|Robot data STALE|Field Scene|Chase/);
+  assert.match(renderRobotView('6000000000'), /Robot data STALE/);
 
   // 404 absent scene + stale pose never looks healthy.
   const absentStaleHtml = renderPanel({
@@ -815,7 +844,7 @@ test('toggling layers true -> false or clearing fieldGlb/robotGlb triggers deman
   const inv = createCoalescedInvalidator(() => { invalidateCalls++; }, 33, () => 0);
 
   const base: StructuralSceneInput = {
-    layers: {...pose3dPanel.defaultConfig.layers},
+    layers: {...pose3dPanel.defaultConfig.layers, vision: true, worldMeta: true},
     simSceneStatus: 'ready',
     hasSimScene: true,
     fieldGlbRevision: 1,
@@ -1079,4 +1108,55 @@ test('Z-fighting offsets, GLB wheel suppression, preserveDrawingBuffer, and View
   const p2 = stab.stabilize(resolveViewportPoses(estReading, estOnlySnap), 1.30, true);
   assert.equal(p2.primary?.source, 'chassis');
   assert.equal(p2.primary?.pose.x, 5.3);
+});
+
+// REQ-DEV-56: Robot-only view suppresses swerve load bars and slip color cues
+// while still articulating procedural wheels, and keeps the user's robot orbit
+// intact when field metadata changes.
+test('robot-only swerve showForces=false hides load bars & slip cues and cameraRigSnapKey ignores field metadata changes', () => {
+  const scene = parseSimScene(SAMPLE_SCENE_JSON);
+  const robotGeom = resolveRobotGeometry(scene.robot);
+  const modGroup = buildSwerveModulesGroup(robotGeom, {showWheelMeshes: true});
+  const flSteer = modGroup.getObjectByName('steer-fl')!;
+  const flForce = modGroup.getObjectByName('force-fl')!;
+  const flWheel = modGroup.getObjectByName('wheel-fl')!;
+  const tireMat = (flWheel.children[0] as THREE.Mesh).material as THREE.MeshStandardMaterial;
+
+  const slippingWheels = {
+    available: true,
+    wheel_count: 4,
+    wheels: [0, 1, 2, 3].map(index => ({
+      index, steer_rad: 0.45, wheel_speed_rps: 2.0, normal_force_n: 260,
+      slip_mps: 1.5, severity: 'slip' as const
+    }))
+  };
+
+  const swerve = new SwerveSmoothState();
+  // In robotOnly mode (`showForces = false`), steer updates cleanly while load
+  // bars remain hidden and tire stays neutral (no slip highlight).
+  swerve.applyTelemetry(modGroup, slippingWheels, '1000000000', false, 0.0, false, undefined, false);
+  assert.ok(Math.abs(flSteer.rotation.z - 0.45) < 1e-6);
+  assert.equal(flForce.visible, false);
+  assert.equal('#' + tireMat.color.getHexString(), wheelSlipColor('neutral'));
+
+  // Switching to Field mode (`showForces = true`) shows load bar and slip color.
+  swerve.applyTelemetry(modGroup, slippingWheels, '1050000000', false, 0.05, false, undefined, true);
+  assert.equal(flForce.visible, true);
+  assert.equal('#' + tireMat.color.getHexString(), wheelSlipColor('slip'));
+  disposeFieldModel(modGroup);
+
+  // Robot view snap key ignores field centre/span metadata changes.
+  const robotKey1 = cameraRigSnapKey('iso', 'iso', 1, [8.27, 4.02], 18);
+  const robotKey2 = cameraRigSnapKey('iso', 'iso', 1, [0, 0], 12);
+  assert.equal(robotKey1, robotKey2);
+  // Changing robot preset or version still snaps.
+  assert.notEqual(robotKey1, cameraRigSnapKey('iso', 'side', 1, [8.27, 4.02], 18));
+  assert.notEqual(robotKey1, cameraRigSnapKey('iso', 'iso', 2, [8.27, 4.02], 18));
+  // Field view snap key DOES respond to field metadata changes.
+  assert.notEqual(
+      cameraRigSnapKey('iso', null, 1, [8.27, 4.02], 18),
+      cameraRigSnapKey('iso', null, 1, [0, 0], 18));
+  assert.notEqual(
+      cameraRigSnapKey('iso', null, 1, [8.27, 4.02], 18),
+      cameraRigSnapKey('iso', null, 1, [8.27, 4.02], 20));
 });

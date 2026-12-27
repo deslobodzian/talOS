@@ -1,0 +1,6 @@
+namespace stepped_rig;
+
+// What the stepped rig's operator asks of either roller.
+struct RollerTarget {
+  velocity_rps:double;
+}

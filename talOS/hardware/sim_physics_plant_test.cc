@@ -1044,6 +1044,94 @@ TEST(SimPlant, WorldInputReadsThePlantSensor) {
   }
 }
 
+Config CanRangeConfig() {
+  Config cfg = SingleMotorConfig();
+  cfg.digital_inputs.push_back({.id = 3, .name = "intake_beam"});
+  SensorConfig range{};
+  range.id = 4;
+  range.name = "coral_back";
+  range.kind = SensorKind::kCANrange;
+  range.can_id = 1;
+  range.bus = "can_s2";
+  range.proximity_threshold_m = 0.07;
+  range.proximity_hysteresis_m = 0.01;
+  range.min_signal_strength = 8000.0;
+  cfg.sensors.push_back(range);
+  return cfg;
+}
+
+// REQ-DEV-37: a CANrange bound to a plant rangefinder reports its distance,
+// and its proximity trips below threshold - hysteresis and clears above
+// threshold + hysteresis, overriding SetCanRange. It is bound after the world
+// inputs, whose readings it leaves alone.
+TEST(SimPlant, WorldRangeReadsThePlantRangefinder) {
+  const Config cfg = CanRangeConfig();
+  PlantRig rig;
+  rig.backend.SetWorldInputs({{"intake_beam", "beam_rangefinder", false}});
+  rig.backend.SetWorldRanges(
+      {{"coral_back", "back_ray"}, {"missing_range", "other_ray"}});
+  ASSERT_TRUE(rig.Configure(cfg)) << rig.backend.last_config_error()->message;
+  EXPECT_EQ(rig.plant.sensors,
+            (std::vector<std::string>{"beam_rangefinder", "back_ray"}));
+  EXPECT_EQ(rig.plant.ranging, (std::vector<bool>{false, true}));
+  rig.plant.closed[0] = true;
+  rig.backend.SetCanRange(4, 1.5, true);
+  struct Case {
+    std::optional<double> distance_m;
+    double reported_m;
+    bool detected;
+  };
+  for (const Case& c : std::vector<Case>{{0.13, 0.13, false},
+                                         {0.065, 0.065, false},
+                                         {0.055, 0.055, true},
+                                         {0.075, 0.075, true},
+                                         {0.085, 0.085, false},
+                                         {0.0, 0.0, true},
+                                         {std::nullopt, 0.0, false}}) {
+    SCOPED_TRACE(testing::Message()
+                 << "plant distance " << c.distance_m.value_or(-1.0));
+    rig.plant.distance_m[1] = c.distance_m;
+    ASSERT_TRUE(rig.Read());
+    const SensorSample& s = rig.state.sensors[0];
+    EXPECT_TRUE(s.valid);
+    EXPECT_DOUBLE_EQ(s.position_rot, c.reported_m);
+    EXPECT_EQ(s.detected, c.detected);
+    EXPECT_FALSE(rig.state.digital_inputs[0].value);  // closed reads false
+  }
+}
+
+// REQ-DEV-37: the return falls with distance, so a surface inside the
+// proximity threshold but weaker than min_signal_strength is not detected.
+TEST(SimPlant, WorldRangeNeedsItsMinimumSignal) {
+  Config cfg = CanRangeConfig();
+  cfg.sensors[0].proximity_threshold_m = 2.5;
+  PlantRig rig;
+  rig.backend.SetWorldRanges({{"coral_back", "back_ray"}});
+  ASSERT_TRUE(rig.Configure(cfg));
+  rig.plant.distance_m[0] = 1.0;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_TRUE(rig.state.sensors[0].detected);
+  const double near_signal = rig.state.sensors[0].velocity_rps;
+  rig.plant.distance_m[0] = 2.0;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_FALSE(rig.state.sensors[0].detected);
+  EXPECT_LT(rig.state.sensors[0].velocity_rps, near_signal);
+  EXPECT_GT(rig.state.sensors[0].velocity_rps, 0.0);
+}
+
+// REQ-DEV-37
+TEST(SimPlant, RefusesACanRangeBoundTwice) {
+  PlantRig rig;
+  rig.backend.SetWorldRanges({{"coral_back", "a"}, {"coral_back", "b"}});
+  EXPECT_FALSE(rig.Configure(CanRangeConfig()));
+  const auto error = rig.backend.last_config_error();
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->device_name, "coral_back");
+  EXPECT_NE(error->message.find("[sensors.coral_back] sim_sensor"),
+            std::string::npos)
+      << error->message;
+}
+
 // REQ-DEV-37: Large period_us / small step_us cannot wrap PlantMaxSteps to 0 or
 // negative int, and extreme sample_time_us jumps advance cleanly without signed
 // overflow.
@@ -1165,6 +1253,162 @@ TEST(SimPlant, Syncs6DofPlantChassisAndDefaults2DLegacyWz) {
     expect_zero_out_of_plane(rig.backend.truth(),
                              rig.backend.truth().omega_radps);
   }
+}
+
+// REQ-DEV-05, REQ-SAFE-24: putting the simulated mechanisms back at the start
+// of a match is no device reset, so a mechanism keeps the zero it was given and
+// can move in the next run. The same jump at any other time still is one.
+TEST(SimPlant, RestartMatchIsNoDeviceResetButALaterJumpIs) {
+  constexpr double kExtendedRot = 100.0;
+  constexpr uint64_t kTickUs = 5000;
+  PlantRig rig;
+  rig.plant.binds = {"roller"};
+  rig.plant.chassis_state = sim::PlantChassis{};
+  Gateway gateway{SingleMotorConfig(), rig.backend, 1};
+  uint64_t now_us = 0;
+  const auto resets_after_tick = [&] {
+    gateway.Tick(now_us += kTickUs, false);
+    return gateway.snapshot().counters.device_reset_count;
+  };
+  rig.plant.rotors[0].position_rot = kExtendedRot;
+  ASSERT_EQ(resets_after_tick(), 0u);
+  const double extended_rot = gateway.snapshot().motors[0].position_rot;
+  ASSERT_GT(extended_rot, 0.0);
+
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  EXPECT_EQ(resets_after_tick(), 0u);
+  EXPECT_TRUE(gateway.snapshot().motors[0].valid);
+  EXPECT_EQ(gateway.snapshot().motors[0].position_rot, 0.0);
+  EXPECT_EQ(resets_after_tick(), 0u);
+
+  rig.plant.rotors[0].position_rot = kExtendedRot;
+  EXPECT_EQ(resets_after_tick(), 1u);
+}
+
+// REQ-DEV-05, REQ-SAFE-24, REQ-DEV-55: RestartMatch neutralizes active drive,
+// clears CAN-jitter held caches/schedules, frame_origin_rot_, frozen_, and
+// unbound analytic mechanism axes so CAN status jitter cannot carry a stale
+// pre-reset sample past the restart window and trip a spurious device reset on
+// tick 3; Configure() and RestartController() also reset restart_reads_.
+TEST(SimPlant, RestartMatchWithCanJitterClearsStateWithoutSpuriousReset) {
+  constexpr double kExtendedRot = 100.0;
+  constexpr double kDriveVoltsV = 6.0;
+  constexpr uint64_t kTickUs = 5000;
+  constexpr uint32_t kJitterUs = 20'000;
+  constexpr uint64_t kNoiseSeed = 42;
+  constexpr int kPostRestartTicks = 8;
+
+  Config cfg = SingleMotorConfig();
+  cfg.motors.push_back(TestMotor(2, "arm", 2));
+  cfg.sensors.push_back(PigeonSensor(10, "imu", 10));
+
+  PlantRig rig;
+  rig.plant.binds = {"roller"};
+  rig.plant.chassis_state = sim::PlantChassis{};
+  rig.backend.SetNoiseModel(
+      {.seed = kNoiseSeed, .can_status_jitter_us = kJitterUs});
+  Gateway gateway{cfg, rig.backend, 1};
+  uint64_t now_us = 0;
+
+  // Drive both the bound motor and the unbound analytic motor through Gateway,
+  // extend the bound rotor, shift frame_origin_rot_ and freeze the analytic
+  // motor, and advance several ticks so held_ and CAN schedules contain
+  // pre-reset state.
+  uint64_t seq = 0;
+  auto accept_drive = [&] {
+    const State& snap = gateway.snapshot();
+    Command cmd{};
+    cmd.config_id = snap.config_id;
+    cmd.boot_id = snap.boot_id;
+    cmd.epoch = snap.epoch;
+    cmd.observed_time_us = snap.sample_time_us;
+    cmd.count = 2;
+    cmd.motors[0] = Voltage(1, kDriveVoltsV);
+    cmd.motors[1] = Voltage(2, kDriveVoltsV);
+    ASSERT_TRUE(gateway.Accept(cmd, ++seq, now_us));
+  };
+  gateway.Tick(now_us += kTickUs, true);
+  rig.plant.rotors[0].position_rot = kExtendedRot;
+  for (int i = 0; i < 6; ++i) {
+    accept_drive();
+    gateway.Tick(now_us += kTickUs, true);
+  }
+  ASSERT_GT(gateway.snapshot().motors[0].position_rot, 0.0);
+  ASSERT_GT(gateway.snapshot().motors[1].position_rot, 0.0);
+  rig.backend.SimulateDeviceReset(2);
+  rig.backend.FreezeFeedback(2);
+  // Drain the simulated reset on motor 2 before testing RestartMatch.
+  gateway.Tick(now_us += kTickUs, false);
+  gateway.Tick(now_us += kTickUs, false);
+  gateway.Tick(now_us += kTickUs, false);
+  const uint32_t resets_before = gateway.snapshot().counters.device_reset_count;
+  // Re-enable and drive right before RestartMatch (no manual Neutral()).
+  gateway.Tick(now_us += kTickUs, true);
+  accept_drive();
+  gateway.Tick(now_us += kTickUs, true);
+
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  EXPECT_FALSE(rig.backend.PositionsArePhysical());
+  for (int t = 1; t <= kPostRestartTicks; ++t) {
+    gateway.Tick(now_us += kTickUs, false);
+    const State& snap = gateway.snapshot();
+    EXPECT_EQ(snap.counters.device_reset_count, resets_before)
+        << "spurious reset on post-restart tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[0].position_rot, 0.0) << "tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[1].position_rot, 0.0) << "tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[0].voltage, 0.0) << "tick " << t;
+    EXPECT_DOUBLE_EQ(snap.motors[1].voltage, 0.0) << "tick " << t;
+  }
+
+  // RestartController() and Configure() both clear restart_reads_.
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  ASSERT_FALSE(rig.backend.PositionsArePhysical());
+  rig.backend.RestartController();
+  EXPECT_TRUE(rig.backend.PositionsArePhysical());
+
+  ASSERT_TRUE(rig.backend.RestartMatch(1.0, 2.0, 0.5));
+  ASSERT_FALSE(rig.backend.PositionsArePhysical());
+  ASSERT_TRUE(rig.backend.Configure(cfg));
+  EXPECT_TRUE(rig.backend.PositionsArePhysical());
+}
+
+// REQ-DEV-37: a plant-bound CANrange ignores prior SetCanRange() hysteresis
+// state and std_dev_m, and fails closed to no surface on negative plant
+// distances instead of clamping to 0 m.
+TEST(SimPlant, WorldRangeIgnoresSetCanRangeAndFailsClosedOnNegativeDistance) {
+  const Config cfg = CanRangeConfig();
+  PlantRig rig;
+  rig.backend.SetWorldRanges({{"coral_back", "back_ray"}});
+  ASSERT_TRUE(rig.Configure(cfg)) << rig.backend.last_config_error()->message;
+
+  // Pollute canranges_ via SetCanRange with detected=true and non-zero std_dev.
+  // A plant reading inside [threshold - hysteresis, threshold + hysteresis]
+  // (0.065 m for threshold=0.07, hysteresis=0.01) must remain undetected and
+  // report std_dev_m == 0.0.
+  constexpr double kMidBandM = 0.065;
+  constexpr double kPollutedStdDevM = 0.25;
+  rig.backend.SetCanRange(4, 0.01, /*detected=*/true, 5000.0, kPollutedStdDevM);
+  rig.plant.distance_m[0] = kMidBandM;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_TRUE(rig.state.sensors[0].valid);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].position_rot, kMidBandM);
+  EXPECT_FALSE(rig.state.sensors[0].detected);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].pitch_rot, 0.0);
+
+  // Trip detection below threshold - hysteresis, then feed a negative distance
+  // sentinel: must fail closed to no surface (detected=false, distance=0,
+  // signal=0) rather than clamping to 0 m and staying detected.
+  rig.plant.distance_m[0] = 0.05;
+  ASSERT_TRUE(rig.Read());
+  ASSERT_TRUE(rig.state.sensors[0].detected);
+
+  rig.plant.distance_m[0] = -1.0;
+  ASSERT_TRUE(rig.Read());
+  EXPECT_TRUE(rig.state.sensors[0].valid);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].position_rot, 0.0);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].velocity_rps, 0.0);
+  EXPECT_FALSE(rig.state.sensors[0].detected);
+  EXPECT_DOUBLE_EQ(rig.state.sensors[0].pitch_rot, 0.0);
 }
 
 }  // namespace

@@ -22,23 +22,27 @@
   overflow-y: auto;
 }
 
+/* Floats over the canvas; only its controls take pointer events, so a drag
+ * that starts beside them still orbits the camera. */
 .pose3d-toolbar {
-  justify-content: flex-start;
-  gap: var(--space-2);
-  border-bottom-color: var(--border-soft);
-}
-
-.pose3d-group {
+  position: absolute;
+  z-index: 2;
+  top: var(--space-2);
+  left: var(--space-2);
+  right: var(--space-2);
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-1) var(--space-2);
+  pointer-events: none;
+}
+
+.pose3d-toolbar > * {
+  pointer-events: auto;
 }
 
 .pose3d-segmented {
-  gap: 0;
-  border-radius: var(--radius);
+  display: flex;
 }
 
 .pose3d-segmented .pose3d-btn {
@@ -64,11 +68,71 @@
   font-weight: 700;
 }
 
-.pose3d-divider {
-  width: 1px;
-  height: 24px;
-  background: var(--border);
-  flex-shrink: 0;
+.pose3d-menu-anchor {
+  position: relative;
+}
+
+.pose3d-popover {
+  position: absolute;
+  z-index: 3;
+  margin: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--surface-3);
+}
+
+.pose3d-popover[hidden] {
+  display: none;
+}
+
+/* Hangs from the whole toolbar, so it stays on screen when the button wraps. */
+.pose3d-toolbar .pose3d-menu-anchor {
+  position: static;
+}
+
+.pose3d-options {
+  top: calc(100% + var(--space-1));
+  left: 0;
+  width: max-content;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.pose3d-layer-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-1);
+}
+
+.pose3d-layer-grid .pose3d-btn {
+  justify-content: flex-start;
+}
+
+.pose3d-models {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-soft);
+}
+
+.pose3d-model-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.pose3d-model-name {
+  flex: 1;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.pose3d-model-source {
+  color: var(--pose3d-muted);
 }
 
 .pose3d-toggle {
@@ -126,8 +190,7 @@
 }
 
 .pose3d-btn:focus-visible,
-.pose3d-file-btn:focus-within,
-.pose3d-retry-btn:focus-visible {
+.pose3d-file-btn:focus-within {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -135,10 +198,6 @@
 .pose3d-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.pose3d-glb-group {
-  margin-left: auto;
 }
 
 .pose3d-file-btn {
@@ -160,29 +219,27 @@
 .pose3d-root .spatial {
   flex: 1;
   min-width: 0;
-  min-height: 200px;
+  min-height: 120px;
   position: relative;
   background: var(--bg);
 }
 
 .pose3d-root .spatial-ssr {
   height: 100%;
-  min-height: 200px;
+  min-height: 120px;
   color: var(--pose3d-muted);
   font-size: 13px;
 }
 
 .pose3d-hud {
-  flex: 0 0 48px;
-  height: 48px;
-  min-height: 48px;
-  max-height: 48px;
+  flex: none;
+  position: relative;
   display: flex;
-  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
-  padding: 0 var(--space-3);
+  gap: var(--space-3);
+  min-height: 32px;
+  padding: 1px var(--space-2);
   border-top: 1px solid var(--border-soft);
   background: var(--surface-2);
   font-family: var(--font-mono);
@@ -190,21 +247,66 @@
   font-size: 12px;
   line-height: 1.4;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  contain: layout style;
 }
 
-.pose3d-metrics,
-.pose3d-meta {
+.pose3d-metrics {
   display: flex;
-  flex-wrap: nowrap;
-  flex-shrink: 0;
   align-items: center;
-  gap: var(--space-3);
+  gap: 0 var(--space-3);
+  flex-wrap: wrap;
   min-width: 0;
-  white-space: nowrap;
+}
+
+.pose3d-readings {
+  right: 0;
+  bottom: calc(100% + var(--space-1));
+  width: max-content;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pose3d-readings > .pose3d-reading {
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.pose3d-readings dd {
+  margin: 0;
+  text-align: right;
+}
+
+.pose3d-joint-list {
+  position: absolute;
+  right: var(--space-2);
+  bottom: calc(100% + var(--space-2));
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  pointer-events: none;
+}
+
+.pose3d-joint-list .pose3d-reading {
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.pose3d-joint-list dt {
+  font-family: var(--font-sans);
+  color: var(--pose3d-muted);
+}
+
+.pose3d-joint-list dd {
+  margin: 0;
+  min-width: 9ch;
+  text-align: right;
+}
+
+.pose3d-joint-list.stale dd {
+  color: var(--pose3d-muted);
+  text-decoration: line-through;
 }
 
 .pose3d-reading {
@@ -249,38 +351,6 @@
   min-width: 21ch;
 }
 
-.pose3d-val-rpy {
-  min-width: 25ch;
-}
-
-.pose3d-val-delta {
-  min-width: 16ch;
-}
-
-.pose3d-val-slip {
-  min-width: 8ch;
-}
-
-.pose3d-val-load {
-  min-width: 5ch;
-}
-
-.pose3d-val-tags {
-  min-width: 5ch;
-}
-
-.pose3d-val-mech {
-  min-width: 6ch;
-}
-
-.pose3d-frame-tag {
-  font-family: var(--font-sans);
-  font-size: 12px;
-  letter-spacing: 0.5px;
-  color: var(--pose3d-muted);
-  white-space: nowrap;
-}
-
 .pose3d-status {
   font-family: var(--font-sans);
   font-size: 12px;
@@ -293,8 +363,7 @@
   color: var(--pose3d-ok);
 }
 
-.pose3d-status.warn,
-.pose3d-status.text-warn {
+.pose3d-status.warn {
   color: var(--pose3d-amber);
 }
 
@@ -302,63 +371,22 @@
   color: var(--pose3d-error);
 }
 
-.pose3d-world-pill {
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  flex-shrink: 0;
-  min-width: 17ch;
-  text-align: center;
-}
-
-.pose3d-world-pill.stale {
-  color: var(--pose3d-amber);
-  border-color: var(--pose3d-amber);
-  opacity: 0.85;
-}
-
-.pose3d-retry-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 44px;
-  min-width: 44px;
-  padding: 0 12px;
-  border: 1px solid var(--pose3d-amber);
-  border-radius: var(--radius);
-  background: var(--surface);
-  color: var(--text);
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.pose3d-retry-btn:hover {
-  background: var(--surface-hover);
-}
-
-@media (max-width: 680px) {
-  .pose3d-toolbar {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding: var(--space-1) var(--space-2);
-    gap: var(--space-2);
-    scrollbar-width: thin;
+@media (max-width: 768px) {
+  .pose3d-layer-grid {
+    grid-template-columns: repeat(3, auto);
   }
-
-  .pose3d-group {
-    flex-wrap: nowrap;
-    flex-shrink: 0;
+  .pose3d-layer-grid .pose3d-btn {
+    padding: 0 6px;
   }
+}
 
-  .pose3d-glb-group,
-  .pose3d-file-btn {
-    margin-left: 0;
-    flex-shrink: 0;
-  }
-
-  .pose3d-root .spatial {
-    min-height: 140px;
+/* With a mouse the controls shrink like the rest of the desktop chrome
+ * (shell/density.css); touch keeps the 44px targets above. */
+@media (min-width: 769px) and (hover: hover) and (pointer: fine) {
+  .pose3d-btn {
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0 10px;
   }
 }
 
@@ -369,8 +397,7 @@
 }
 
 @media (forced-colors: active) {
-  .pose3d-btn,
-  .pose3d-retry-btn {
+  .pose3d-btn {
     border: 1px solid ButtonText;
   }
   .pose3d-btn.active {

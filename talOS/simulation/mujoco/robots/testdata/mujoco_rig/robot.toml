@@ -1,0 +1,53 @@
+# examples/mujoco_rig's robot_sim.toml in one file, without the subsystems the
+# stepped rig (stepped_rig_main.cc) does not run.
+[robot]
+name = "stepped_rig"
+period_us = 5000
+command_timeout_us = 100000
+simulation_only = true
+
+[robot.targets]
+teleop = ["teleop"]
+autonomous = []
+test = []
+
+[simulation.start_pose]
+x_m = 6.093
+y_m = -1.302
+yaw_rad = -0.4366
+
+[simulation.mujoco]
+robot_model = "robot.xml"
+seed = 1
+sleeping = true
+
+[subsystems.teleop]
+period_us = 20000
+
+[subsystems.flywheel]
+period_us = 20000
+
+[subsystems.flywheel.motors.flywheel_motor]
+type = "TalonFX"
+bus = "can_s2"
+can_id = 1
+brake = false
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+max_velocity_rps = 100.0
+slot0 = { p = 1.0, i = 0.0, d = 0.0, s = 0.0, v = 0.12, a = 0.0, g = 0.0 }
+
+[subsystems.feeder]
+period_us = 20000
+
+[subsystems.feeder.motors.feeder_motor]
+type = "TalonFX"
+bus = "can_s2"
+can_id = 2
+brake = true
+supply_limit_a = 40.0
+stator_limit_a = 80.0
+max_voltage = 12.0
+max_velocity_rps = 100.0
+slot0 = { p = 0.0, i = 0.0, d = 0.0, s = 0.0, v = 0.12, a = 0.0, g = 0.0 }

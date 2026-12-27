@@ -1379,7 +1379,8 @@ objective_sites = [
     EXPECT_LE(d->u_center_px(), 1280.0F);
     EXPECT_GE(d->v_center_px(), 0.0F);
     EXPECT_LE(d->v_center_px(), 720.0F);
-    if (d->object_class() == world::ObjectClass::GamePiece) saw_piece = true;
+    saw_piece |= d->object_class() == world::ObjectClass::GamePiece &&
+                 d->class_id() == 1u;
     if (d->object_class() == world::ObjectClass::RobotBlue &&
         d->class_id() == 3u) {
       saw_blue = true;

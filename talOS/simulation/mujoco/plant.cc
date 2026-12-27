@@ -37,6 +37,10 @@ using internal::kTwoPi;
 using internal::Refuse;
 using internal::Yaw;
 
+// mjData::qpos and qvel entries of a free joint.
+constexpr int kFreeJointQposCount = 7;
+constexpr int kFreeJointDofCount = 6;
+
 // What mjs_attach warns on every attach with an empty prefix (3.17.0
 // user_api.cc), which MakePlant does by design.
 constexpr std::string_view kEmptyPrefixWarning =
@@ -180,15 +184,17 @@ AdaptiveStepResult StepSubstepWithAdaptiveFallback(
     return result;
   }
   int max_island_trees = 0;
+  // Constraint rows of the largest island that is big enough for them to
+  // matter.
   int max_island_nefc = 0;
-  if (d->nisland > 0 && d->island_ntree != nullptr) {
+  if (d->nisland > 0 && d->island_ntree != nullptr &&
+      d->island_nefc != nullptr) {
     for (int island = 0; island < d->nisland; ++island) {
-      max_island_trees = std::max(max_island_trees, d->island_ntree[island]);
-    }
-  }
-  if (d->nisland > 0 && d->island_nefc != nullptr) {
-    for (int island = 0; island < d->nisland; ++island) {
-      max_island_nefc = std::max(max_island_nefc, d->island_nefc[island]);
+      const int trees = d->island_ntree[island];
+      max_island_trees = std::max(max_island_trees, trees);
+      if (trees >= kAdaptiveCgMinTreesForConstraints) {
+        max_island_nefc = std::max(max_island_nefc, d->island_nefc[island]);
+      }
     }
   } else {
     max_island_nefc = d->nefc;
@@ -607,6 +613,9 @@ bool MujocoPlant::Bind(std::span<const hardware::sim::PlantMotor> motors,
                           "' has no finite positive cutoff; it reads closed "
                           "while it sees a surface nearer than its cutoff");
       }
+    } else if (input.ranging) {
+      return refuse(device, "bind_world_input",
+                    "sensor '" + sensor + "' is not a rangefinder");
     } else if (m->sensor_type[id] != mjSENS_TOUCH) {
       return refuse(device, "bind_world_input",
                     "sensor '" + sensor +
@@ -746,43 +755,83 @@ void MujocoPlant::BuildLeafFreeBodyIndex() {
   leaf_dirty_.assign(leaf_free_bodies_.size(), 0);
 }
 
+bool MujocoPlant::HasFreeRootJoint() const {
+  if (!root_free_) return false;
+  const mjModel* m = model_.get();
+  const int joint = m->body_jntadr[root_body_];
+  if (joint < 0 || joint >= m->njnt || m->jnt_type[joint] != mjJNT_FREE) {
+    return false;
+  }
+  const int qpos = m->jnt_qposadr[joint];
+  const int dof = m->jnt_dofadr[joint];
+  return qpos >= 0 && qpos + kFreeJointQposCount <= m->nq && dof >= 0 &&
+         dof + kFreeJointDofCount <= m->nv;
+}
+
+void MujocoPlant::PlaceRoot(const ChassisPose& pose) {
+  constexpr int kQuatOffset = 3;
+  constexpr std::size_t kQuatSize = 4;
+  const mjModel* m = model_.get();
+  mjData* d = data_.get();
+  const int qpos = m->jnt_qposadr[m->body_jntadr[root_body_]];
+  // Rotate the compiled initial root quaternion by (yaw - start_yaw_rad_)
+  // about +Z.
+  d->qpos[qpos] = pose.x_m;
+  d->qpos[qpos + 1] = pose.y_m;
+  d->qpos[qpos + 2] = m->qpos0[qpos + 2];
+  const double half_dyaw = 0.5 * (pose.yaw_rad - start_yaw_rad_);
+  const std::array<mjtNum, kQuatSize> q_delta = {std::cos(half_dyaw), 0.0, 0.0,
+                                                 std::sin(half_dyaw)};
+  mju_mulQuat(d->qpos + qpos + kQuatOffset, q_delta.data(),
+              m->qpos0 + qpos + kQuatOffset);
+  mju_normalize4(d->qpos + qpos + kQuatOffset);
+}
+
+MujocoPlant::WheelAngles MujocoPlant::ReadWheelAngles() const {
+  WheelAngles angles;
+  for (std::size_t i = 0; i < wheels_.size(); ++i) {
+    angles.steer_rad[i] = data_->qpos[wheels_[i].steer_qpos_adr];
+    angles.drive_rad[i] =
+        data_->qpos
+            [model_->jnt_qposadr[model_->dof_jntid[wheels_[i].drive_dof_adr]]];
+  }
+  return angles;
+}
+
+void MujocoPlant::SetWheelAngles(const WheelAngles& angles) {
+  for (std::size_t i = 0; i < wheels_.size(); ++i) {
+    data_->qpos[wheels_[i].steer_qpos_adr] = angles.steer_rad[i];
+    data_->qpos
+        [model_->jnt_qposadr[model_->dof_jntid[wheels_[i].drive_dof_adr]]] =
+        angles.drive_rad[i];
+  }
+}
+
+bool MujocoPlant::Reset(uint64_t seed) { return ResetTo(seed, std::nullopt); }
+
+bool MujocoPlant::RestartMatch(double x_m, double y_m, double yaw_rad) {
+  if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(yaw_rad) ||
+      !HasFreeRootJoint()) {
+    return false;
+  }
+  return ResetTo(/*seed=*/0,
+                 ChassisPose{.x_m = x_m, .y_m = y_m, .yaw_rad = yaw_rad});
+}
+
 bool MujocoPlant::TeleportChassis(double x_m, double y_m, double yaw_rad) {
   if (failed_ || in_hook_ || !root_free_) return false;
   if (!std::isfinite(x_m) || !std::isfinite(y_m) || !std::isfinite(yaw_rad)) {
     return false;
   }
+  if (!HasFreeRootJoint()) return false;
   const mjModel* m = model_.get();
   mjData* d = data_.get();
-  const int root_jnt = m->body_jntadr[root_body_];
-  if (root_jnt < 0 || root_jnt >= m->njnt ||
-      m->jnt_type[root_jnt] != mjJNT_FREE) {
-    return false;
-  }
-  constexpr int kFreeJointQposCount = 7;
-  constexpr int kFreeJointDofCount = 6;
   constexpr int kBallJointDofCount = 3;
   constexpr int kScalarJointDofCount = 1;
-  constexpr int kQuatOffset = 3;
   constexpr std::size_t kQuatSize = 4;
   constexpr std::size_t kEngineErrorBytes = 512;
-  const int qpos_adr = m->jnt_qposadr[root_jnt];
-  const int dof_adr = m->jnt_dofadr[root_jnt];
-  if (qpos_adr < 0 || qpos_adr + kFreeJointQposCount > m->nq || dof_adr < 0 ||
-      dof_adr + kFreeJointDofCount > m->nv) {
-    return false;
-  }
 
-  // Place root freejoint at (x_m, y_m, compiled resting z0) and rotate the
-  // compiled initial root quaternion by (yaw_rad - start_yaw_rad_) about +Z.
-  d->qpos[qpos_adr + 0] = x_m;
-  d->qpos[qpos_adr + 1] = y_m;
-  d->qpos[qpos_adr + 2] = m->qpos0[qpos_adr + 2];
-  const double half_dyaw = 0.5 * (yaw_rad - start_yaw_rad_);
-  const std::array<mjtNum, kQuatSize> q_delta = {std::cos(half_dyaw), 0.0, 0.0,
-                                                 std::sin(half_dyaw)};
-  mju_mulQuat(d->qpos + qpos_adr + kQuatOffset, q_delta.data(),
-              m->qpos0 + qpos_adr + kQuatOffset);
-  mju_normalize4(d->qpos + qpos_adr + kQuatOffset);
+  PlaceRoot({.x_m = x_m, .y_m = y_m, .yaw_rad = yaw_rad});
 
   // Zero velocities, accelerations, and solver warmstarts across the robot
   // subtree so residual wheel spin or prior contact impulses never disturb the

@@ -111,4 +111,5 @@ Key guarantees:
 
 - **3D Occlusion**: `MujocoPlant::IsRayClearIgnoringBody(origin, target, ego_ignore_body_id, target_ignore_body_id)` ignores the ego robot subtree and (when `target_ignore_body_id > 0`) the target body subtree so objects do not self-occlude, while guarding `target_ignore_body_id > 0` so static `worldbody` (`0`) walls/obstacles always occlude both dynamic objects and static `objective_sites`.
 - **Deterministic Noise**: Uses `hardware::sim::SplitMix64` (seeded from `[simulation.mujoco] seed`, camera index, and tick) for dropout, Gaussian pixel jitter, and optional monocular depth noise.
+- **Piece Types**: A game piece's `class_id` is its row in `/sim/state/pieces`' `classes`, counted from 1, because `class_id` 0 means "type unknown" to the world tracker. Studio draws a tracked piece in that row's shape, size, and color.
 - **Zero-Allocation Hot Path**: `AfterTick()` / `PublishDetections()` performs zero heap allocations once configured.

@@ -62,19 +62,22 @@ export interface AutoViewProps {
   onRefresh: () => void;
 }
 
-function simResetDisabledReason(props: AutoViewProps): string|null {
-  if (props.stagingBusy || props.busy) return 'Staging or selection in progress…';
+function robotEnabled(props: AutoViewProps): boolean {
+  return props.dsEnabled === true || Boolean(props.data?.disabled_gate.ds_enabled) ||
+      Boolean(props.data?.disabled_gate.hw_enabled);
+}
+
+// Why "Reset Sim" is unavailable. An enabled robot is no reason: it is disabled
+// first.
+function simResetBlockedReason(props: AutoViewProps): string|null {
+  if (props.stagingBusy || props.busy) return 'Reset or selection in progress…';
   if (props.offline) return 'Bridge HTTP API unreachable';
-  if (props.dsMode === 'estop') return 'Clear E-stop before staging at start pose';
-  if (props.dsEnabled === true || props.data?.disabled_gate.ds_enabled ||
-      props.data?.disabled_gate.hw_enabled) {
-    return 'Disable the robot before staging at start pose';
-  }
+  if (props.dsMode === 'estop') return 'Clear E-stop before resetting the sim';
   return null;
 }
 
 function stageDisabledReason(props: AutoViewProps): string|null {
-  const simReason = simResetDisabledReason(props);
+  const simReason = simResetBlockedReason(props);
   if (simReason !== null) return simReason;
   if (!props.selectedRoutine || props.selectedRoutine.start_pose === null) {
     return 'Selected routine has no configured start pose';
@@ -99,9 +102,21 @@ function startPoseStatus(
   return {label: 'OUT OF TOLERANCE', tone: 'warn'};
 }
 
+// The badge beside a step already says whether it drives or acts, so its label
+// keeps only the names: "Deadline: Drive to reef_a & Do raise" reads
+// "reef_a + raise". The tooltip has the full text.
+export function compactStepLabel(label: string): string {
+  return label
+      .replace(/^(Deadline|Parallel|Race): /, '')
+      .split(' & ')
+      .map(part => part.replace(/^(Drive to|Do) /, ''))
+      .join(' + ');
+}
+
 export function AutoPanelView(props: AutoViewProps) {
   const selectId = useId();
   const autoStageId = useId();
+  const stagingLabelId = useId();
 
   const phaseBadge = classifyAutoPhase(props.phase);
   const beforeRun = !phaseBadge.running && phaseBadge.label !== 'HOLD' &&
@@ -122,7 +137,7 @@ export function AutoPanelView(props: AutoViewProps) {
   const selected = props.selectedRoutine;
   const writesEnabled = props.data?.writes_enabled ?? false;
   const runHeld = autoRunHoldsSelection(props.data);
-  const simResetReason = simResetDisabledReason(props);
+  const canStageOnSwitch = simResetBlockedReason(props) === null && !robotEnabled(props);
   const stageBlockReason = stageDisabledReason(props);
   const canStage = props.resetPoseAvailable && stageBlockReason === null;
   const stageableCount = routines.filter(r => r.start_pose !== null).length;
@@ -132,15 +147,15 @@ export function AutoPanelView(props: AutoViewProps) {
   // back to IDLE and staging in one click (REQ-DEV-05).
   const canAutoStageHeldRun = Boolean(
       runHeld && props.resetPoseAvailable && props.autoStage &&
-      simResetReason === null && baseGate?.canWrite && stageableCount > 0);
+      canStageOnSwitch && baseGate?.canWrite && stageableCount > 0);
   const gate = autoGate && runHeld && autoGate.kind === 'locked' &&
       autoGate.label === 'LOCKED — LAST RUN' && props.resetPoseAvailable &&
       (canStage || canAutoStageHeldRun) ? {
         ...autoGate,
-        label: canAutoStageHeldRun ? 'HELD — STAGE TO RESET' : autoGate.label,
+        label: canAutoStageHeldRun ? 'HELD — RESET SIM' : autoGate.label,
         detail: canAutoStageHeldRun ?
-            `Last run still held (${props.data?.phase}) — staging or switching routine resets sim to IDLE` :
-            `Last run still held (${props.data?.phase}) — stage at start pose to reset sim to IDLE`
+            `Last run still held (${props.data?.phase}) — Reset Sim or switch routine to run again` :
+            `Last run still held (${props.data?.phase}) — Reset Sim to run again`
       } : autoGate;
 
   const gateAllowsSelect = Boolean(autoGate?.canWrite || canAutoStageHeldRun);
@@ -207,8 +222,9 @@ export function AutoPanelView(props: AutoViewProps) {
 
       {props.mismatchAlertActive && (
         <div className="panel-banner" data-tone="error" role="alert">
-          Start-pose mismatch alert active (<code>alert_warning_start_pose_mismatch</code>) —
-          align robot onto start mark before enabling autonomous.
+          <span title="alert_warning_start_pose_mismatch">
+            Robot is not on its start mark. Align it before enabling autonomous.
+          </span>
         </div>
       )}
 
@@ -227,15 +243,7 @@ export function AutoPanelView(props: AutoViewProps) {
       <div className="auto-body">
         {/* 1. Routine Selection & Sim Staging */}
         <div className="auto-section">
-          <div className="auto-section-header">
-            <h3 className="auto-section-title">Routine</h3>
-            {selected && (
-              <span className="auto-meta-chip">
-                Est. {formatDurationS(selected.estimated_duration_s)}
-              </span>
-            )}
-          </div>
-
+          <h3 className="sr-only">Routine</h3>
           {props.recorded ? (
             <div className="auto-readonly-routine">
               <span className="auto-routine-name">
@@ -252,7 +260,7 @@ export function AutoPanelView(props: AutoViewProps) {
               </span>
               <span className="auto-hint">
                 Connect to a robot or simulation bridge to inspect planned trajectories,
-                select routines, and stage in simulation.
+                select routines, and reset the sim.
               </span>
             </div>
           ) : props.loading && !props.data ? (
@@ -302,6 +310,11 @@ export function AutoPanelView(props: AutoViewProps) {
                     Next
                   </button>
                 )}
+                {selected && (
+                  <span className="auto-meta-chip" title="Estimated time for the whole routine">
+                    Est. {formatDurationS(selected.estimated_duration_s)}
+                  </span>
+                )}
               </div>
 
               {!writesEnabled && (
@@ -330,23 +343,17 @@ export function AutoPanelView(props: AutoViewProps) {
 
           {/* Sim-only staging controls: strictly hidden unless reset_pose_available */}
           {props.resetPoseAvailable && !props.recorded && (
-            <div className="auto-sim-staging" aria-label="Simulation staging controls">
-              <div className="auto-staging-head">
-                <span className="pill" data-tone="info">SIM STAGING</span>
-                <span className="auto-hint">Teleports MuJoCo chassis &amp; seeds estimator</span>
-              </div>
+            <div className="auto-sim-staging" role="group" aria-labelledby={stagingLabelId}>
+              <span id={stagingLabelId} className="sr-only">SIM STAGING</span>
               <div className="auto-staging-actions">
                 <button
                     type="button"
                     className="auto-btn auto-btn-stage"
                     disabled={!canStage}
-                    title={stageBlockReason ?? (runHeld ?
-                        'Reset held sim run to IDLE, teleport simulated chassis to start pose, and seed pose estimator' :
-                        'Teleport simulated chassis to start pose and seed pose estimator')}
+                    title={stageBlockReason ??
+                        'Start a new match: robot at its start pose, every game piece back in place'}
                     onClick={props.onStageAtStartPose}>
-                  {props.stagingBusy ?
-                      'Staging…' :
-                      (runHeld && canStage ? 'Reset & Stage at Start Pose' : 'Stage at Start Pose')}
+                  {props.stagingBusy ? 'Resetting…' : 'Reset Sim'}
                 </button>
                 <label className="auto-checkbox" htmlFor={autoStageId}>
                   <input
@@ -354,7 +361,7 @@ export function AutoPanelView(props: AutoViewProps) {
                       type="checkbox"
                       checked={props.autoStage}
                       onChange={e => props.onToggleAutoStage(e.currentTarget.checked)}/>
-                  <span>Auto-stage on routine change</span>
+                  <span>Reset on routine change</span>
                 </label>
               </div>
               {stageBlockReason ? (
@@ -364,10 +371,8 @@ export function AutoPanelView(props: AutoViewProps) {
               ) : runHeld && (
                 <div className="auto-hint" role="status">
                   {canAutoStageHeldRun ?
-                      `Last run held (${props.data?.phase}) — staging or switching routine resets sim to IDLE.` :
-                      writesEnabled ?
-                      `Last run held (${props.data?.phase}) — click Reset & Stage at Start Pose (or enable Auto-stage) to reset sim to IDLE.` :
-                      `Last run held (${props.data?.phase}) — click Reset & Stage at Start Pose to reset sim to IDLE.`}
+                      `Last run held (${props.data?.phase}) — Reset Sim or switch routine to run again.` :
+                      `Last run held (${props.data?.phase}) — Reset Sim to run again.`}
                 </div>
               )}
             </div>
@@ -398,25 +403,25 @@ export function AutoPanelView(props: AutoViewProps) {
                       props.startPoseDelta ?
                           (props.startPoseDelta.pos_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
                           ''}`}>
-                    <span className="auto-delta-label">Position Δ</span>
+                    <span className="auto-delta-label">Position</span>
                     <span className="auto-delta-val">
                       {props.startPoseDelta ?
                           `${props.startPoseDelta.distance_m.toFixed(2)} m` :
                           '—'}
                     </span>
-                    <span className="auto-delta-tol">tol ±{posTolM.toFixed(2)} m</span>
+                    <span className="auto-delta-tol" title="Allowed">±{posTolM.toFixed(2)} m</span>
                   </div>
                   <div className={`auto-delta-card${
                       props.startPoseDelta ?
                           (props.startPoseDelta.heading_ok && !props.mismatchAlertActive ? ' ok' : ' bad') :
                           ''}`}>
-                    <span className="auto-delta-label">Heading Δ</span>
+                    <span className="auto-delta-label">Heading</span>
                     <span className="auto-delta-val">
                       {props.startPoseDelta ?
                           formatSignedDeg(props.startPoseDelta.heading_err_deg) :
                           '—'}
                     </span>
-                    <span className="auto-delta-tol">tol ±{headingTolDeg.toFixed(1)}°</span>
+                    <span className="auto-delta-tol" title="Allowed">±{headingTolDeg.toFixed(1)}°</span>
                   </div>
                 </div>
 
@@ -492,8 +497,9 @@ export function AutoPanelView(props: AutoViewProps) {
                       {kind.label}
                     </span>
                     <div className="auto-step-main">
-                      <span className="auto-step-label" title={step.raw}>
-                        {step.label}
+                      <span className="auto-step-label" title={step.target_pose ?
+                          `${step.label}\n${formatPoseCompact(step.target_pose)}` : step.label}>
+                        {compactStepLabel(step.label)}
                       </span>
                       {step.target_pose && (
                         <span className="auto-step-pose">

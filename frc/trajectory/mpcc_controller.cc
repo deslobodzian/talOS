@@ -157,14 +157,15 @@ MpccOutput MpccController::step(const SpatialPath& path,
                                 const MpccInput& input) noexcept {
   return step(path, input.measured_pose, input.measured_vx_mps,
               input.measured_vy_mps, input.measured_omega_radps, input.cmd_dt_s,
-              input.output_frame, input.measured_frame, input.supply_voltage_v);
+              input.output_frame, input.measured_frame, input.supply_voltage_v,
+              input.max_linear_accel_mps2);
 }
 
 MpccOutput MpccController::step(
     const SpatialPath& path, const talos::geometry::SE2<double>& measured_pose,
     double measured_vx_mps, double measured_vy_mps, double measured_omega_radps,
     double cmd_dt_s, SpeedsFrame frame, SpeedsFrame measured_frame,
-    double supply_voltage_v) noexcept {
+    double supply_voltage_v, double max_linear_accel_mps2) noexcept {
   MpccOutput out;
   const double mx = measured_pose.translation().x();
   const double my = measured_pose.translation().y();
@@ -175,7 +176,8 @@ MpccOutput MpccController::step(
       !std::isfinite(myaw) || !std::isfinite(measured_vx_mps) ||
       !std::isfinite(measured_vy_mps) || !std::isfinite(measured_omega_radps) ||
       !(std::isfinite(cmd_dt_s) && cmd_dt_s > 0.0) ||
-      !std::isfinite(supply_voltage_v)) {
+      !std::isfinite(supply_voltage_v) ||
+      !std::isfinite(max_linear_accel_mps2)) {
     has_predicted_horizon_ = false;
     out.used_fallback = true;
     out.primal_residual = std::numeric_limits<double>::infinity();
@@ -239,6 +241,11 @@ MpccOutput MpccController::step(
           : std::numeric_limits<double>::infinity();
   const double v_max_global = std::min(config_.max_linear_mps, dyn_v_max);
   const double w_max_global = std::min(config_.max_angular_radps, dyn_w_max);
+
+  const double a_max_global =
+      max_linear_accel_mps2 > 0.0
+          ? std::min(config_.max_linear_accel_mps2, max_linear_accel_mps2)
+          : config_.max_linear_accel_mps2;
 
   // 3. Terminal completion check.
   const SpatialSample end_ref = path.sample(total_len);
@@ -315,8 +322,7 @@ MpccOutput MpccController::step(
   const SpatialSample* plan_ref_ptr = &ref0;
   SpatialSample plan_ref_storage{};
 
-  const double stage_a_max =
-      std::min(config_.max_linear_accel_mps2, ref0.max_linear_accel_mps2);
+  const double stage_a_max = std::min(a_max_global, ref0.max_linear_accel_mps2);
   if (config_.delay_compensation_s > 0.0) {
     const PredictedKinematicState pred = PredictDelayedState(
         PredictedKinematicState{.x_m = mx,
@@ -442,7 +448,7 @@ MpccOutput MpccController::step(
     ws_.z_x[0] = x0;
     ws_.y_x[0].setZero();
     double v_roll = std::max(0.0, cos_t0 * plan_vx + sin_t0 * plan_vy);
-    double a_roll = config_.max_linear_accel_mps2;
+    double a_roll = a_max_global;
     if (config_.dynamics) {
       const double mu = config_.dynamics->traction_coefficient;
       if (mu > 0.0) {
@@ -504,6 +510,9 @@ MpccOutput MpccController::step(
   // 5. Assemble stage constraints (corridor, velocity/accel caps, and active
   // obstacle half-spaces with consistent per-obstacle bypass side selection).
   const std::span<const SpatialObstacle> obstacles = path.obstacles();
+  // Braking is planned at this share of the limit, leaving some to steer with.
+  constexpr double kBrakeShare = 0.9;
+  const double plan_speed_mps = std::hypot(plan_vx, plan_vy);
   for (int k = 0; k <= kN; ++k) {
     const SpatialSample& rk = ws_.refs[k];
     StageConstraint& sc = ws_.stage[k];
@@ -518,8 +527,20 @@ MpccOutput MpccController::step(
     sc.corridor_left_m = std::max(0.01, rk.corridor_left_m - curv_margin_l);
     sc.corridor_right_m = std::max(0.01, rk.corridor_right_m - curv_margin_r);
     sc.v_max = std::min(v_max_global, rk.max_linear_mps);
-    sc.a_max =
-        std::min(config_.max_linear_accel_mps2, rk.max_linear_accel_mps2);
+    sc.a_max = std::min(a_max_global, rk.max_linear_accel_mps2);
+    // The fastest the bend can be driven at that acceleration. Without this the
+    // solver, which only weighs leaving the corridor against progress, enters
+    // bends too fast to hold them. A turn from the corridor's outer edge to its
+    // inner one widens the radius by at least the corridor's width. A bend met
+    // too fast is braked for within the limit, never harder.
+    if (rk.curvature_radpm != 0.0) {
+      const double radius_m = 1.0 / std::abs(rk.curvature_radpm) +
+                              rk.corridor_left_m + rk.corridor_right_m;
+      const double reachable_mps =
+          plan_speed_mps - kBrakeShare * sc.a_max * dt * k;
+      sc.v_max = std::min(
+          sc.v_max, std::max(std::sqrt(sc.a_max * radius_m), reachable_mps));
+    }
     sc.obs_count = 0;
   }
 
@@ -536,7 +557,7 @@ MpccOutput MpccController::step(
                                       config_.dynamics_margin);
       }
     }
-    const double v_brake_n = std::sqrt(2.0 * 0.9 * a_brake_est * rem_n);
+    const double v_brake_n = std::sqrt(2.0 * kBrakeShare * a_brake_est * rem_n);
     ws_.stage[kN].v_max = std::min(ws_.stage[kN].v_max, v_brake_n);
   }
 
@@ -860,6 +881,9 @@ MpccOutput MpccController::step(
       double ax0 = (vx_des - plan_vx) / step_dt_s;
       double ay0 = (vy_des - plan_vy) / step_dt_s;
       double alpha0 = (omega_des - plan_omega) / step_dt_s;
+      detail::ClampDisk2D(ax0, ay0, a_max_0);
+      alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
+                          config_.max_angular_accel_radps2);
       if (config_.dynamics) {
         const ChassisAccel proj = config_.dynamics->ProjectAccelerationField(
             plan_yaw, plan_vx, plan_vy, plan_omega, ax0, ay0, alpha0,
@@ -867,7 +891,6 @@ MpccOutput MpccController::step(
         ax0 = proj.ax_mps2;
         ay0 = proj.ay_mps2;
         alpha0 = proj.alpha_radps2;
-      } else {
         detail::ClampDisk2D(ax0, ay0, a_max_0);
         alpha0 = std::clamp(alpha0, -config_.max_angular_accel_radps2,
                             config_.max_angular_accel_radps2);

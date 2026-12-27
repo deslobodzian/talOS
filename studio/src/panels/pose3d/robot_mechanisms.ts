@@ -77,14 +77,11 @@ const SWERVE_WHEEL_NAME_RE =
 // Returns true when a loaded robot GLB carries articulated swerve wheel/steer
 // joint bindings so Studio can suppress duplicate procedural tire/spoke meshes.
 export function hasArticulatedWheelBindings(rig: MechanismRig|null): boolean {
-  if (!rig) return false;
-  for (const {spec} of rig.bindings) {
-    if (SWERVE_WHEEL_CHANNEL_RE.test(spec.channel) ||
-        SWERVE_WHEEL_NAME_RE.test(spec.name)) {
-      return true;
-    }
-  }
-  return false;
+  return rig !== null && rig.bindings.some(({spec}) => isWheelJoint(spec));
+}
+
+function isWheelJoint(spec: TalosJointSpec): boolean {
+  return SWERVE_WHEEL_CHANNEL_RE.test(spec.channel) || SWERVE_WHEEL_NAME_RE.test(spec.name);
 }
 
 // Continuous/unbounded (or full-circle) `position_rad` hinge joints wrap across
@@ -95,6 +92,7 @@ function shouldWrapAngleInterpolation(spec: TalosJointSpec): boolean {
   return (spec.range[1] - spec.range[0]) >= TWO_PI_RAD - 1e-3;
 }
 
+const DEG_PER_RAD = 180 / Math.PI;
 const MIN_AXIS_NORM = 1e-12;
 const DEFAULT_JOINT_SCALE = 1;
 const VEC3_COMPONENTS = 3;
@@ -292,6 +290,38 @@ export function formatMechanismTooltip(
         return `${binding.spec.name}: ${reading}`;
       })
       .join('\n');
+}
+
+// `toFixed` without a sign that flickers while a still joint reads just below 0.
+function fixedNoNegativeZero(value: number, digits: number): string {
+  return value.toFixed(digits).replace(/^-(0\.?0*)$/, '$1');
+}
+
+export type MechanismReading = {channel: string; label: string; value: string};
+
+// The live measurement behind each mechanism, for the robot view: one row per
+// channel (a telescope's stages share one) and none for the drive wheels.
+// Angles read in degrees, which are easier to check against the robot by eye.
+export function mechanismReadings(
+    rig: MechanismRig|null,
+    channels: Readonly<Record<string, number>>|null|undefined): MechanismReading[] {
+  const out: MechanismReading[] = [];
+  for (const {spec} of rig?.bindings ?? []) {
+    if (isWheelJoint(spec) || out.some(r => r.channel === spec.channel)) continue;
+    const value = ownFiniteNumber(channels, spec.channel);
+    out.push({
+      channel: spec.channel,
+      // `shoulder/state/angle_rad` -> `shoulder angle`
+      label: spec.channel
+          .replace('/state/', ' ')
+          .replace(/_(rad|rot|rps|m)$/, '')
+          .replace(/[_/]/g, ' '),
+      value: value === null ? '—' :
+          spec.mode === 'position_rad' ? `${fixedNoNegativeZero(value * DEG_PER_RAD, 1)}°` :
+          `${fixedNoNegativeZero(value, 2)} ${modeUnit(spec.mode)}`
+    });
+  }
+  return out;
 }
 
 function positionTargetScalar(spec: TalosJointSpec, value: number): number {

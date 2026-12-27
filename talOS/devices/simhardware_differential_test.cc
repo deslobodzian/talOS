@@ -83,6 +83,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -776,6 +777,122 @@ can_id = 1
 
   EXPECT_EQ(sim_first, 1);
   EXPECT_EQ(gateway_first, 2);
+}
+
+// REQ-DEV-63: over a backend of the caller's, SimHardware drives that backend
+// with the gateway's own latency, and refuses the calls that would script it.
+TEST(SimHardwarePhysicsBackend, DrivesTheBackendWithTheGatewaysLatency) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.motors.motor]
+can_id = 1
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto motor = detail::HardwareAccess::device_id(
+      detail::SimAccess::config(sim), "mech", Kind::kMotor, "motor");
+  const std::map<std::uint16_t, hardware::MotorRequest> requests{
+      {motor, {.id = motor, .mode = Mode::kVelocity, .demand = 10.0}}};
+  hardware::SimBackend backend;
+  SimHardware hw{sim, backend};
+  hw.enable();
+  sim.step(10ms);
+  SendRequest(sim, "mech",
+              CommandFor(LatestState(sim), std::vector{motor}, requests));
+  sim.step(5ms);
+  EXPECT_EQ(MotorOf(LatestState(sim), motor)->velocity_rps, 0.0);
+  sim.step(5ms);
+  EXPECT_EQ(MotorOf(LatestState(sim), motor)->velocity_rps, 10.0);
+
+  EXPECT_THROW(hw.ideal_motors(), std::logic_error);
+  EXPECT_THROW(hw.set_motor("mech", "motor", 0.0, 0.0), std::logic_error);
+  EXPECT_THROW(hw.applied_motor("mech", "motor"), std::logic_error);
+  EXPECT_THROW(hw.reboot(), std::logic_error);
+}
+
+// REQ-DEV-63: over a physics backend, applied_*() throws std::logic_error
+// whether disabled or enabled (without submitting commands to Gateway::Accept),
+// and read-only getters return the latest admitted request without breaking
+// the 1-tick collect_after latency invariant.
+TEST(SimHardwarePhysicsBackend,
+     AppliedOutputsThrowDisabledAndEnabledWithoutMutatingGateway) {
+  constexpr std::string_view kToml = R"(
+[robot]
+period_us = 5000
+command_timeout_us = 50000
+[subsystems.mech.motors.motor]
+can_id = 1
+[subsystems.mech.digital_outputs.led]
+dio = 0
+[subsystems.mech.pwm_outputs.servo]
+channel = 1
+[subsystems.mech.leds.lights]
+type = "CANdle"
+can_id = 2
+)";
+  auto sim = Sim::FromToml(kToml);
+  const auto& cfg = detail::SimAccess::config(sim);
+  const auto motor =
+      detail::HardwareAccess::device_id(cfg, "mech", Kind::kMotor, "motor");
+  const auto led_do = detail::HardwareAccess::device_id(
+      cfg, "mech", Kind::kDigitalOutput, "led");
+  const auto servo =
+      detail::HardwareAccess::device_id(cfg, "mech", Kind::kPwm, "servo");
+  const auto lights =
+      detail::HardwareAccess::device_id(cfg, "mech", Kind::kCANdle, "lights");
+
+  hardware::SimBackend backend;
+  SimHardware hw{sim, backend};
+  sim.step(10ms);  // disabled
+
+  EXPECT_THROW(hw.applied_motor("mech", "motor"), std::logic_error);
+  EXPECT_THROW(hw.applied_digital_output("mech", "led"), std::logic_error);
+  EXPECT_THROW(hw.applied_pwm("mech", "servo"), std::logic_error);
+  EXPECT_THROW(hw.applied_led("mech", "lights"), std::logic_error);
+
+  hw.enable();
+  sim.step(10ms);
+
+  const hardware::State state = LatestState(sim);
+  hardware::Command cmd{};
+  cmd.config_id = state.config_id;
+  cmd.boot_id = state.boot_id;
+  cmd.epoch = state.epoch;
+  cmd.observed_time_us = state.sample_time_us;
+  cmd.count = 1;
+  cmd.motors[0] = {.id = motor, .mode = Mode::kVelocity, .demand = 10.0};
+  cmd.digital_output_count = 1;
+  cmd.digital_outputs[0] = {.id = led_do, .value = true};
+  cmd.pwm_output_count = 1;
+  cmd.pwm_outputs[0] = {
+      .id = servo, .mode = hardware::PwmMode::kPulse, .output = 0.5};
+  cmd.led_count = 1;
+  cmd.leds[0] = {.id = lights,
+                 .mode = hardware::LedMode::kSolid,
+                 .r = 10,
+                 .g = 20,
+                 .b = 30};
+  SendRequest(sim, "mech", cmd);
+
+  // Mid-tick calls must throw for applied_*() and read the pending request for
+  // raw getters without prematurely calling Gateway::Accept().
+  EXPECT_THROW(hw.applied_motor("mech", "motor"), std::logic_error);
+  EXPECT_THROW(hw.applied_digital_output("mech", "led"), std::logic_error);
+  EXPECT_THROW(hw.applied_pwm("mech", "servo"), std::logic_error);
+  EXPECT_THROW(hw.applied_led("mech", "lights"), std::logic_error);
+
+  EXPECT_EQ(hw.motor_request("mech", "motor").mode, Mode::kVelocity);
+  EXPECT_DOUBLE_EQ(hw.motor_request("mech", "motor").demand, 10.0);
+  EXPECT_TRUE(hw.digital_output("mech", "led"));
+  EXPECT_EQ(hw.pwm("mech", "servo"), 0.5);
+  EXPECT_EQ(hw.led("mech", "lights").r, 10);
+
+  // 1-tick collect_after latency invariant must still hold.
+  sim.step(5ms);
+  EXPECT_EQ(MotorOf(LatestState(sim), motor)->velocity_rps, 0.0);
+  sim.step(5ms);
+  EXPECT_EQ(MotorOf(LatestState(sim), motor)->velocity_rps, 10.0);
 }
 
 // REQ-DEV-07: unscripted motors in SimHardware report temperature_c == 0 and

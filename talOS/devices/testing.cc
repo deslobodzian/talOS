@@ -58,16 +58,32 @@ std::vector<std::pair<Kind, std::uint16_t>> SimHardware::Impl::Keys(
   return keys;
 }
 
-SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
-  Impl& impl = *impl_;
-  impl.config = config::ParseRobotConfig(SimAccess::config_path(sim));
-  impl.config.hardware.commissioned = true;
-  impl.config_id = hardware::ConfigurationId(impl.config.hardware);
-  impl.can_buses = hardware::CanBusTable{impl.config_id};
-  impl.period = std::chrono::microseconds{impl.config.hardware.period_us};
-  impl.gateway.emplace(impl.config.hardware, impl.backend, impl.boot_id);
-  impl.merger.Initialize(impl.config, impl.config_id);
-  SimAccess::every(sim, impl.period, [weak = std::weak_ptr<Impl>{impl_}] {
+TestBackend& SimHardware::Impl::Scripted() {
+  if (physics != nullptr) {
+    throw std::logic_error(
+        "SimHardware: feedback and applied outputs belong to the physics "
+        "backend it was given");
+  }
+  return backend;
+}
+
+void SimHardware::Impl::Start(const std::shared_ptr<Impl>& self) {
+  config = SimAccess::config(sim);
+  config.hardware.commissioned = true;
+  config_id = hardware::ConfigurationId(config.hardware);
+  can_buses = hardware::CanBusTable{config_id};
+  period = std::chrono::microseconds{config.hardware.period_us};
+  hardware::Backend& devices =
+      physics != nullptr ? *physics : static_cast<hardware::Backend&>(backend);
+  gateway.emplace(config.hardware, devices, boot_id);
+  if (physics != nullptr && !gateway->configured()) {
+    const auto& error = gateway->config_error();
+    throw std::invalid_argument(
+        "SimHardware: the backend refused the robot config" +
+        (error ? ": " + hardware::FormatConfigError(*error) : std::string{}));
+  }
+  merger.Initialize(config, config_id);
+  SimAccess::every(sim, period, [weak = std::weak_ptr<Impl>{self}] {
     const auto impl = weak.lock();
     if (!impl) return false;
     impl->Publish();
@@ -75,19 +91,32 @@ SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
   });
 }
 
+SimHardware::SimHardware(Sim& sim) : impl_{std::make_shared<Impl>(sim)} {
+  impl_->Start(impl_);
+}
+
+SimHardware::SimHardware(Sim& sim, hardware::Backend& backend,
+                         std::function<void(driver_station::DriverStationData&)>
+                             stamp_driver_station)
+    : impl_{std::make_shared<Impl>(sim)} {
+  impl_->physics = &backend;
+  impl_->stamp_driver_station = std::move(stamp_driver_station);
+  impl_->Start(impl_);
+}
+
 SimHardware::~SimHardware() = default;
 
 void SimHardware::enable(bool on) { impl_->enabled = on; }
-void SimHardware::ideal_motors(bool on) { impl_->backend.SetIdeal(on); }
+void SimHardware::ideal_motors(bool on) { impl_->Scripted().SetIdeal(on); }
 
 void SimHardware::set_motor(std::string_view node, std::string_view device,
                             double position, double velocity,
                             std::uint32_t position_age_us,
                             std::uint32_t velocity_age_us, double temperature_c,
                             double supply_current_a, double stator_current_a) {
-  impl_->backend.SetMotor(impl_->Id(node, Kind::kMotor, device), position,
-                          velocity, position_age_us, velocity_age_us,
-                          temperature_c, supply_current_a, stator_current_a);
+  impl_->Scripted().SetMotor(impl_->Id(node, Kind::kMotor, device), position,
+                             velocity, position_age_us, velocity_age_us,
+                             temperature_c, supply_current_a, stator_current_a);
 }
 
 void SimHardware::set_limit_switches(std::string_view node,
@@ -96,55 +125,58 @@ void SimHardware::set_limit_switches(std::string_view node,
   const std::uint32_t flags =
       (forward ? hardware::kMotorForwardHardLimitFlag : 0u) |
       (reverse ? hardware::kMotorReverseHardLimitFlag : 0u);
-  impl_->backend.SetLimitSwitches(impl_->Id(node, Kind::kMotor, device), flags);
+  impl_->Scripted().SetLimitSwitches(impl_->Id(node, Kind::kMotor, device),
+                                     flags);
 }
 
 void SimHardware::set_digital_input(std::string_view node,
                                     std::string_view device, bool value) {
-  impl_->backend.SetDigitalInput(impl_->Id(node, Kind::kDigitalInput, device),
-                                 value);
+  impl_->Scripted().SetDigitalInput(
+      impl_->Id(node, Kind::kDigitalInput, device), value);
 }
 
 void SimHardware::set_analog_input(std::string_view node,
                                    std::string_view device, double volts) {
-  impl_->backend.SetAnalogInput(impl_->Id(node, Kind::kAnalogInput, device),
-                                volts);
+  impl_->Scripted().SetAnalogInput(impl_->Id(node, Kind::kAnalogInput, device),
+                                   volts);
 }
 
 void SimHardware::set_encoder(std::string_view node, std::string_view device,
                               double position, double velocity) {
-  impl_->backend.SetEncoder(impl_->Id(node, Kind::kEncoder, device), position,
-                            velocity);
+  impl_->Scripted().SetEncoder(impl_->Id(node, Kind::kEncoder, device),
+                               position, velocity);
 }
 
 void SimHardware::set_cancoder(std::string_view node, std::string_view device,
                                double position, double velocity,
                                std::uint32_t position_age_us,
                                std::uint32_t velocity_age_us) {
-  impl_->backend.SetCancoder(impl_->Id(node, Kind::kCANcoder, device), position,
-                             velocity, position_age_us, velocity_age_us);
+  impl_->Scripted().SetCancoder(impl_->Id(node, Kind::kCANcoder, device),
+                                position, velocity, position_age_us,
+                                velocity_age_us);
 }
 
 void SimHardware::set_gyro(std::string_view node, std::string_view device,
                            double yaw, double yaw_rate,
                            std::uint32_t yaw_age_us,
                            std::uint32_t yaw_rate_age_us) {
-  impl_->backend.SetGyro(impl_->Id(node, Kind::kGyro, device), yaw, yaw_rate,
-                         yaw_age_us, yaw_rate_age_us);
+  impl_->Scripted().SetGyro(impl_->Id(node, Kind::kGyro, device), yaw, yaw_rate,
+                            yaw_age_us, yaw_rate_age_us);
 }
 
 void SimHardware::set_gyro_attitude(std::string_view node,
                                     std::string_view device, double pitch_rot,
                                     double roll_rot) {
-  impl_->backend.SetGyroAttitude(impl_->Id(node, Kind::kGyro, device),
-                                 pitch_rot, roll_rot);
+  impl_->Scripted().SetGyroAttitude(impl_->Id(node, Kind::kGyro, device),
+                                    pitch_rot, roll_rot);
 }
 
 void SimHardware::set_canrange(std::string_view node, std::string_view device,
                                double distance_m, bool detected,
                                double signal_strength, double std_dev_m) {
-  impl_->backend.SetCanrange(impl_->Id(node, Kind::kCANrange, device),
-                             distance_m, detected, signal_strength, std_dev_m);
+  impl_->Scripted().SetCanrange(impl_->Id(node, Kind::kCANrange, device),
+                                distance_m, detected, signal_strength,
+                                std_dev_m);
 }
 
 void SimHardware::set_gateway_clock(Duration gateway_offset, Duration latency) {
@@ -172,7 +204,7 @@ void SimHardware::set_gateway_clock(Duration gateway_offset, Duration latency) {
 void SimHardware::set_connected(std::string_view node, std::string_view device,
                                 bool connected) {
   for (const auto& [table_kind, id] : impl_->Keys(node, device)) {
-    impl_->backend.SetConnected(table_kind, id, connected);
+    impl_->Scripted().SetConnected(table_kind, id, connected);
   }
 }
 
@@ -183,7 +215,7 @@ void SimHardware::reset_device(std::string_view node, std::string_view device) {
         table_kind != Kind::kCANdle) {
       continue;
     }
-    impl_->backend.SimulateDeviceReset(id);
+    impl_->Scripted().SimulateDeviceReset(id);
     found = true;
   }
   if (!found) {
@@ -205,7 +237,7 @@ void SimHardware::reboot() {
   // The bridge drops every merged request on a new boot, and the rebooted
   // gateway starts neutral at epoch 1 with a fresh boot_id while preserving
   // scripted/ideal feedback (testing.h).
-  impl_->backend.OnReboot();
+  impl_->Scripted().OnReboot();
   ++impl_->boot_id;
   impl_->gateway.emplace(impl_->config.hardware, impl_->backend,
                          impl_->boot_id);
@@ -230,61 +262,61 @@ void SimHardware::stop_driver_station() { impl_->ds_packet.reset(); }
 hardware::MotorRequest SimHardware::motor_request(
     std::string_view node, std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kMotor, device);
-  impl_->Collect();
-  return impl_->merger.RawMotor(id);
+  return impl_->RawMotor(node, id);
 }
 
 bool SimHardware::digital_output(std::string_view node,
                                  std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kDigitalOutput, device);
-  impl_->Collect();
-  return impl_->merger.RawDigitalOutput(id);
+  return impl_->RawDigitalOutput(node, id);
 }
 
 std::optional<double> SimHardware::pwm(std::string_view node,
                                        std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kPwm, device);
-  impl_->Collect();
-  return impl_->merger.RawPwm(id);
+  return impl_->RawPwm(node, id);
 }
 
 hardware::LedRequest SimHardware::led(std::string_view node,
                                       std::string_view device) const {
   const std::uint16_t id = impl_->Id(node, Kind::kCANdle, device);
-  impl_->Collect();
-  return impl_->merger.RawLed(id);
+  return impl_->RawLed(node, id);
 }
 
 hardware::MotorRequest SimHardware::applied_motor(
     std::string_view node, std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kMotor, device);
   impl_->Collect();
   if (!impl_->enabled) return hardware::MotorRequest{.id = id};
-  return impl_->backend.AppliedMotor(id);
+  return scripted.AppliedMotor(id);
 }
 
 bool SimHardware::applied_digital_output(std::string_view node,
                                          std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kDigitalOutput, device);
   impl_->Collect();
   if (!impl_->enabled) return false;
-  return impl_->backend.AppliedDigitalOutput(id);
+  return scripted.AppliedDigitalOutput(id);
 }
 
 std::optional<double> SimHardware::applied_pwm(std::string_view node,
                                                std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kPwm, device);
   impl_->Collect();
   if (!impl_->enabled) return std::nullopt;
-  return impl_->backend.AppliedPwm(id);
+  return scripted.AppliedPwm(id);
 }
 
 hardware::LedRequest SimHardware::applied_led(std::string_view node,
                                               std::string_view device) const {
+  TestBackend& scripted = impl_->Scripted();
   const std::uint16_t id = impl_->Id(node, Kind::kCANdle, device);
   impl_->Collect();
   if (!impl_->enabled) return hardware::LedRequest{.id = id};
-  return impl_->backend.AppliedLed(id);
+  return scripted.AppliedLed(id);
 }
 
 driver_station::DriverStationData DsPacket(std::uint32_t flags) {

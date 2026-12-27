@@ -1271,5 +1271,131 @@ TEST(MpccControllerTest, ShortLoopNeverSkipsUnvisitedInteriorStopWaypoint) {
   EXPECT_GT(max_x_m, 0.49);
 }
 
+// Guards: the follower slows for a bend that the acceleration limit cannot hold
+// at speed, instead of running wide of the corridor.
+// REQ-DEV-15
+TEST(MpccControllerTest, SlowsForBendsSoAsToStayInTheCorridor) {
+  constexpr double kAccelMps2 = 4.5;
+  constexpr double kCorridorM = 0.10;
+  // A drivetrain that trails its commands, like a real one, cuts wider.
+  constexpr double kPlantLagS = 0.06;
+  constexpr double kLaggingCorridorShare = 1.5;
+  const std::vector<SpatialWaypoint> wps{
+      {.x_m = 0.0, .y_m = 0.0, .corridor_m = kCorridorM, .tangent_rad = 0.0},
+      {.x_m = 3.0, .y_m = 0.0, .corridor_m = kCorridorM, .tangent_rad = 0.0},
+      {.x_m = 3.8,
+       .y_m = 0.8,
+       .corridor_m = kCorridorM,
+       .tangent_rad = 0.5 * std::numbers::pi},
+      {.x_m = 3.8,
+       .y_m = 3.0,
+       .corridor_m = kCorridorM,
+       .tangent_rad = 0.5 * std::numbers::pi},
+  };
+  const SpatialPath path = SpatialPath::FromWaypoints(
+      wps, {}, {}, {},
+      {.max_linear_mps = 4.0, .max_linear_accel_mps2 = kAccelMps2});
+  MpccConfig cfg;
+  cfg.max_linear_mps = 4.0;
+  cfg.max_linear_accel_mps2 = kAccelMps2;
+  const SimResult r = SimulateClosedLoop(path, cfg);
+  EXPECT_TRUE(r.finished);
+  EXPECT_FALSE(r.any_fallback);
+  EXPECT_LE(r.max_abs_contour_m, kCorridorM);
+  const SimResult lagging = SimulateClosedLoop(
+      path, cfg, /*cmd_dt_s=*/0.02, /*max_ticks=*/600, SpeedsFrame::kField,
+      /*shove_tick=*/-1, /*shove_dy_m=*/0.0, /*start_dy_m=*/0.0, kPlantLagS);
+  EXPECT_TRUE(lagging.finished);
+  EXPECT_LE(lagging.max_abs_contour_m, kLaggingCorridorShare * kCorridorM);
+}
+
+// Guards: a live acceleration limit holds below the config's and the path's,
+// cannot raise them, and a non-finite one is refused.
+// REQ-DEV-15
+TEST(MpccControllerTest, HonoursALiveAccelerationLimit) {
+  constexpr double kPathAccelMps2 = 6.0;
+  constexpr double kLiveAccelMps2 = 3.0;
+  constexpr double kCmdDtS = 0.02;
+  constexpr int kTicks = 20;
+  const std::vector<SpatialWaypoint> wps{{.x_m = 0.0, .y_m = 0.0},
+                                         {.x_m = 5.0, .y_m = 0.0}};
+  const SpatialPath path = SpatialPath::FromWaypoints(
+      wps, {}, {}, {},
+      {.max_linear_mps = 4.0, .max_linear_accel_mps2 = kPathAccelMps2});
+  MpccConfig cfg;
+  cfg.max_linear_mps = 4.0;
+  cfg.max_linear_accel_mps2 = kPathAccelMps2;
+  const auto hardest_launch = [&](double live_mps2) {
+    MpccController ctrl(cfg);
+    MpccInput in;
+    in.cmd_dt_s = kCmdDtS;
+    in.max_linear_accel_mps2 = live_mps2;
+    in.output_frame = in.measured_frame = SpeedsFrame::kField;
+    double x_m = 0.0;
+    double hardest_mps2 = 0.0;
+    for (int i = 0; i < kTicks; ++i) {
+      in.measured_pose = talos::geometry::SE2<double>(
+          0.0, talos::geometry::SE2<double>::Vector2(x_m, 0.0));
+      const MpccOutput out = ctrl.step(path, in);
+      hardest_mps2 =
+          std::max(hardest_mps2, (out.vx_mps - in.measured_vx_mps) / kCmdDtS);
+      in.measured_vx_mps = out.vx_mps;
+      x_m += out.vx_mps * kCmdDtS;
+    }
+    return hardest_mps2;
+  };
+  constexpr double kToleranceMps2 = 0.05;
+  EXPECT_NEAR(hardest_launch(kLiveAccelMps2), kLiveAccelMps2, kToleranceMps2);
+  EXPECT_NEAR(hardest_launch(0.0), kPathAccelMps2, kToleranceMps2);
+  EXPECT_NEAR(hardest_launch(2.0 * kPathAccelMps2), kPathAccelMps2,
+              kToleranceMps2);
+
+  MpccController ctrl(cfg);
+  MpccInput bad;
+  bad.cmd_dt_s = kCmdDtS;
+  bad.max_linear_accel_mps2 = std::numeric_limits<double>::quiet_NaN();
+  const MpccOutput out = ctrl.step(path, bad);
+  EXPECT_EQ(out.vx_mps, 0.0);
+  EXPECT_TRUE(out.used_fallback);
+}
+
+// Guards: when dynamic MPCC hits the contouring fallback (e.g., Riccati LLT
+// failure), the fallback still obeys a lower live max_linear_accel_mps2 instead
+// of commanding full traction acceleration.
+// REQ-DEV-15
+TEST(MpccControllerTest, DynamicFallbackHonoursLiveAccelerationLimit) {
+  constexpr double kPathAccelMps2 = 6.0;
+  constexpr double kLiveAccelMps2 = 2.0;
+  constexpr double kCmdDtS = 0.02;
+  constexpr double kOverflowWeight = 1e305;
+  const std::vector<SpatialWaypoint> wps{{.x_m = 0.0, .y_m = 0.0},
+                                         {.x_m = 5.0, .y_m = 0.0}};
+  const SpatialPath path = SpatialPath::FromWaypoints(
+      wps, {}, {}, {},
+      {.max_linear_mps = 4.0, .max_linear_accel_mps2 = kPathAccelMps2});
+
+  MpccConfig cfg;
+  cfg.max_linear_mps = 4.0;
+  cfg.max_linear_accel_mps2 = kPathAccelMps2;
+  cfg.dynamics = MakeTestSwerveModel(1.2, 0.0, 0.0, 80.0, 400.0);
+  // Overflow the Riccati Hessian so SolveDynamicAdmm returns false and enters
+  // the closed-form contouring fallback cleanly.
+  cfg.contour_weight = kOverflowWeight;
+
+  MpccController ctrl(cfg);
+  MpccInput in;
+  in.measured_pose = talos::geometry::SE2<double>(
+      0.0, talos::geometry::SE2<double>::Vector2(0.0, 0.0));
+  in.cmd_dt_s = kCmdDtS;
+  in.max_linear_accel_mps2 = kLiveAccelMps2;
+  in.output_frame = in.measured_frame = SpeedsFrame::kField;
+
+  const MpccOutput out = ctrl.step(path, in);
+  ASSERT_TRUE(out.used_fallback);
+  const double accel_mps2 = std::hypot(out.vx_mps, out.vy_mps) / kCmdDtS;
+  EXPECT_GT(accel_mps2, 0.5 * kLiveAccelMps2);
+  EXPECT_LE(accel_mps2, kLiveAccelMps2 + 1e-6);
+}
+
 }  // namespace
 }  // namespace frc::trajectory

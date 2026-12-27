@@ -8,6 +8,9 @@
 //
 // SSR-safe: under react-dom/server the WebGL Canvas is replaced by an explicit
 // status placeholder while the toolbar and tabular HUD render normally.
+//
+// The robot view shows the robot alone, pinned at the origin, so a mechanism
+// sequence can be watched without a field, a pose or the robot driving off.
 
 import {
   memo,
@@ -54,7 +57,7 @@ import {
   FLOOR_SLAB_HEIGHT_M,
   floorOf
 } from './floor';
-import {type GlbControlSlice, Pose3dHud, Pose3dToolbar} from './hud';
+import {Pose3dHud} from './hud';
 import {
   bindRobotMechanisms,
   hasArticulatedWheelBindings
@@ -79,7 +82,13 @@ import {
   structuralSceneRevision
 } from './scene_controller';
 import type {PiecesMeshTargets} from './pieces_interpolator';
-import type {CameraPreset} from './scene_geometry';
+import {
+  type CameraPreset,
+  type RobotCameraPreset,
+  ROBOT_VIEW_GRID_CELL_M,
+  ROBOT_VIEW_GRID_M,
+  type ViewportView
+} from './scene_geometry';
 import {
   AprilTagsMesh,
   CameraFrustumsMesh,
@@ -92,6 +101,7 @@ import {
   WorldObjectsMesh
 } from './scene_meshes';
 import {resolveRobotGeometry} from './swerve_robot';
+import {type GlbControlSlice, Pose3dToolbar} from './toolbar';
 import {useGlbModel} from './use_glb_model';
 import type {WorldObjectsPool} from './world_objects';
 import './pose3d.css';
@@ -243,8 +253,20 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
       Boolean(robotGlb.model), hasArticulatedWheelBindings(mechanismRig));
   const glbError = [fieldGlb.error, robotGlb.error].filter(Boolean).join(' · ');
 
+  const robotOnly = config.view === 'robot';
+
+  // Bumping the version re-applies a preset that is already selected, so a
+  // click always returns the camera to it after dragging.
+  const setView = useCallback((view: ViewportView) => {
+    setConfig({...config, view});
+    setPresetVersion(v => v + 1);
+  }, [config, setConfig]);
   const setCameraPreset = useCallback((camera: CameraPreset) => {
     setConfig({...config, camera});
+    setPresetVersion(v => v + 1);
+  }, [config, setConfig]);
+  const setRobotCamera = useCallback((robotCamera: RobotCameraPreset) => {
+    setConfig({...config, robotCamera});
     setPresetVersion(v => v + 1);
   }, [config, setConfig]);
 
@@ -303,6 +325,7 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
   const poseTopic = recorded?.bounds.pose_topic;
 
   const structuralRevision = useMemo(() => structuralSceneRevision({
+    view: config.view,
     layers: config.layers,
     simSceneStatus: simScene.status,
     hasSimScene: Boolean(simScene.scene),
@@ -319,6 +342,7 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
     centreY: centre[1],
     autoPathKey
   }), [
+    config.view,
     config.layers,
     simScene.status,
     simScene.scene,
@@ -336,14 +360,6 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
   ]);
 
   return <section className="pose3d-root" aria-label="3D spatial viewport">
-    <Pose3dToolbar
-        config={config}
-        isBrowser={isBrowser}
-        fieldGlb={fieldGlbSlice}
-        robotGlb={robotGlbSlice}
-        onSetCameraPreset={setCameraPreset}
-        onToggleLayer={toggleLayer}/>
-
     <div className="spatial">
       {isBrowser ?
            <Canvas
@@ -354,44 +370,50 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
              <ambientLight intensity={1.35}/>
              <directionalLight position={[6, -4, 14]} intensity={1.85}/>
              <directionalLight position={[-6, 10, 8]} intensity={0.65}/>
-             {slab && <mesh position={[centre[0], centre[1], FLOOR_SLAB_CENTER_Z_M]}>
-               <boxGeometry args={[slab.length_m, slab.width_m, FLOOR_SLAB_HEIGHT_M]}/>
-               <meshStandardMaterial color="#152634" roughness={0.9}/>
-             </mesh>}
-             <gridHelper args={[gridM, gridM, '#466173', '#233644']}
-                         rotation={[Math.PI / 2, 0, 0]}
-                         position={[centre[0], centre[1], 0.001]}/>
-             {!slab && <axesHelper args={[1]}/>}
-             {shouldRenderSimFieldScene(
-                  config.layers.scene, Boolean(simScene.scene), Boolean(fieldGlb.model)) &&
-                 simScene.scene &&
-                 <SimFieldSceneMesh field={simScene.scene.field}/>}
-             {config.layers.vision && simScene.scene &&
-                 <AprilTagsMesh
-                     tags={simScene.scene.tags}
-                     groupRef={aprilTagsRef}
-                     onGroupChange={bumpSync}
-                     managed/>}
-             {fieldGlb.model && <primitive object={fieldGlb.model}/>}
-             {config.layers.autoPath && autoRoutine && (
-               <AutoPath3dMesh
-                   trajectory={autoTrajectory}
-                   waypoints={autoWaypoints}
-                   startPose={autoStartPose}
-                   toleranceM={autoRoutine.start_pose_tolerance_m}
-                   startStatus={autoStartStatus}/>
-             )}
-             <GamePiecesMesh meshRef={piecesMeshRef} onMeshChange={bumpSync}/>
-             {config.layers.world &&
-                 <WorldObjectsMesh
-                     showMeta={config.layers.worldMeta}
-                     poolRef={worldPoolRef}
-                     onPoolChange={bumpSync}
-                     managed/>}
-             <group ref={ghostGroupRef} visible={false}>
-               {config.layers.ghost && ghostKind &&
-                   <PoseGhostMesh robot={robotGeom} kind={ghostKind}/>}
-             </group>
+             {robotOnly ?
+               <gridHelper args={[ROBOT_VIEW_GRID_M, ROBOT_VIEW_GRID_M / ROBOT_VIEW_GRID_CELL_M,
+                                  '#466173', '#233644']}
+                           rotation={[Math.PI / 2, 0, 0]}/> :
+               <>
+               {slab && <mesh position={[centre[0], centre[1], FLOOR_SLAB_CENTER_Z_M]}>
+                 <boxGeometry args={[slab.length_m, slab.width_m, FLOOR_SLAB_HEIGHT_M]}/>
+                 <meshStandardMaterial color="#152634" roughness={0.9}/>
+               </mesh>}
+               <gridHelper args={[gridM, gridM, '#466173', '#233644']}
+                           rotation={[Math.PI / 2, 0, 0]}
+                           position={[centre[0], centre[1], 0.001]}/>
+               {!slab && <axesHelper args={[1]}/>}
+               {shouldRenderSimFieldScene(
+                    config.layers.scene, Boolean(simScene.scene), Boolean(fieldGlb.model)) &&
+                   simScene.scene &&
+                   <SimFieldSceneMesh field={simScene.scene.field}/>}
+               {config.layers.vision && simScene.scene &&
+                   <AprilTagsMesh
+                       tags={simScene.scene.tags}
+                       groupRef={aprilTagsRef}
+                       onGroupChange={bumpSync}
+                       managed/>}
+               {fieldGlb.model && <primitive object={fieldGlb.model}/>}
+               {config.layers.autoPath && autoRoutine && (
+                 <AutoPath3dMesh
+                     trajectory={autoTrajectory}
+                     waypoints={autoWaypoints}
+                     startPose={autoStartPose}
+                     toleranceM={autoRoutine.start_pose_tolerance_m}
+                     startStatus={autoStartStatus}/>
+               )}
+               <GamePiecesMesh meshRef={piecesMeshRef} onMeshChange={bumpSync}/>
+               {config.layers.world &&
+                   <WorldObjectsMesh
+                       showMeta={config.layers.worldMeta}
+                       poolRef={worldPoolRef}
+                       onPoolChange={bumpSync}
+                       managed/>}
+               <group ref={ghostGroupRef} visible={false}>
+                 {config.layers.ghost && ghostKind &&
+                     <PoseGhostMesh robot={robotGeom} kind={ghostKind}/>}
+               </group>
+               </>}
              <group ref={robotGroupRef} visible={robotState.visible}>
                {robotGlb.model && mechanismRig && <RobotGlbMesh
                    model={robotGlb.model}
@@ -400,13 +422,14 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
                    managed/>}
                {shouldRenderProceduralRobotBody(Boolean(robotGlb.model)) &&
                    <RobotBodyMesh robot={robotGeom} stale={robotState.stale}/>}
-               {config.layers.wheels && <SwerveModulesMesh
+               {/* The load bars and slip cues mean nothing with the robot held in place. */}
+               {(robotOnly ? showProceduralWheels : config.layers.wheels) && <SwerveModulesMesh
                    robot={robotGeom}
                    showWheelMeshes={showProceduralWheels}
                    groupRef={swerveGroupRef}
                    onGroupChange={bumpSync}
                    managed/>}
-               {config.layers.vision && simScene.scene &&
+               {!robotOnly && config.layers.vision && simScene.scene &&
                    <CameraFrustumsMesh
                        cameras={simScene.scene.cameras}
                        groupRef={cameraFrustumsRef}
@@ -415,6 +438,7 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
              </group>
              <Pose3dSceneController
                  layers={config.layers}
+                 robotOnly={robotOnly}
                  structuralRevision={structuralRevision}
                  dictionary={dictionary}
                  poseTopic={poseTopic}
@@ -432,6 +456,7 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
                  onGhostKindChange={handleGhostKindChange}/>
              <CameraRig
                  preset={config.camera}
+                 robotPreset={robotOnly ? config.robotCamera : null}
                  presetVersion={presetVersion}
                  centre={centre}
                  fieldSpanM={gridM}
@@ -441,9 +466,20 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
            <div className="panel-empty spatial-ssr" role="status">
              3D viewport needs a browser.
            </div>}
+      <Pose3dToolbar
+          config={config}
+          isBrowser={isBrowser}
+          fieldGlb={fieldGlbSlice}
+          robotGlb={robotGlbSlice}
+          onSetView={setView}
+          onSetCamera={setCameraPreset}
+          onSetRobotCamera={setRobotCamera}
+          onToggleLayer={toggleLayer}/>
     </div>
 
     <Pose3dHud
+        robotOnly={robotOnly}
+        robotModelMissing={isBrowser && !robotGlb.model}
         simScene={simScene}
         dictionary={dictionary}
         poseTopic={poseTopic}
@@ -460,7 +496,7 @@ export const pose3dPanel: PanelDefinition<Pose3dConfig> = {
   id: 'pose3d',
   title: '3D Viewport',
   category: 'Spatial',
-  description: '6-DoF chassis pose, articulated swerve modules, field scene geometry, camera FOV frustums, AprilTag visibility, and tracked 3D world objects.',
+  description: 'The robot on the field, or alone to watch its mechanisms: 6-DoF chassis pose, articulated swerve modules, field scene geometry, camera FOV frustums, AprilTag visibility, and tracked 3D world objects.',
   defaultConfig: defaultPose3dConfig,
   parseConfig: parsePose3dConfig,
   component: Pose3dPanel,

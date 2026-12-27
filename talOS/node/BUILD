@@ -57,6 +57,7 @@ cc_library(
         "//talOS/configuration",
         "//talOS/events",
         "//talOS/events:input_replay",
+        "//talOS/events:session_manifest",
         "//talOS/introspection:describe",
         "//talOS/introspection:names",
         "//talOS/introspection:reporter",

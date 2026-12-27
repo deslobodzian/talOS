@@ -139,6 +139,38 @@ TEST(Binary, LoggedSimRunReplaysOfflineWithoutDivergence) {
   ::shm_unlink(ShmObjectName("/test_node/frames").c_str());
 }
 
+// Replaying with the other --sim flag than the session manifest records warns
+// what to change, and with the same flag does not.
+// REQ-OPS-13, REQ-OPS-14
+TEST(Binary, ReplayWarnsOfTheOtherSimulationFlag) {
+  const std::filesystem::path session = TempFile("talos_node_test_session");
+  std::filesystem::remove_all(session);
+  std::filesystem::create_directory(session);
+  const std::string log = (session / "test_node.tlog").string();
+  const Result recorded =
+      RunBinary("--sim --duration-s 1 --log '" + log + "' " + ConfigFlag());
+  ASSERT_EQ(recorded.status, 0) << recorded.output;
+  ::shm_unlink(ShmObjectName("/test_node/frames").c_str());
+
+  const std::string replay = "--replay '" + log + "' " + ConfigFlag();
+  std::ofstream{session / "manifest.json"} << R"({"simulation": true})";
+  const Result without = RunBinary(replay);
+  EXPECT_NE(without.output.find("add --sim"), std::string::npos)
+      << without.output;
+  const Result with = RunBinary("--sim " + replay);
+  EXPECT_EQ(with.status, 0) << with.output;
+  EXPECT_EQ(with.output.find("warning:"), std::string::npos) << with.output;
+  const Result inputs = RunBinary(
+      "--replay-inputs '" + session.string() + "' --log '" +
+      TempFile("talos_node_test_session_out.tlog") + "' " + ConfigFlag());
+  EXPECT_NE(inputs.output.find("add --sim"), std::string::npos)
+      << inputs.output;
+
+  std::ofstream{session / "manifest.json"} << R"({"simulation": false})";
+  const Result live = RunBinary("--sim " + replay);
+  EXPECT_NE(live.output.find("drop --sim"), std::string::npos) << live.output;
+}
+
 // A node binary's replay of a log with a gap (a GAP record, as the writer
 // leaves where its pool filled) stops and exits 1, naming the log and the
 // gap: --replay before the gap's first dropped dispatch, with no divergence;

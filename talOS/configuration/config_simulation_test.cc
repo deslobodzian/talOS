@@ -121,6 +121,31 @@ TEST(ConfigTest, SimSensorStaysOffTheWireAndExcludesSimMotor) {
   }
 }
 
+// A CANrange bound to a MuJoCo rangefinder is off the wire too, and only a
+// CANrange takes the key.
+// REQ-DEV-37
+TEST(ConfigTest, CanRangeSimSensorStaysOffTheWire) {
+  const std::string range =
+      "[subsystems.test.sensors.back]\ntype = \"CANrange\"\n"
+      "bus = \"can_s2\"\ncan_id = 1\n";
+  const auto plain = Parse(range);
+  const auto with = Parse(range + "sim_sensor = \"back_ray\"\n");
+  EXPECT_EQ(with.hardware.sensors.at(0).sim_sensor.sensor, "back_ray");
+  EXPECT_EQ(hardware::SerializeConfig(with.hardware),
+            hardware::SerializeConfig(plain.hardware));
+  ExpectOffWire(with, plain);
+  ExpectInvalidNamingRange(
+      [&] { static_cast<void>(Parse(range + "sim_sensor = \"\"\n")); },
+      std::vector<const char*>{"sim_sensor", "back"});
+  ExpectInvalidNamingRange(
+      [&] {
+        static_cast<void>(
+            Parse("[subsystems.test.sensors.enc]\ntype = \"CANcoder\"\n"
+                  "can_id = 1\nsim_sensor = \"back_ray\"\n"));
+      },
+      std::vector<const char*>{"sim_sensor", "enc"});
+}
+
 // [simulation.mujoco] parses to resolved paths, against the include that sets
 // the model, with robot.toml's field and seed (0, a valid seed) over the
 // include's. (Which files the build lists is the shared cases' `files`,

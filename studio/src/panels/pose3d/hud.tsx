@@ -1,9 +1,9 @@
-// Telemetry HUD readout bar and viewport controls toolbar for Pose3dPanel.
+// Telemetry readout for Pose3dPanel: one line with the pose and anything that
+// needs attention, and a popover holding every other reading.
 // DOM HUD updates are throttled (~20 Hz) so React reconciliation never
 // competes with uncapped 60/120+ FPS WebGL rendering.
 
-import {memo, useEffect, useRef, useState} from 'react';
-import type * as THREE from 'three';
+import {memo, useEffect, useId, useRef, useState} from 'react';
 
 import {
   countVisibleTags,
@@ -19,18 +19,18 @@ import {readEgoPose3d, readWorldState} from '../../data/world_state';
 import {
   countActiveMechanisms,
   formatMechanismTooltip,
+  type MechanismReading,
+  mechanismReadings,
   type MechanismRig
 } from './robot_mechanisms';
 import {
   isChannelStaleInStudio,
-  readChassisFromStudio,
-  type Pose3dConfig,
-  type Pose3dLayers
+  isSnapshotStaleInStudio,
+  readChassisFromStudio
 } from './scene_controller';
-import type {CameraPreset} from './scene_geometry';
-import type {GlbModelOrigin} from './use_glb_model';
+import {ROBOT_VIEW_GRID_CELL_M} from './scene_geometry';
+import {usePopover} from './toolbar';
 
-const CAMERA_PRESETS: readonly CameraPreset[] = ['iso', 'top', 'chase'];
 const HUD_UPDATE_INTERVAL_MS = 50;
 const RAD_TO_DEG = 180 / Math.PI;
 
@@ -101,6 +101,7 @@ function sceneStatusSummary(simScene: SimSceneState, connection: string): {
 }
 
 type HudViewState = {
+  dataStale: boolean;
   poseAvailable: boolean;
   xyzText: string;
   rpyText: string;
@@ -119,6 +120,7 @@ type HudViewState = {
   mechActive: number;
   mechEnabled: boolean;
   mechanismTooltip: string;
+  joints: MechanismReading[];
 };
 
 function readHudViewState(
@@ -188,6 +190,7 @@ function readHudViewState(
       mechanismRig, snapshot?.channels ?? null, mechanismsEnabled);
 
   return {
+    dataStale: isSnapshotStaleInStudio(studio),
     poseAvailable: validReading !== null,
     xyzText: validReading ?
         `${fmtMeters(validReading.pose.x)}, ${fmtMeters(validReading.pose.y)}, ${fmtSignedMeters(validReading.pose.z)} m` :
@@ -219,12 +222,14 @@ function readHudViewState(
     mechTotal: mechanismSummary.total,
     mechActive: mechanismSummary.active,
     mechEnabled: mechanismsEnabled,
-    mechanismTooltip
+    mechanismTooltip,
+    joints: mechanismReadings(mechanismRig, snapshot?.channels ?? null)
   };
 }
 
 function hudViewEqual(a: HudViewState, b: HudViewState): boolean {
-  return a.poseAvailable === b.poseAvailable &&
+  return a.dataStale === b.dataStale &&
+      a.poseAvailable === b.poseAvailable &&
       a.xyzText === b.xyzText &&
       a.rpyText === b.rpyText &&
       a.isStale === b.isStale &&
@@ -241,10 +246,14 @@ function hudViewEqual(a: HudViewState, b: HudViewState): boolean {
       a.mechTotal === b.mechTotal &&
       a.mechActive === b.mechActive &&
       a.mechEnabled === b.mechEnabled &&
-      a.mechanismTooltip === b.mechanismTooltip;
+      a.mechanismTooltip === b.mechanismTooltip &&
+      a.joints.length === b.joints.length &&
+      a.joints.every((j, i) => j.value === b.joints[i].value && j.channel === b.joints[i].channel);
 }
 
 export const Pose3dHud = memo(function Pose3dHud({
+  robotOnly,
+  robotModelMissing,
   simScene,
   dictionary,
   poseTopic,
@@ -253,6 +262,8 @@ export const Pose3dHud = memo(function Pose3dHud({
   connection,
   reloadSimScene
 }: {
+  robotOnly: boolean;
+  robotModelMissing: boolean;
   simScene: SimSceneState;
   dictionary: readonly ChannelInfo[];
   poseTopic: string|undefined;
@@ -313,266 +324,126 @@ export const Pose3dHud = memo(function Pose3dHud({
       readHudViewState(
           studio, simScene, dictionary, poseTopic, mechanismRig, mechanismsEnabled);
   const sceneSummary = sceneStatusSummary(simScene, connection);
+  const detailsId = useId();
+  const details = usePopover();
+  // Only what is wrong earns a place on the bar beside the pose.
+  const sceneNeedsAttention = sceneSummary.tone === 'error' || sceneSummary.tone === 'warn';
+  const staleClass = hud.isStale ? ' stale' : '';
+  const slipClass = hud.slipTone === 'normal' ? '' : ` ${hud.slipTone}`;
 
   return <div className="pose3d-hud" aria-label="3D viewport telemetry readout">
+    {robotOnly && hud.joints.length > 0 && <dl
+        className={`pose3d-joint-list${hud.dataStale ? ' stale' : ''}`}
+        aria-label="Mechanism measurements">
+      {hud.joints.map(j => <div key={j.channel} className="pose3d-reading" title={j.channel}>
+        <dt>{j.label}</dt>
+        <dd>{j.value}</dd>
+      </div>)}
+    </dl>}
     <div className="pose3d-metrics">
-      {hud.poseAvailable ? <>
-        <span className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}>
-          <span className="pose3d-label">XYZ</span>
-          <span className="pose3d-val pose3d-val-xyz">{hud.xyzText}</span>
+      {robotOnly ? <>
+        <span className="pose3d-status">
+          Held in place · {ROBOT_VIEW_GRID_CELL_M} m grid
         </span>
-        <span className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}>
-          <span className="pose3d-label">RPY</span>
-          <span className="pose3d-val pose3d-val-rpy">{hud.rpyText}</span>
-        </span>
-      </> : <span className="pose3d-status warn" role="status">Pose unavailable</span>}
-
-      {hud.isStale &&
-          <span className="pose3d-status text-warn" role="status">Pose STALE</span>}
-
-      {hud.deltaText !== null && <span
-          className={`pose3d-reading${hud.isStale ? ' stale' : hud.deltaHigh ? ' warn' : ''}`}>
-        <span className="pose3d-label">ΔEst</span>
-        <span className="pose3d-val pose3d-val-delta">{hud.deltaText}</span>
-      </span>}
-
-      {hud.slipText !== null && <span
-          className={`pose3d-reading${hud.isStale ? ' stale' :
-              hud.slipTone === 'error' ? ' error' :
-              hud.slipTone === 'warn' ? ' warn' : ''}`}>
-        <span className="pose3d-label">Slip</span>
-        <span className="pose3d-val pose3d-val-slip">{hud.slipText}</span>
-      </span>}
-
-      {hud.minLoadText !== null && <span
-          className={`pose3d-reading${hud.isStale ? ' stale' : hud.wheelLifted ? ' error' : ''}`}>
-        <span className="pose3d-label">Min Load</span>
-        <span className="pose3d-val pose3d-val-load">{hud.minLoadText}</span>
-      </span>}
-
-      {hud.tagsText !== null && <span
-          className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}>
-        <span className="pose3d-label">Tags</span>
-        <span className="pose3d-val pose3d-val-tags">{hud.tagsText}</span>
-      </span>}
-
-      {hud.worldAvailable && <span
-          className={`pill pose3d-world-pill${hud.worldIsStale ? ' stale' : ''}`}
-          data-tone={hud.worldIsStale ? 'warn' : 'good'}
-          role="status">
-        World: {hud.worldCount} tracked{hud.worldIsStale ? ' · stale' : ''}
-      </span>}
-
-      {hud.mechTotal > 0 && <span
-          className={`pose3d-reading${hud.isStale ? ' stale' : ''}`}
-          title={hud.mechanismTooltip}>
-        <span className="pose3d-label">Mech</span>
-        <span className="pose3d-val pose3d-val-mech">
-          {hud.mechEnabled ?
-              `${hud.mechActive}/${hud.mechTotal}` :
-              `OFF (${hud.mechTotal})`}
-        </span>
-      </span>}
-    </div>
-
-    <div className="pose3d-meta">
-      <span className="pose3d-frame-tag">Z UP · M</span>
-      <span
-          className={`pose3d-status ${sceneSummary.tone}`}
-          role={sceneSummary.tone === 'error' ? 'alert' : 'status'}>
-        {sceneSummary.label}
-      </span>
-      {sceneSummary.canRetry && reloadSimScene && <button
-          type="button"
-          className="pose3d-retry-btn"
-          onClick={() => reloadSimScene()}>
-        Retry scene
-      </button>}
-    </div>
-  </div>;
-});
-
-export type GlbControlSlice = {
-  model: THREE.Group|null;
-  origin: GlbModelOrigin;
-  bridgeUrl: string|null;
-  clear: () => void;
-  reloadBridge: () => Promise<void>;
-  loadFile: (file: File) => Promise<void>;
-};
-
-export const Pose3dToolbar = memo(function Pose3dToolbar({
-  config,
-  isBrowser,
-  fieldGlb,
-  robotGlb,
-  onSetCameraPreset,
-  onToggleLayer
-}: {
-  config: Pose3dConfig;
-  isBrowser: boolean;
-  fieldGlb: GlbControlSlice;
-  robotGlb: GlbControlSlice;
-  onSetCameraPreset: (camera: CameraPreset) => void;
-  onToggleLayer: (key: keyof Pose3dLayers) => void;
-}) {
-  return <div className="panel-topbar pose3d-toolbar" role="toolbar" aria-label="3D viewport controls">
-    <div className="pose3d-group pose3d-segmented" role="group" aria-label="Camera preset">
-      {CAMERA_PRESETS.map(preset => (
-        <button
-            key={preset}
-            type="button"
-            className={`pose3d-btn${config.camera === preset ? ' active' : ''}`}
-            aria-pressed={config.camera === preset}
-            onClick={() => onSetCameraPreset(preset)}>
-          {preset === 'iso' ? 'Iso' : preset === 'top' ? 'Top' : 'Chase'}
-        </button>
-      ))}
-    </div>
-
-    <span className="pose3d-divider" aria-hidden="true"/>
-
-    <div className="pose3d-group" role="group" aria-label="Viewport layers">
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.scene ? ' active' : ''}`}
-          aria-pressed={config.layers.scene}
-          onClick={() => onToggleLayer('scene')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        Field Scene
-      </button>
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.wheels ? ' active' : ''}`}
-          aria-pressed={config.layers.wheels}
-          onClick={() => onToggleLayer('wheels')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        Wheels
-      </button>
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.ghost ? ' active' : ''}`}
-          aria-pressed={config.layers.ghost}
-          onClick={() => onToggleLayer('ghost')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        Est. Ghost
-      </button>
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.vision ? ' active' : ''}`}
-          aria-pressed={config.layers.vision}
-          onClick={() => onToggleLayer('vision')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        FOV &amp; Tags
-      </button>
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.world ? ' active' : ''}`}
-          aria-pressed={config.layers.world}
-          onClick={() => onToggleLayer('world')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        World
-      </button>
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.worldMeta ? ' active' : ''}`}
-          aria-pressed={config.layers.worldMeta}
-          onClick={() => onToggleLayer('worldMeta')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        IDs &amp; Vel
-      </button>
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.mechanisms ? ' active' : ''}`}
-          aria-pressed={config.layers.mechanisms}
-          onClick={() => onToggleLayer('mechanisms')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        Mechanisms
-      </button>
-      <button
-          type="button"
-          className={`pose3d-btn pose3d-toggle${config.layers.autoPath ? ' active' : ''}`}
-          aria-pressed={config.layers.autoPath}
-          onClick={() => onToggleLayer('autoPath')}>
-        <span className="pose3d-indicator" aria-hidden="true"/>
-        Auto Path
-      </button>
-    </div>
-
-    {isBrowser && <div className="pose3d-group pose3d-glb-group">
-      <div className="pose3d-group" role="group" aria-label="Field 3D model">
-        {fieldGlb.model && <span
-            className="pill"
-            data-tone="good"
-            title={fieldGlb.origin === 'bridge' ?
-                'Auto-loaded bridge field model' :
-                'Local field GLB loaded'}>
-          Field GLB
+        {hud.dataStale &&
+            <span className="pose3d-status warn" role="status">Robot data STALE</span>}
+        {robotModelMissing && <span className="pose3d-status warn" role="status">
+          No 3D model: mechanisms not shown
         </span>}
-        {fieldGlb.model && <button
-            type="button"
-            className="pose3d-btn"
-            onClick={fieldGlb.clear}>
-          Clear field
-        </button>}
-        {fieldGlb.bridgeUrl && (!fieldGlb.model || fieldGlb.origin === 'file') && <button
-            type="button"
-            className="pose3d-btn"
-            onClick={() => { void fieldGlb.reloadBridge(); }}>
-          Reload field
-        </button>}
-        <label className="pose3d-btn pose3d-file-btn">
-          Load field GLB
-          <input
-              className="pose3d-sr-only"
-              aria-label="Load self-contained field model in meters, glTF Y-up"
-              type="file"
-              accept=".glb"
-              onChange={(e) => {
-                const f = e.currentTarget.files?.[0];
-                e.currentTarget.value = '';
-                if (f) void fieldGlb.loadFile(f);
-              }}/>
-        </label>
-      </div>
-
-      <span className="pose3d-divider" aria-hidden="true"/>
-
-      <div className="pose3d-group" role="group" aria-label="Robot 3D model">
-        {robotGlb.model && <span
-            className="pill"
-            data-tone="good"
-            title={robotGlb.origin === 'bridge' ?
-                'Auto-loaded bridge robot model' :
-                'Local robot GLB loaded'}>
-          Robot GLB
+        {hud.mechTotal > 0 && (!hud.mechEnabled || hud.mechActive < hud.mechTotal) &&
+            <span className="pose3d-status warn" role="status">
+              {hud.mechEnabled ?
+                  `${hud.mechActive} of ${hud.mechTotal} joints reporting` :
+                  'Mechanisms hidden: resting pose shown'}
+            </span>}
+      </> : <>
+        {hud.poseAvailable ?
+            <span className={`pose3d-reading${staleClass}`}>
+              <span className="pose3d-label">XYZ</span>
+              <span className="pose3d-val pose3d-val-xyz">{hud.xyzText}</span>
+            </span> :
+            <span className="pose3d-status warn" role="status">Pose unavailable</span>}
+        {hud.isStale &&
+            <span className="pose3d-status warn" role="status">Pose STALE</span>}
+        {hud.deltaHigh && <span className="pose3d-reading warn">
+          <span className="pose3d-label">Estimate off</span>
+          <span className="pose3d-val">{hud.deltaText}</span>
         </span>}
-        {robotGlb.model && <button
+        {!hud.isStale && hud.slipTone !== 'normal' && <span className={`pose3d-reading${slipClass}`}>
+          <span className="pose3d-label">Slip</span>
+          <span className="pose3d-val">{hud.slipText}</span>
+        </span>}
+        {hud.wheelLifted &&
+            <span className="pose3d-status error" role="status">Wheel lifted</span>}
+        {sceneNeedsAttention && <span
+            className={`pose3d-status ${sceneSummary.tone}`}
+            role={sceneSummary.tone === 'error' ? 'alert' : 'status'}>{sceneSummary.label}</span>}
+        {sceneSummary.canRetry && reloadSimScene && <button
             type="button"
             className="pose3d-btn"
-            onClick={robotGlb.clear}>
-          Clear robot
+            onClick={() => reloadSimScene()}>
+          Retry scene
         </button>}
-        {robotGlb.bridgeUrl && (!robotGlb.model || robotGlb.origin === 'file') && <button
-            type="button"
-            className="pose3d-btn"
-            onClick={() => { void robotGlb.reloadBridge(); }}>
-          Reload robot
-        </button>}
-        <label className="pose3d-btn pose3d-file-btn">
-          Load robot GLB
-          <input
-              className="pose3d-sr-only"
-              aria-label="Load self-contained robot model in meters, glTF Y-up"
-              type="file"
-              accept=".glb"
-              onChange={(e) => {
-                const f = e.currentTarget.files?.[0];
-                e.currentTarget.value = '';
-                if (f) void robotGlb.loadFile(f);
-              }}/>
-        </label>
-      </div>
-    </div>}
+      </>}
+    </div>
+
+    <div className="pose3d-menu-anchor" ref={details.rootRef} onKeyDown={details.onKeyDown}>
+      <button
+          ref={details.buttonRef}
+          type="button"
+          className={`pose3d-btn${details.open ? ' active' : ''}`}
+          aria-expanded={details.open}
+          aria-controls={detailsId}
+          onClick={details.toggle}>
+        Readings
+      </button>
+      <dl id={detailsId} className="pose3d-popover pose3d-readings" hidden={!details.open}>
+        <div className={`pose3d-reading${staleClass}`}>
+          <dt className="pose3d-label">Position</dt>
+          <dd className="pose3d-val">{hud.poseAvailable ? hud.xyzText : '—'}</dd>
+        </div>
+        <div className={`pose3d-reading${staleClass}`}>
+          <dt className="pose3d-label">Roll / pitch / yaw</dt>
+          <dd className="pose3d-val">{hud.poseAvailable ? hud.rpyText : '—'}</dd>
+        </div>
+        {hud.deltaText !== null && <div className={`pose3d-reading${hud.deltaHigh ? ' warn' : staleClass}`}>
+          <dt className="pose3d-label">Estimate error</dt>
+          <dd className="pose3d-val">{hud.deltaText}</dd>
+        </div>}
+        {hud.slipText !== null && <div className={`pose3d-reading${hud.isStale ? ' stale' : slipClass}`}>
+          <dt className="pose3d-label">Wheel slip</dt>
+          <dd className="pose3d-val">{hud.slipText}</dd>
+        </div>}
+        {hud.minLoadText !== null && <div className={`pose3d-reading${hud.wheelLifted ? ' error' : staleClass}`}>
+          <dt className="pose3d-label">Lightest wheel</dt>
+          <dd className="pose3d-val">{hud.minLoadText}</dd>
+        </div>}
+        {hud.tagsText !== null && <div className={`pose3d-reading${staleClass}`}>
+          <dt className="pose3d-label">Tags in view</dt>
+          <dd className="pose3d-val">{hud.tagsText}</dd>
+        </div>}
+        {hud.worldAvailable && <div className="pose3d-reading">
+          <dt className="pose3d-label">Objects</dt>
+          <dd className="pose3d-val"><span
+              className="pill"
+              data-tone={hud.worldIsStale ? 'warn' : 'good'}
+              role="status">
+            World: {hud.worldCount} tracked{hud.worldIsStale ? ' · stale' : ''}
+          </span></dd>
+        </div>}
+        <div className="pose3d-reading">
+          <dt className="pose3d-label">Scene</dt>
+          <dd className="pose3d-val">{sceneSummary.label}</dd>
+        </div>
+        {hud.mechTotal > 0 && <div
+            className={`pose3d-reading${hud.dataStale ? ' stale' : ''}`}
+            title={hud.mechanismTooltip}>
+          <dt className="pose3d-label">Joints reporting</dt>
+          <dd className="pose3d-val">
+            {hud.mechEnabled ? `${hud.mechActive} of ${hud.mechTotal}` : 'hidden'}
+          </dd>
+        </div>}
+      </dl>
+    </div>
   </div>;
 });
