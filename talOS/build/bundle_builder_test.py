@@ -876,6 +876,66 @@ class BundleBuilderTest(BundleBuilderTestCase):
             self.assertTrue(os.path.isfile(
                 os.path.join(test_prefix, "current", "run.sh")))
 
+    # REQ-DEV-33, REQ-OPS-34: optional bundle assets (e.g. companion web UIs)
+    # are staged cleanly while refusing path traversal, reserved roots,
+    # overlapping destinations, and `.toml` smuggling.
+    def test_assets_stage_static_dirs_and_refuse_unsafe_or_toml_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_dir = os.path.join(tmp, "src", "theia_webroot")
+            put(os.path.join(ui_dir, "index.html"), "<html>theia</html>")
+            put(os.path.join(ui_dir, "assets", "app.js"), "console.log(1);")
+            proc = self.assemble(
+                tmp, {"c/robot.toml": "[robot]\n"},
+                [node(tmp, "hardware_node", HARDWARE_NODE), node(tmp, "arm")],
+                ["//arm:node"],
+                assets=[{
+                    "src_path": ui_dir,
+                    "dest": "theia/web/dist",
+                    "label": "//:theia_webroot",
+                }],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(os.path.isfile(
+                os.path.join(tmp, "out", "theia", "web", "dist", "index.html")))
+            self.assertTrue(os.path.isfile(
+                os.path.join(tmp, "out", "theia", "web", "dist", "assets", "app.js")))
+
+        # Refuses .toml inside an asset directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_dir = os.path.join(tmp, "src", "bad_ui")
+            put(os.path.join(bad_dir, "index.html"), "<html></html>")
+            put(os.path.join(bad_dir, "sneaky.toml"), "commissioned = true\n")
+            proc = self.assemble(
+                tmp, {"c/robot.toml": "[robot]\n"},
+                [node(tmp, "hardware_node", HARDWARE_NODE), node(tmp, "arm")],
+                ["//arm:node"],
+                assets=[{
+                    "src_path": bad_dir,
+                    "dest": "theia/web/dist",
+                    "label": "//:bad_ui",
+                }],
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(".toml", proc.stderr)
+
+        # Refuses traversal and reserved bundle roots.
+        for bad_dest in ("../escape", "/abs/path", "config/extra", "bin/extra",
+                         "studio/extra", "theia/../escape"):
+            with self.subTest(bad_dest=bad_dest), tempfile.TemporaryDirectory() as tmp:
+                ui_dir = os.path.join(tmp, "src", "ui")
+                put(os.path.join(ui_dir, "index.html"), "<html></html>")
+                proc = self.assemble(
+                    tmp, {"c/robot.toml": "[robot]\n"},
+                    [node(tmp, "hardware_node", HARDWARE_NODE), node(tmp, "arm")],
+                    ["//arm:node"],
+                    assets=[{
+                        "src_path": ui_dir,
+                        "dest": bad_dest,
+                        "label": "//:ui",
+                    }],
+                )
+                self.assertNotEqual(proc.returncode, 0, f"expected refusal for {bad_dest!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

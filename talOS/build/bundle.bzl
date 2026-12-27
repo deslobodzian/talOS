@@ -323,6 +323,26 @@ def _talos_bundle_impl(ctx):
             "webroot_path": webroot.path,
         }
 
+    # Optional non-config static assets (e.g. companion web UIs like Theia's
+    # built web/dist). bundle_builder refuses any `.toml` file inside them so
+    # tools/check_commissioning.py remains the sole gate on configs (REQ-DEV-33).
+    assets_spec = []
+    for target, dest in sorted(ctx.attr.assets.items(), key = lambda item: item[1]):
+        files = target[DefaultInfo].files.to_list()
+        if len(files) != 1:
+            fail("talos_bundle %s: asset %s must provide exactly one file or directory (got %d)" % (
+                _bundle_label(ctx.label),
+                _bundle_label(target.label),
+                len(files),
+            ))
+        asset_file = files[0]
+        direct_inputs.append(asset_file)
+        assets_spec.append({
+            "src_path": asset_file.path,
+            "dest": dest,
+            "label": _bundle_label(target.label),
+        })
+
     spec = {
         "bundle_version": 1,
         "launcher_path": launcher_exec.path,
@@ -331,6 +351,7 @@ def _talos_bundle_impl(ctx):
         "nodes": nodes_spec,
         "default_hardware_node": _bundle_label(DEFAULT_HARDWARE_NODE),
         "studio": studio_spec,
+        "assets": assets_spec,
         # deploy.sh install refuses a bundle built testonly (it may carry
         # testonly nodes, test fixtures) outside a Bazel test.
         "testonly": ctx.attr.testonly,
@@ -493,6 +514,13 @@ _talos_bundle = rule(
             allow_single_file = True,
             doc = "The built Studio site, one directory holding index.html, that " +
                   "the bundled bridge serves. Set with studio_bridge.",
+        ),
+        "assets": attr.label_keyed_string_dict(
+            allow_files = True,
+            default = {},
+            doc = "Optional static asset files or directories ({target: bundle_rel_dest}) " +
+                  "copied into the bundle (e.g. companion web UIs). Refuses any .toml file " +
+                  "and any reserved bundle root (config, bin, lib, python, studio).",
         ),
         "apparent_repos": attr.string_dict(
             default = {},

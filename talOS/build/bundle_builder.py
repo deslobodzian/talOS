@@ -388,6 +388,64 @@ def check_studio(spec, resolved, canonical_to_apparent=None):
                      "override names)")
 
 
+RESERVED_ASSET_ROOTS = frozenset({
+    "bin",
+    "bundle_manifest.toml",
+    "config",
+    "launcher",
+    "lib",
+    "python",
+    "run.sh",
+    "studio",
+})
+
+
+def check_assets(spec):
+    """Validates optional static bundle assets (`spec["assets"]`).
+
+    Refuses path traversal, reserved bundle roots, overlapping destinations,
+    missing sources, and any `.toml` file (REQ-DEV-33: only committed config
+    files judged by tools/check_commissioning.py may ship as `.toml`).
+    """
+    assets = spec.get("assets") or []
+    seen_dests = {}
+    for entry in assets:
+        label = entry.get("label") or entry.get("src_path") or "<unknown>"
+        raw_dest = entry.get("dest", "")
+        src_path = entry.get("src_path", "")
+        if not raw_dest or "\\" in raw_dest or raw_dest.startswith("/"):
+            sys.exit(f"bundle: invalid asset destination {raw_dest!r} for {label}")
+        parts = [p for p in raw_dest.split("/") if p]
+        if (not parts or any(p in (".", "..") for p in parts)
+                or "/".join(parts) != raw_dest.rstrip("/")):
+            sys.exit(f"bundle: invalid asset destination {raw_dest!r} for {label}")
+        norm_dest = "/".join(parts)
+        if parts[0] in RESERVED_ASSET_ROOTS:
+            sys.exit(f"bundle: asset destination {norm_dest!r} for {label} "
+                     f"targets reserved bundle path {parts[0]!r}")
+        for prev_dest, prev_label in seen_dests.items():
+            if (norm_dest == prev_dest
+                    or norm_dest.startswith(prev_dest + "/")
+                    or prev_dest.startswith(norm_dest + "/")):
+                sys.exit(f"bundle: overlapping asset destinations "
+                         f"{prev_dest!r} ({prev_label}) and "
+                         f"{norm_dest!r} ({label})")
+        seen_dests[norm_dest] = label
+        if not src_path or not os.path.exists(src_path):
+            sys.exit(f"bundle: asset source missing for {label}: {src_path!r}")
+        if os.path.isdir(src_path):
+            for root, _dirs, files in os.walk(src_path):
+                for fname in files:
+                    if fname.endswith(".toml"):
+                        rel = os.path.relpath(os.path.join(root, fname), src_path)
+                        sys.exit(f"bundle: asset {label} contains .toml file "
+                                 f"{rel!r}; configs must be committed config_files "
+                                 "(REQ-DEV-33)")
+        elif src_path.endswith(".toml") or norm_dest.endswith(".toml"):
+            sys.exit(f"bundle: asset {label} is a .toml file; configs must be "
+                     "committed config_files (REQ-DEV-33)")
+
+
 def source_revision(path):
     """The bundle_manifest.toml lines naming the source revision (and, when a
     separate robot repository builds against a talOS git checkout, talOS's
@@ -497,6 +555,7 @@ def main():
     check_nodes(spec, resolved, canonical_to_apparent)
     check_node_names(spec)
     check_studio(spec, resolved, canonical_to_apparent)
+    check_assets(spec)
 
     out_dir = os.path.abspath(args.out)
     os.makedirs(out_dir, exist_ok=True)
@@ -729,6 +788,13 @@ def main():
                              canonical_to_apparent)) + "]",
             f"webroot = {json.dumps(webroot_rel)}",
         ]
+
+    # 5b. Optional static assets (e.g. companion web UIs like Theia's web/dist).
+    for asset in spec.get("assets") or []:
+        asset_dest = os.path.normpath(os.path.join(out_dir, asset["dest"]))
+        if not asset_dest.startswith(bundle_root):
+            sys.exit(f"bundle: asset destination {asset['dest']!r} escapes bundle root")
+        safe_copy(asset["src_path"], asset_dest)
 
     # Strip unused libpython3*.so* once every node, library and Studio binary
     # is staged, before alias_interpreter_copies turns duplicate interpreters

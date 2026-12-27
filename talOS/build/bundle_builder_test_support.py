@@ -41,7 +41,7 @@ class BundleBuilderTestCase(unittest.TestCase):
 
     def assemble(self, tmp, files, nodes, launches, robot=None, extra=(),
                  studio=None, effective=None, testonly=False,
-                 launcher_text=""):
+                 launcher_text="", assets=None):
         """Runs the builder on `files` ({short_path: text}; the first is the
         config) and the node specs `nodes`, for a config whose subsystems
         launch the labels `launches` and whose effective [robot] table is
@@ -65,6 +65,7 @@ class BundleBuilderTestCase(unittest.TestCase):
                        "nodes": list(nodes),
                        "default_hardware_node": HARDWARE_NODE,
                        "studio": studio,
+                       "assets": list(assets or []),
                        "testonly": bool(testonly)}, f)
         resolved = os.path.join(tmp, "resolved.json")
         with open(resolved, "w", encoding="utf-8") as f:
