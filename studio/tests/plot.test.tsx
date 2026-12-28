@@ -316,3 +316,38 @@ test('plotData decimates long live series while preserving spikes, gaps, and ord
     assert.ok(outT[i] > outT[i - 1], 'expected strictly increasing timestamps');
   }
 });
+
+// A 200 Hz channel with structure in every sample, `n` samples long.
+function noisy(n: number) {
+  const times = new Float64Array(n), a = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    times[i] = i * 0.005;
+    a[i] = Math.sin(i * 1.7) + Math.sin(i * 0.013);
+  }
+  return {t0_ns: '0', times, values: {a}};
+}
+const within = ([times, col]: ReturnType<typeof plotData>, min: number, max: number) =>
+    times.flatMap((t, i) => t >= min && t <= max ? [[t, col[i]]] : []);
+
+// REQ-OPS-23: what a plot shows of the past does not change as data arrives.
+test('a zoomed plot keeps its shape while new samples arrive', () => {
+  const view = {min: 10, max: 60};
+  const first = within(plotData(noisy(16000), ['a'], 700, view), view.min, view.max);
+  assert.ok(first.length > 700 && first.length < 10000, 'the range is thinned');
+  for (const n of [16001, 16007, 20000])
+    assert.deepEqual(within(plotData(noisy(n), ['a'], 700, view), view.min, view.max), first,
+                     `${n} samples`);
+});
+
+test('zooming in far enough draws every sample, with the whole extent kept', () => {
+  const series = noisy(30000);
+  const view = {min: 50, max: 52};
+  const out = plotData(series, ['a'], 700, view);
+  const shown = within(out, view.min, view.max);
+  const every = Array.from(series.times).filter(t => t >= view.min && t <= view.max);
+  assert.deepEqual(shown.map(([t]) => t), every);
+  assert.equal(out[0][0], series.times[0]);
+  assert.equal(out[0].at(-1), series.times.at(-1));
+  assert.ok(out[0].some(t => t < view.min && t > 49.9), 'a line runs off the left edge');
+  assert.ok(out[0].some(t => t > view.max && t < 52.1), 'and off the right');
+});

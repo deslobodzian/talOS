@@ -26,6 +26,7 @@ import {number} from '../../ui/formatters';
 import {EmptyState} from '../../ui/primitives';
 import type {PanelDefinition, PanelProps} from '../types';
 import {assignYAxes, type PlotChannel} from './axes';
+import {visibleIndices, type XRange} from './decimate';
 import './plot.css';
 
 export type PlotConfig = {
@@ -62,7 +63,7 @@ const colorOf = (index: number) => palette[index % palette.length];
 const WHEEL_ZOOM_PER_UNIT = 0.002;
 
 const SEVERITY_COLOR: Record<string, string> = {
-  info: '#3d4f61',  // ordinary events stay behind the data
+  info: '#4d5053',  // ordinary events stay behind the data
   warn: '#ffbd69',
   error: '#ff778b'
 };
@@ -79,8 +80,9 @@ function ownerOf(name: string): string {
   return i <= 0 ? '(root)' : name.slice(0, i);
 }
 
-// Thin vertical line per event, coloured by severity, drawn over the plot via
-// uPlot's `draw` hook. Times are seconds since the series origin.
+// Thin vertical line per event, coloured by severity. Drawn from uPlot's
+// `drawAxes` hook, which runs before the series, so a marker never cuts a line
+// into pieces. Times are seconds since the series origin.
 function drawEvents(u: uPlot, events: RobotEvent[], origin: bigint|null,
                     enabled: boolean) {
   if (!enabled || origin === null) return;
@@ -91,8 +93,9 @@ function drawEvents(u: uPlot, events: RobotEvent[], origin: bigint|null,
   for (const ev of events) {
     const sec = Number(BigInt(ev.t_ns) - origin) / 1e9;
     if (!Number.isFinite(sec) || sec < min || sec > max) continue;
-    const x = u.valToPos(sec, 'x', true);
-    ctx.strokeStyle = SEVERITY_COLOR[ev.severity] ?? '#8499ad';
+    // Half a pixel in, so a 1 px line covers one pixel column, not two.
+    const x = Math.floor(u.valToPos(sec, 'x', true)) + 0.5;
+    ctx.strokeStyle = SEVERITY_COLOR[ev.severity] ?? '#989b9e';
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, top);
@@ -275,54 +278,15 @@ export function plotColumn(
 export function plotData(
     series: Series,
     ordered: string[],
-    maxPoints?: number): [number[], ...(number | null | undefined)[][]] {
+    maxPoints?: number,
+    view?: XRange): [number[], ...(number | null | undefined)[][]] {
   const rawTimes = series.times;
-  const n = rawTimes.length;
-  // Decimate large live series to pixel resolution (preserving per-bucket
-  // min/max spikes and non-finite gaps for every plotted series) so "All
-  // history" (up to 30,000 samples) renders smoothly without copying 30k
-  // floats into JS arrays every frame. Recorded series are already bucketed.
-  if (!series.count && maxPoints !== undefined && maxPoints >= 100 &&
-      ordered.length > 0 && n > maxPoints * 2) {
-    const cols = ordered.map(name => series.values[name] ?? new Float64Array(0));
-    const buckets = Math.max(100, Math.floor(maxPoints / Math.max(1, ordered.length)));
-    const indices: number[] = [];
-    const picked = new Set<number>();
-    const bucketIndices: number[] = [];
-    for (let b = 0; b < buckets; b++) {
-      const start = Math.floor((b * n) / buckets);
-      const end = Math.floor(((b + 1) * n) / buckets);
-      if (start >= end) continue;
-      picked.clear();
-      bucketIndices.length = 0;
-      const addIdx = (idx: number) => {
-        if (!picked.has(idx)) {
-          picked.add(idx);
-          bucketIndices.push(idx);
-        }
-      };
-      if (b === 0) addIdx(start);
-      for (let s = 0; s < cols.length; s++) {
-        const col = cols[s];
-        let minV = Infinity, maxV = -Infinity;
-        let minI = -1, maxI = -1, gapI = -1;
-        for (let i = start; i < end; i++) {
-          const v = col[i];
-          if (!Number.isFinite(v)) {
-            if (gapI < 0) gapI = i;
-            continue;
-          }
-          if (v < minV) { minV = v; minI = i; }
-          if (v > maxV) { maxV = v; maxI = i; }
-        }
-        if (minI >= 0) addIdx(minI);
-        if (maxI >= 0) addIdx(maxI);
-        if (gapI >= 0) addIdx(gapI);
-      }
-      if (b === buckets - 1) addIdx(end - 1);
-      bucketIndices.sort((a, c) => a - c);
-      for (let j = 0; j < bucketIndices.length; j++) indices.push(bucketIndices[j]);
-    }
+  // Thin large live series to pixel resolution over the visible range.
+  // Recorded series are already bucketed.
+  const cols = ordered.map(name => series.values[name] ?? new Float64Array(0));
+  const indices = !series.count && maxPoints !== undefined && maxPoints >= 100 &&
+      ordered.length > 0 ? visibleIndices(rawTimes, cols, maxPoints, view) : null;
+  if (indices) {
     const times = new Array<number>(indices.length);
     for (let i = 0; i < indices.length; i++) times[i] = rawTimes[indices[i]];
     const values = cols.map(col => {
@@ -394,14 +358,20 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   const [points, setPoints] = useState<number|undefined>(undefined);
   const keys = config.channels;
   const keySig = keys.join('\u0000');
+  // The zoomed range, in seconds since the series origin; null shows it all.
+  const [view, setView] = useState<XRange|null>(null);
+  // A recorded source thins its own data over the whole window, so a zoomed plot
+  // asks for proportionally more of it.
+  const [recordedZoom, setRecordedZoom] = useState(1);
+  const wanted = points === undefined ? undefined : points * recordedZoom;
   const series = useMemo(
       () => source.series(
           keys,
           config.windowSeconds === null ? 'all' : {seconds: config.windowSeconds},
           playback.cursor_ns,
-          points),
+          wanted),
       // eslint-disable-next-line react-hooks/exhaustive-deps
-      [source, version, keySig, config.windowSeconds, playback.cursor_ns, points]);
+      [source, version, keySig, config.windowSeconds, playback.cursor_ns, wanted]);
   const seriesRef = useRef<Series>(series);
   seriesRef.current = series;
 
@@ -422,7 +392,16 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   const zoomedRef = useRef(false);
   const setZoomed = useCallback((value: boolean) => {
     zoomedRef.current = value;
-    setZoomedState(value);
+    // uPlot applies a new range in a microtask of its own. Rendering before
+    // that would redraw the old range and lose the zoom, so wait past it.
+    setTimeout(() => {
+      setZoomedState(zoomedRef.current);
+      const x = chart.current?.scales.x;
+      setView(prev => {
+        if (!zoomedRef.current || x?.min == null || x.max == null) return null;
+        return prev?.min === x.min && prev.max === x.max ? prev : {min: x.min, max: x.max};
+      });
+    });
   }, []);
 
   const info = useMemo(() => {
@@ -442,6 +421,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
   const prevWindowRef = useRef<number|null>(config.windowSeconds);
   const prevChannelSigRef = useRef<string>(channelSig);
   const prevSeriesRef = useRef<Series|null>(null);
+  const prevViewRef = useRef<XRange|null>(null);
 
   const axes = useMemo(() => {
     const plotChannels: PlotChannel[] = keys.map(k => ({
@@ -504,13 +484,13 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
                 {auto: true}
           },
           axes: [
-            {stroke: '#8499ad', grid: {stroke: '#253343'}},
-            {scale: 'y', side: 3, stroke: '#8499ad', grid: {stroke: '#253343'},
+            {stroke: '#989b9e', grid: {stroke: '#2a2c2f'}},
+            {scale: 'y', side: 3, stroke: '#989b9e', grid: {stroke: '#2a2c2f'},
              label: leftAxis?.label ?? '',
              ...(leftAxis?.labels ? {values: enumValues(leftAxis.labels)} : {})},
             ...(rightAxis ?
-                    [{scale: 'y2', side: 1, stroke: '#8499ad',
-                      grid: {stroke: '#253343'},
+                    [{scale: 'y2', side: 1, stroke: '#989b9e',
+                      grid: {stroke: '#2a2c2f'},
                       label: rightAxis.label,
                       ...(rightAxis.labels ?
                               {values: enumValues(rightAxis.labels)} :
@@ -546,10 +526,14 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
               const t = cursorTimestampNs(u.data[0], u.cursor.idx, originRef.current);
               if (t !== null) setDelta(Number(t - anchor.current) / 1e9);
             }],
+            // Every change of a zoomed range, by drag, wheel or pan.
+            setScale: [(_u, key) => { if (key === 'x' && zoomedRef.current) setZoomed(true); }],
             setSelect: [u => { if (u.select.width > 0) setZoomed(true); }],
             draw: [u => {
               drawEnvelope(u, seriesRef.current, orderedRef.current.ordered,
                            orderedRef.current.scaleOf);
+            }],
+            drawAxes: [u => {
               drawEvents(u, eventsRef.current, originRef.current, enabledRef.current);
             }]
           }
@@ -624,10 +608,11 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
     if (!plot) return;
     const windowChanged = prevWindowRef.current !== config.windowSeconds ||
         prevChannelSigRef.current !== channelSig;
-    const seriesChanged = prevSeriesRef.current !== series;
+    const seriesChanged = prevSeriesRef.current !== series || prevViewRef.current !== view;
     prevWindowRef.current = config.windowSeconds;
     prevChannelSigRef.current = channelSig;
     prevSeriesRef.current = series;
+    prevViewRef.current = view;
     if (ordered.length === 0) {
       plot.setData([[], ...ordered.map(() => [])]);
       originRef.current = null;
@@ -635,7 +620,7 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
       return;
     }
     originRef.current = BigInt(series.t0_ns);
-    const data = plotData(series, ordered, points);
+    const data = plotData(series, ordered, points, view ?? undefined);
     const times = data[0];
     const resetScales = shouldResetPlotScales({
       windowChanged,
@@ -655,7 +640,16 @@ function PlotPanel({config, setConfig}: PanelProps<PlotConfig>) {
           Number(BigInt(playback.cursor_ns) - BigInt(series.t0_ns)) / 1e9, 'x');
       if (Number.isFinite(left)) plot.setCursor({left, top: 0});
     }
-  }, [series, channelSig, config.windowSeconds, playback.cursor_ns, playback.mode, ordered]);
+  }, [series, channelSig, config.windowSeconds, playback.cursor_ns, playback.mode, ordered,
+      points, view]);
+
+  useEffect(() => {
+    const times = seriesRef.current.times;
+    const span = times.length > 1 ? times[times.length - 1] - times[0] : 0;
+    // Powers of two, so a pan or a small zoom step asks for nothing new.
+    setRecordedZoom(source.kind === 'recorded' && view && span > 0 ?
+        2 ** Math.max(0, Math.ceil(Math.log2(span / (view.max - view.min)))) : 1);
+  }, [source, view]);
 
   // Redraw when events arrive or the marker toggle flips, without rebuilding.
   useEffect(() => {
