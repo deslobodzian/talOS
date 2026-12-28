@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <random>
 #include <set>
 #include <span>
@@ -267,7 +269,7 @@ RtmsUdpNode::RtmsUdpNode(Node& node, std::uint32_t local_boot_id)
           .max_rtt_us = max_rtt_us,
       },
       [this](std::span<const std::uint8_t> datagram) {
-        return link_.Send(datagram);
+        return SendDatagram(datagram);
       },
       [this](std::size_t import_index, std::span<const std::byte> payload,
              std::int64_t publish_time_ns) {
@@ -343,13 +345,92 @@ RtmsUdpNode::RtmsUdpNode(Node& node, std::uint32_t local_boot_id)
                              bind_address + ":" + std::to_string(bind_port));
   }
   live_opened_ = true;
+  watched_fd_ = link_.fd();
 
-  detail::NodeAccess::watch_fd(node, link_.fd(), [this] { DrainUdp(); });
+  detail::NodeAccess::watch_fd(node, watched_fd_, [this] { DrainUdp(); });
   node.every(kPeriodicTickMs, [this] { OnPeriodicTick(); });
 }
 
+UdpSendStatus RtmsUdpNode::SendDatagram(
+    std::span<const std::uint8_t> datagram) {
+  const UdpSendStatus status = link_.Send(datagram);
+  if (status == UdpSendStatus::kOk) {
+    has_send_error_streak_ = false;
+    send_error_streak_start_us_ = 0;
+    return status;
+  }
+  if (status == UdpSendStatus::kError) {
+    const int err = link_.last_send_error();
+    last_reopen_reason_errno_ = err;
+    if (UdpLink::SendErrorNeedsNewSocket(err)) {
+      reopen_requested_ = true;
+    } else if (!has_send_error_streak_) {
+      has_send_error_streak_ = true;
+      send_error_streak_start_us_ = NowUs();
+    }
+  }
+  return status;
+}
+
+void RtmsUdpNode::MaybeReopenSocket(std::uint64_t now_us) {
+  if (!live_opened_) {
+    return;
+  }
+  const bool persistent_send_error =
+      has_send_error_streak_ && now_us >= send_error_streak_start_us_ &&
+      (now_us - send_error_streak_start_us_) >= kPersistentSendErrorReopenUs;
+  if (!reopen_requested_ && !persistent_send_error && link_.IsOpen()) {
+    return;
+  }
+  if (has_reopen_attempt_ && now_us >= last_reopen_attempt_us_ &&
+      (now_us - last_reopen_attempt_us_) < kSocketReopenIntervalUs) {
+    return;
+  }
+  has_reopen_attempt_ = true;
+  last_reopen_attempt_us_ = now_us;
+
+  // Unregister the old fd before closing it so kqueue/epoll never tracks a
+  // closed or recycled descriptor.
+  if (watched_fd_ >= 0) {
+    detail::NodeAccess::replace_watch_fd(node_, watched_fd_, -1);
+    watched_fd_ = -1;
+  }
+  const int reason_errno = last_reopen_reason_errno_;
+  if (link_.Reopen()) {
+    watched_fd_ = link_.fd();
+    detail::NodeAccess::replace_watch_fd(node_, -1, watched_fd_);
+    ++socket_reopens_count_;
+    reopen_requested_ = false;
+    has_send_error_streak_ = false;
+    send_error_streak_start_us_ = 0;
+    if (socket_reopens_count_ <= 3 || socket_reopens_count_ % 30 == 0) {
+      std::fprintf(
+          stderr,
+          "rtms_udp: reopened UDP socket (port=%u, count=%llu, "
+          "last_errno=%d: %s)\n",
+          static_cast<unsigned>(link_.bound_port()),
+          static_cast<unsigned long long>(socket_reopens_count_), reason_errno,
+          std::strerror(reason_errno));
+    }
+  } else {
+    reopen_requested_ = true;
+    ++socket_reopen_failures_count_;
+    const int open_err = link_.last_recv_error();
+    if (socket_reopen_failures_count_ <= 3 ||
+        socket_reopen_failures_count_ % 30 == 0) {
+      std::fprintf(
+          stderr,
+          "rtms_udp: UDP socket reopen failed (last_errno=%d: %s, "
+          "open_errno=%d: %s); retrying in %llu ms\n",
+          reason_errno, std::strerror(reason_errno), open_err,
+          std::strerror(open_err),
+          static_cast<unsigned long long>(kSocketReopenIntervalUs / 1000));
+    }
+  }
+}
+
 void RtmsUdpNode::DrainUdp() {
-  if (!live_opened_ || relay_ == nullptr) {
+  if (!live_opened_ || relay_ == nullptr || !link_.IsOpen()) {
     return;
   }
   const std::uint64_t now_us = NowUs();
@@ -368,6 +449,8 @@ void RtmsUdpNode::DrainUdp() {
     if (status == UdpReceiveStatus::kError) {
       ++recv_errors;
       if (UdpLink::ReceiveErrorNeedsNewSocket(link_.last_recv_error())) {
+        last_reopen_reason_errno_ = link_.last_recv_error();
+        reopen_requested_ = true;
         break;
       }
       continue;
@@ -393,6 +476,7 @@ void RtmsUdpNode::OnPeriodicTick() {
   }
   DrainUdp();
   const std::uint64_t now_us = NowUs();
+  MaybeReopenSocket(now_us);
   relay_->Tick(now_us);
   last_status_ = relay_->BuildStatus(now_us);
   (void)status_pub_.send(last_status_);

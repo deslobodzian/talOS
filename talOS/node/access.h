@@ -257,6 +257,8 @@ struct NodeAccess : NodeDetail {
   // Watches `fd` for readability during the loop's run (outside any dispatch,
   // not recorded). Constructor-only.
   static void watch_fd(Node& node, int fd, std::function<void()> on_readable);
+  // Replaces a watched fd in place during the run (for socket reopen).
+  static void replace_watch_fd(Node& node, int old_fd, int new_fd);
 
   static std::size_t add_byte_publisher(Node& node, std::string_view topic,
                                         std::size_t max_bytes,

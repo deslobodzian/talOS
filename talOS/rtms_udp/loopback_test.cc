@@ -598,5 +598,134 @@ TEST(RtmsUdpLoopbackTest,
   (void)sent_sample_ns;
 }
 
+// REQ-RT-06, REQ-CONTRACT-03: Verifies RtmsUdpNode reopens a broken UDP socket
+// (EBADF via SendErrorNeedsNewSocket/ReceiveErrorNeedsNewSocket), re-registers
+// the new fd in RealtimeEventLoop via replace_watch_fd, and recovers live data.
+TEST(RtmsUdpLoopbackTest, RealtimeWatchFdReopensBrokenSocketAndRecovers) {
+  const auto [port_a, port_b] = TwoFreeUdpPorts();
+  const std::string toml_a = MakeConfigToml(
+      port_a, port_b, "[subsystems.world_observer]\n", "", "\"/world/state\"");
+  auto sim_cfg = testing::Sim::FromToml(toml_a);
+  const std::string& cfg_path = detail::SimAccess::config_path(sim_cfg);
+  const auto cfg = std::make_shared<const config::RobotConfig>(
+      config::ParseRobotConfig(cfg_path));
+
+  event::RealtimeEventLoop<>::Options rt_opts;
+  rt_opts.delivery = event::Delivery::ON_PUBLISH;
+  event::RealtimeEventLoop<> rt_loop{rt_opts};
+  detail::LoopPortFor<event::RealtimeEventLoop<>> rt_port{rt_loop};
+
+  const std::string topic = "/world/state";
+  ::shm_unlink("/world.state");
+  ::shm_unlink("/rtms_udp.status");
+  auto obs_node = detail::NodeAccess::create(detail::NodeSetup{
+      .name = "world_observer",
+      .config_path = cfg_path,
+      .config = cfg,
+      .simulation = true,
+      .loop = &rt_port,
+  });
+
+  std::size_t received_count = 0;
+  std::uint32_t last_track_id = 0;
+  detail::NodeDetail::add_subscription(
+      *obs_node, topic, sizeof(world::WorldState), kMessageAlignment,
+      schema::Of<world::WorldState>(), /*optional=*/false,
+      [&](const void* payload) {
+        world::WorldState ws{};
+        std::memcpy(&ws, payload, sizeof(ws));
+        last_track_id = ws.objects()->Get(0)->track_id();
+        ++received_count;
+        if (last_track_id == 99u) {
+          rt_loop.exit();
+        }
+      },
+      /*prompt=*/true);
+
+  const introspect::Description obs_desc = detail::DescribeNode(
+      *obs_node, "//frc/world_observer:node", rt_loop.manifest(), {});
+  detail::DeclaredGraph graph{obs_desc};
+
+  auto rtms_node = detail::NodeAccess::create(detail::NodeSetup{
+      .name = "rtms_udp",
+      .config_path = cfg_path,
+      .config = cfg,
+      .simulation = true,
+      .loop = &rt_port,
+      .graph = [&graph]() -> const detail::DeclaredGraph* { return &graph; },
+  });
+  RtmsUdpNode udp_node{*rtms_node, /*local_boot_id=*/779};
+
+  UdpLink peer_link;
+  ASSERT_TRUE(peer_link.Open("127.0.0.1", port_b, "127.0.0.1", port_a));
+
+  Relay peer_relay{Relay::Options{.local_boot_id = 889},
+                   [&](std::span<const std::uint8_t> dgram) {
+                     return peer_link.Send(dgram);
+                   },
+                   [](std::size_t, std::span<const std::byte>, std::int64_t) {
+                     return true;
+                   }};
+  const auto world_schema = schema::Of<world::WorldState>();
+  const std::size_t exp_idx = peer_relay.AddExportTopic(
+      topic, world_schema.hash, sizeof(world::WorldState));
+
+  bool broke_socket = false;
+  bool post_reopen_sent = false;
+  int tick_count = 0;
+  obs_node->every(10ms, [&] {
+    if (++tick_count >= 150) {
+      rt_loop.exit();
+      return;
+    }
+    const std::uint64_t now_us =
+        static_cast<std::uint64_t>(obs_node->now().nanos() / 1000);
+    std::span<const std::uint8_t> dgram;
+    while (peer_link.Receive(dgram) == UdpReceiveStatus::kOk) {
+      peer_relay.OnDatagramReceived(dgram, now_us);
+    }
+
+    if (!broke_socket && udp_node.relay()->PeerAlive(now_us)) {
+      // Simulate a wedged/dead underlying socket fd (produces EBADF on the
+      // next Send/Receive, triggering SendErrorNeedsNewSocket -> Reopen()).
+      ASSERT_EQ(::close(udp_node.link().fd()), 0);
+      broke_socket = true;
+      return;
+    }
+
+    if (broke_socket && !post_reopen_sent &&
+        udp_node.socket_reopens_count() >= 1u &&
+        udp_node.relay()->clock_estimator().accuracy_valid() &&
+        udp_node.relay()->PeerAlive(now_us)) {
+      world::WorldState ws{};
+      ws.mutate_sample_time_ns(now_us * 1000ULL);
+      ws.mutate_object_count(1);
+      world::WorldObject obj{};
+      obj.mutate_track_id(99);
+      obj.mutate_object_class(world::ObjectClass::GamePiece);
+      obj.mutate_last_seen_ns(now_us * 1000ULL);
+      ws.mutable_objects()->Mutate(0, obj);
+      ASSERT_TRUE(peer_relay.ExportMessage(
+          exp_idx, std::as_bytes(std::span{&ws, std::size_t{1}}), now_us,
+          now_us));
+      post_reopen_sent = true;
+    }
+  });
+
+  detail::NodeAccess::start(*obs_node);
+  detail::NodeAccess::start(*rtms_node);
+
+  rt_loop.run();
+
+  ::shm_unlink("/world.state");
+  ::shm_unlink("/rtms_udp.status");
+
+  EXPECT_TRUE(broke_socket);
+  EXPECT_GE(udp_node.socket_reopens_count(), 1u);
+  EXPECT_TRUE(post_reopen_sent);
+  EXPECT_EQ(received_count, 1u);
+  EXPECT_EQ(last_track_id, 99u);
+}
+
 }  // namespace
 }  // namespace talos::rtms_udp

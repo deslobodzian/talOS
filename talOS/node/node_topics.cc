@@ -589,6 +589,12 @@ void NodeAccess::watch_fd(Node& node, int fd,
   impl.loop->watch_fd(fd, std::move(on_readable));
 }
 
+void NodeAccess::replace_watch_fd(Node& node, int old_fd, int new_fd) {
+  NodeAccess::require_loop_thread(node, "replace_watch_fd");
+  Node::Impl& impl = *node.impl_;
+  impl.loop->replace_watch_fd(old_fd, new_fd);
+}
+
 // --- NodeDetail::publisher_send (refuses hardware request and target lane
 // slots) ---
 

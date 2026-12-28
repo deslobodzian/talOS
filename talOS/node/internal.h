@@ -63,6 +63,7 @@ class LoopPort {
                                         const schema::Identity& schema) = 0;
   virtual void arm_timer(std::uint16_t id, Time first, Duration period) = 0;
   virtual void watch_fd(int fd, std::function<void()> on_readable) = 0;
+  virtual void replace_watch_fd(int /*old_fd*/, int /*new_fd*/) {}
   virtual bool send(std::uint16_t id, std::span<const std::byte> bytes) = 0;
   virtual bool send_at(std::uint16_t, std::span<const std::byte>, Time) {
     return false;
@@ -123,6 +124,11 @@ class LoopPortFor : public LoopPort {
   void watch_fd(int fd, std::function<void()> on_readable) override {
     if constexpr (requires { loop_.watch_fd(fd, std::move(on_readable)); }) {
       loop_.watch_fd(fd, std::move(on_readable));
+    }
+  }
+  void replace_watch_fd(int old_fd, int new_fd) override {
+    if constexpr (requires { loop_.replace_watch_fd(old_fd, new_fd); }) {
+      loop_.replace_watch_fd(old_fd, new_fd);
     }
   }
   bool send(std::uint16_t id, std::span<const std::byte> bytes) override {

@@ -88,6 +88,11 @@ class RealtimeEventLoopCore : public EventLoopCore {
   // recorded). Call before run().
   void watch_fd(int fd, std::function<void()> on_readable);
 
+  // Replaces a watched fd in place during run() (zero allocations): removes
+  // `old_fd` from the poller (if >= 0) and registers `new_fd` (if >= 0).
+  // Passing `new_fd = -1` parks the watch slot until a reopened fd is passed.
+  void replace_watch_fd(int old_fd, int new_fd);
+
   MonotonicTime now_impl() const { return clock_now(); }
 
   void arm_timer(std::uint16_t id, MonotonicTime deadline, Duration period);

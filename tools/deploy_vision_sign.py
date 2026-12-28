@@ -24,6 +24,7 @@ import uuid
 from typing import List, Optional, Sequence, Tuple
 
 VISION_BINARY_RELPATH = os.path.join("bin", "theia")
+RTMS_UDP_BINARY_RELPATH = os.path.join("bin", "rtms_udp")
 LAUNCHER_BINARY_RELPATH = "launcher"
 VISION_APP_NAME = "TalosVision.app"
 VISION_APP_EXEC_RELPATH = os.path.join(VISION_APP_NAME, "Contents", "MacOS", "launcher")
@@ -63,6 +64,8 @@ VISION_INFO_PLIST = (
     "  <string>1</string>\n"
     "  <key>NSCameraUsageDescription</key>\n"
     "  <string>Vision captures camera frames for AprilTag detection and pose estimation.</string>\n"
+    "  <key>NSLocalNetworkUsageDescription</key>\n"
+    "  <string>Vision exchanges AprilTag poses and planner trajectories with the robot controller over the local robot network.</string>\n"
     "</dict>\n"
     "</plist>\n"
 )
@@ -330,15 +333,26 @@ def sign_vision_binary(
         print(f"deploy: error: preparing {VISION_APP_NAME}: {exc}", file=sys.stderr)
         return 1
 
-    sign_jobs: List[Tuple[str, bool]] = [(theia_path, False)]
+    sign_jobs: List[Tuple[str, bool, bool]] = [(theia_path, False, True)]
+    rtms_udp_path = os.path.join(bundle, RTMS_UDP_BINARY_RELPATH)
+    has_rtms_udp = False
+    if os.path.lexists(rtms_udp_path):
+        if os.path.islink(rtms_udp_path) or not os.path.isfile(rtms_udp_path):
+            print(
+                f"deploy: error: refusing symlink or non-file {rtms_udp_path}",
+                file=sys.stderr,
+            )
+            return 1
+        sign_jobs.append((rtms_udp_path, False, False))
+        has_rtms_udp = True
     if app_dir is not None:
-        sign_jobs.append((app_dir, True))
+        sign_jobs.append((app_dir, True, True))
 
     fd, ent_path = tempfile.mkstemp(prefix="talos-vision-ent-", suffix=".plist")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(VISION_ENTITLEMENTS_PLIST)
-        for target_path, is_app_bundle in sign_jobs:
+        for target_path, is_app_bundle, with_camera_ent in sign_jobs:
             target_dir = os.path.dirname(target_path)
             os.chmod(target_dir, os.stat(target_dir).st_mode | stat.S_IWUSR)
             os.chmod(target_path, os.stat(target_path).st_mode | stat.S_IWUSR)
@@ -355,12 +369,11 @@ def sign_vision_binary(
                     keychain_path,
                     "--identifier",
                     VISION_BUNDLE_IDENTIFIER,
-                    "--entitlements",
-                    ent_path,
-                    "--timestamp=none",
-                    target_path,
                 ]
             )
+            if with_camera_ent:
+                argv.extend(["--entitlements", ent_path])
+            argv.extend(["--timestamp=none", target_path])
             cs = subprocess.run(
                 argv,
                 stdin=subprocess.DEVNULL,
@@ -383,6 +396,9 @@ def sign_vision_binary(
     try:
         new_sha = _sha256_file(theia_path)
         update_manifest_binary_sha256(bundle, VISION_BINARY_RELPATH, new_sha)
+        if has_rtms_udp:
+            rtms_sha = _sha256_file(rtms_udp_path)
+            update_manifest_binary_sha256(bundle, RTMS_UDP_BINARY_RELPATH, rtms_sha)
     except (OSError, RuntimeError) as exc:
         print(
             f"deploy: error: updating bundle_manifest.toml after codesign: {exc}",

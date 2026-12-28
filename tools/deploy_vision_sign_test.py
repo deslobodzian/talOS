@@ -37,7 +37,13 @@ class DeployVisionSignTest(unittest.TestCase):
         self.deploy_sh = _locate_tool("deploy.sh")
         self.sign_py = _locate_tool("deploy_vision_sign.py")
 
-    def _make_bundle(self, *, with_theia: bool = True, theia_bytes: bytes = b"#!/bin/sh\nexit 0\n"):
+    def _make_bundle(
+        self,
+        *,
+        with_theia: bool = True,
+        with_rtms_udp: bool = False,
+        theia_bytes: bytes = b"#!/bin/sh\nexit 0\n",
+    ):
         bundle = tempfile.mkdtemp(prefix="bundle_src_", dir=self.tmp)
         os.makedirs(os.path.join(bundle, "bin"), exist_ok=True)
         run_sh = os.path.join(bundle, "run.sh")
@@ -78,6 +84,20 @@ class DeployVisionSignTest(unittest.TestCase):
                 'name = "theia"',
                 'binary = "bin/theia"',
                 f'binary_sha256 = "{_sha256_bytes(theia_bytes)}"',
+                'language = "cpp"',
+            ]
+        if with_rtms_udp:
+            rtms_path = os.path.join(bundle, "bin", "rtms_udp")
+            rtms_bytes = b"#!/bin/sh\n# rtms_udp\nexit 0\n"
+            with open(rtms_path, "wb") as fh:
+                fh.write(rtms_bytes)
+            os.chmod(rtms_path, 0o555)
+            manifest_lines += [
+                "",
+                "[[nodes]]",
+                'name = "rtms_udp"',
+                'binary = "bin/rtms_udp"',
+                f'binary_sha256 = "{_sha256_bytes(rtms_bytes)}"',
                 'language = "cpp"',
             ]
         with open(os.path.join(bundle, "bundle_manifest.toml"), "w", encoding="utf-8") as fh:
@@ -123,7 +143,7 @@ class DeployVisionSignTest(unittest.TestCase):
 
     # REQ-OPS-56
     def test_signs_theia_with_camera_entitlement_and_updates_manifest_sha256(self):
-        bundle, other_sha = self._make_bundle(with_theia=True)
+        bundle, other_sha = self._make_bundle(with_theia=True, with_rtms_udp=True)
         # Bazel stages bin/ read-only (0555); codesign writes sibling .cstemp files there.
         os.chmod(os.path.join(bundle, "bin"), 0o555)
         home = os.path.join(self.tmp, "mac_home")
@@ -160,7 +180,9 @@ while [ $# -gt 0 ]; do
     *) target="$1"; shift ;;
   esac
 done
-cp "$ent" {shlex.quote(ent_capture)}
+if [ -n "$ent" ]; then
+  cp "$ent" {shlex.quote(ent_capture)}
+fi
 if [ -d "$target" ]; then
   exec_bin="$target/Contents/MacOS/launcher"
   cp "$exec_bin" "$exec_bin.cstemp"
@@ -204,9 +226,14 @@ exit 0
 
         with open(os.path.join(bundle, "bin", "theia"), "rb") as fh:
             signed_sha = _sha256_bytes(fh.read())
+        with open(os.path.join(bundle, "bin", "rtms_udp"), "rb") as fh:
+            rtms_data = fh.read()
+            self.assertIn(b"# signed-by-test", rtms_data)
+            rtms_signed_sha = _sha256_bytes(rtms_data)
         with open(os.path.join(bundle, "bundle_manifest.toml"), encoding="utf-8") as fh:
             manifest_text = fh.read()
         self.assertIn(f'binary_sha256 = "{signed_sha}"', manifest_text)
+        self.assertIn(f'binary_sha256 = "{rtms_signed_sha}"', manifest_text)
         self.assertIn(f'binary_sha256 = "{other_sha}"', manifest_text)
         # macOS TCC requires a `.app` Info.plist to track the responsible
         # process by bundle ID (type 0) instead of per-deploy absolute path.
@@ -217,6 +244,7 @@ exit 0
             info_pl = plistlib.load(fh)
         self.assertEqual(info_pl["CFBundleIdentifier"], "com.frc.vision.server")
         self.assertIn("NSCameraUsageDescription", info_pl)
+        self.assertIn("NSLocalNetworkUsageDescription", info_pl)
         with open(os.path.join(bundle, "run.sh"), encoding="utf-8") as fh:
             self.assertIn('exec "./TalosVision.app/Contents/MacOS/launcher"', fh.read())
         self.assertTrue(os.path.islink(os.path.join(bundle, "launcher")))

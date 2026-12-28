@@ -109,6 +109,22 @@ void RealtimeEventLoopCore::watch_fd(int fd,
   fd_watches_.push_back({fd, std::move(on_readable)});
 }
 
+void RealtimeEventLoopCore::replace_watch_fd(int old_fd, int new_fd) {
+  for (FdWatch& watch : fd_watches_) {
+    if (watch.fd == old_fd) {
+      if (old_fd >= 0) {
+        poller_.remove_fd(old_fd);
+      }
+      watch.fd = -1;
+      if (new_fd >= 0) {
+        poller_.add_fd(new_fd);
+        watch.fd = new_fd;
+      }
+      return;
+    }
+  }
+}
+
 void RealtimeEventLoopCore::arm_timer(std::uint16_t id, MonotonicTime deadline,
                                       Duration period) {
   arm_scheduled_timer(scheduler_, id, deadline, period);
@@ -307,7 +323,7 @@ void RealtimeEventLoopCore::serve_watched_fds() {
     if (!running()) {
       return;
     }
-    if (poller_.reported_readable(watch.fd)) {
+    if (watch.fd >= 0 && poller_.reported_readable(watch.fd)) {
       watch.on_readable();
     }
   }
