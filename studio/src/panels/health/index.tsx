@@ -40,6 +40,9 @@ type Problem = {
   panel?: string;
   seekNs?: string;
   code?: string;
+  // About how the graph is wired, not how the robot is doing: true from the
+  // first second of every run, so it is counted and folded away.
+  wiring?: boolean;
 };
 
 // The problems list both the recorded and the live panel end with; `action`
@@ -49,18 +52,23 @@ function Attention({problems, action, empty}: {
   action: (problem: Problem) => ReactNode;
   empty: ReactNode;
 }) {
+  const wiring = problems.filter(problem => problem.wiring);
+  const pressing = problems.filter(problem => !problem.wiring);
+  const list = (items: Problem[]) => <ul className="attention">{items.map((problem, i) =>
+    <li key={i} className={problem.severity} data-code={problem.code}>
+      <span>{problem.text}</span>
+      {action(problem)}
+    </li>)}</ul>;
   return <section className="panel-card wide">
     <div className="panel-heading">
       <h2>Needs attention</h2>
-      <span>{problems.length || ''}</span>
+      <span>{pressing.length || ''}</span>
     </div>
-    {problems.length ?
-         <ul className="attention">{problems.map((problem, i) =>
-           <li key={i} className={problem.severity} data-code={problem.code}>
-             <span>{problem.text}</span>
-             {action(problem)}
-           </li>)}</ul> :
-         <EmptyState>{empty}</EmptyState>}
+    {pressing.length ? list(pressing) : <EmptyState>{empty}</EmptyState>}
+    {wiring.length > 0 && <details className="health-more attention-wiring">
+      <summary>{wiring.length} wiring {wiring.length === 1 ? 'note' : 'notes'}</summary>
+      {list(wiring)}
+    </details>}
   </section>;
 }
 
@@ -147,7 +155,8 @@ function RecordedHealthPanel({recorded}: {recorded: RecordedSource}) {
     for (const diagnostic of declared?.diagnostics ?? []) {
       out.push({
         severity: diagnostic.severity === 'error' ? 'warn' : 'note',
-        text: `launcher: ${diagnostic.subject} ${diagnostic.message}`
+        text: `launcher: ${diagnostic.subject} ${diagnostic.message}`,
+        wiring: diagnostic.severity !== 'error'
       });
     }
     if (timeline.modes_dropped || timeline.alerts_dropped || timeline.runs_dropped) {
@@ -317,7 +326,8 @@ function LiveHealthPanel() {
       out.push({
         severity: diagnostic.severity === 'error' ? 'warn' : 'note',
         text: `launcher: ${diagnostic.subject} ${diagnostic.message}`,
-        panel: 'system'
+        panel: 'system',
+        wiring: diagnostic.severity !== 'error'
       });
     const linted = new Set((declared?.diagnostics ?? []).map(d => d.subject));
 
@@ -374,7 +384,8 @@ function LiveHealthPanel() {
           out.push({
             severity: 'note',
             text: `${topic.name} is published but nobody reads it`,
-            panel: 'system'
+            panel: 'system',
+            wiring: true
           });
       }
       if (graph.bridge.ws_drops !== '0')
@@ -399,7 +410,9 @@ function LiveHealthPanel() {
           open
         </button>}
         empty={graph ?
-                   'Every topic that needs both ends has them, every declared node registered, and no node has gone quiet.' :
+                   'Every node is running and nothing is being lost.' :
+                   playback.connection === 'live' ?
+                   'No problems reported, but which nodes are running is not known yet.' :
                    'Connect to see what is running.'}/>
     <details className="health-more">
       <summary>Stream and registry numbers</summary>

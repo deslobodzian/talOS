@@ -81,7 +81,7 @@
 
 .simds-sync dd {
   margin: 0;
-  font: 600 12px/1.4 var(--font-mono);
+  font: 600 12px/1.4 var(--font-sans);
   font-variant-numeric: tabular-nums;
   color: var(--text);
 }
@@ -99,7 +99,7 @@
 }
 
 .simds-seq {
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
 }
@@ -275,18 +275,16 @@
 }
 
 .simds-btn-estop {
-  border: 2px solid var(--error);
-  background: var(--error);
-  color: var(--bg);
-  font-weight: 800;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  border: 1px solid #d0343f;
+  background: #c22a35;
+  color: #ffffff;
+  font-weight: 700;
 }
 
 .simds-btn-estop:hover:not(:disabled) {
-  background: var(--warn);
-  border-color: var(--warn);
-  color: var(--bg);
+  background: #d93a45;
+  border-color: #e8606a;
+  color: #ffffff;
 }
 
 .simds-btn-kbd {
@@ -294,10 +292,10 @@
 }
 
 .simds-btn-kbd.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 700;
+  background: var(--surface-selected);
+  border-color: var(--border-selected);
+  color: var(--text);
+  font-weight: 600;
 }
 
 .simds-profile-wrap {
@@ -320,7 +318,7 @@
   min-height: 44px;
   min-width: 0;
   max-width: 100%;
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--border-2);
@@ -340,7 +338,7 @@
   grid-template-columns: 52px minmax(0, 1fr) 44px;
   align-items: center;
   gap: var(--space-2);
-  font: 12px/1.2 var(--font-mono);
+  font: 12px/1.2 var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -399,7 +397,7 @@
   border-radius: var(--radius-sm);
   background: var(--bg);
   color: var(--text-2);
-  font: 600 12px/1 var(--font-mono);
+  font: 600 12px/1 var(--font-sans);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
   user-select: none;

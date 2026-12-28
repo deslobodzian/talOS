@@ -844,11 +844,12 @@ export function Shell() {
               urlListId={BRIDGE_URL_LIST_ID}
               onShowSources={sourceState.isDisconnected && !sourceState.hasData ?
                   () => setShowWorkspaceWhileDisconnected(false) : undefined}
-              review={reviewServer !== null} narrow={narrow}/>
+              review={reviewServer !== null} narrow={narrow}
+              status={narrow ? undefined : <StatusStrip/>}/>
       <datalist id={BRIDGE_URL_LIST_ID}>
         {[...new Set([...recentUrls, defaultUrl()])].map(u => <option key={u} value={u}/>)}
       </datalist>
-      <StatusStrip/>
+      {narrow && <StatusStrip/>}
       <PageTabs pages={workspace.pages} activePageId={workspace.activePage}
                 renamingId={renamingPage} narrow={narrow}
                 onSelect={setActivePage}

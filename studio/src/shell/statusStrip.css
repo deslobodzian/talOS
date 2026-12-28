@@ -1,128 +1,104 @@
-/* Robot status strip additions (Tickets #1, #2, #7).
- * Keeps src/style.css untouched while giving the status strip tabular numbers,
- * a single calm waiting state on startup, condition-first hierarchy, and
- * right-aligned diagnostics that only surface when degraded. */
+/* The robot's condition in the header (Tickets #1, #2, #7): one line, with
+ * every reading behind it. Its height never changes with what it says, so
+ * the page below does not jump when an alert comes or goes. */
 
 .status-strip {
   font-variant-numeric: tabular-nums;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  overflow-y: hidden;
-  min-height: 44px;
-  height: 44px;
-  padding-top: 4px;
-  padding-bottom: 4px;
-  scrollbar-width: thin;
-  contain: layout style;
-}
-
-.status-strip:has(.freshness-notice[open]) {
-  height: auto;
-  overflow-y: visible;
-}
-
-.status-strip .status-item,
-.status-strip .status-diag-details,
-.status-strip .status-waiting,
-.status-strip .freshness-notice {
-  flex-shrink: 0;
   white-space: nowrap;
+  contain: style;
 }
 
-.status-strip .status-item b {
-  font-variant-numeric: tabular-nums;
+.status-readings {
+  position: relative;
 }
-
-.status-strip .status-item.mode { min-width: 72px; }
-.status-strip .status-item.item-enabled { min-width: 44px; }
-.status-strip .status-item.item-battery { min-width: 58px; }
-.status-strip .status-item.item-link-age { min-width: 72px; }
-.status-strip .status-item.item-alerts { min-width: 66px; }
-.status-strip .status-item.item-brownout { min-width: 52px; }
-.status-strip .status-item.item-match { min-width: 48px; }
-.status-strip .status-item.item-alliance { min-width: 52px; }
-.status-strip .status-item.item-nodes { min-width: 46px; }
-.status-strip .status-item.item-estimator { min-width: 62px; }
-
-.status-strip .status-waiting {
-  display: inline-flex;
+.status-readings > summary {
+  display: flex;
   align-items: center;
-  gap: 8px;
-  color: var(--text-3);
-  font-size: 12px;
-}
-
-.status-strip .status-waiting-tag {
-  font-family: var(--font-mono);
-  font-size: 12px;
-  letter-spacing: 0.8px;
-  text-transform: uppercase;
-  padding: 2px 7px;
+  gap: 14px;
+  min-height: 32px;
+  padding: 0 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-2);
+  list-style: none;
+  cursor: pointer;
+}
+.status-readings > summary::-webkit-details-marker {
+  display: none;
+}
+.status-readings > summary:hover,
+.status-readings[open] > summary {
+  background: var(--surface-hover);
+}
+
+.status-mode {
+  font-weight: 600;
+  color: var(--text);
+}
+.status-mode.autonomous { color: var(--ds-autonomous); }
+.status-mode.teleop { color: var(--ds-teleop); }
+.status-mode.test { color: var(--ds-test); }
+.status-mode.estop,
+.status-mode.disconnected { color: var(--error); }
+.status-mode.unknown,
+.status-mode.stale { color: var(--muted); }
+
+.status-alliance {
+  text-transform: capitalize;
   color: var(--text-2);
-  background: var(--surface-2);
+}
+.status-alliance.blue { color: var(--info); }
+.status-alliance.red { color: var(--error); }
+
+.status-value { color: var(--text-2); }
+.status-value.warn,
+.status-wrong.warn { color: var(--warn); }
+.status-wrong { font-weight: 600; }
+.status-wrong.error { color: var(--error); }
+.status-wrong.unknown { color: var(--text-3); font-weight: 400; }
+
+.status-all {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 230px;
+  padding: 12px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--surface-3);
 }
 
-.status-strip .status-waiting-tag.tone-demo {
-  border-color: var(--info);
-  color: var(--info);
-}
-
-.status-strip .status-waiting-tag.tone-warn {
-  border-color: var(--warn);
-  color: var(--warn);
-}
-
-.status-strip .status-waiting-tag.tone-error {
-  border-color: var(--error);
-  color: var(--error);
+.status-waiting {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-3);
 }
 
 /* Disabled is a normal state, not a fault, so it is not in the fault colour. */
-.status-strip .status-item.item-enabled.warn b {
+.status-item.item-enabled.warn b {
   color: var(--text-2);
 }
 
-.status-strip .status-item.error b {
-  color: var(--error);
-}
-
-.status-strip .status-item.diag {
-  margin-left: auto;
-}
-
-.status-strip .status-diag-details {
-  margin-left: auto;
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.status-strip .status-diag-details summary {
-  cursor: pointer;
-  list-style: none;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  letter-spacing: 0.6px;
-  text-transform: uppercase;
-  color: var(--muted);
-  padding: 2px 6px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-sm);
-}
-
-.status-strip .status-diag-details summary::-webkit-details-marker {
-  display: none;
-}
-
-.status-strip .status-diag-details[open] {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.status-strip .status-diag-body {
-  font-family: var(--font-mono);
+.status-diag-details {
   font-size: 12px;
   color: var(--text-3);
+}
+.status-diag-details summary {
+  cursor: pointer;
+}
+.app-narrow > .status-strip {
+  min-height: 44px;
+  padding: 0 8px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg);
+}
+.app-narrow > .status-strip:has(details[open]) {
+  overflow: visible;
+}
+.app-narrow .status-readings > summary {
+  min-height: 44px;
+  padding: 0 4px;
 }

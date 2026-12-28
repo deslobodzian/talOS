@@ -10,7 +10,6 @@
   margin: 12px 14px 0;
   padding: 8px 10px;
   border: 1px solid var(--border-soft);
-  border-left: 2px solid #8a4a58;
   border-radius: var(--radius-sm);
   background: rgba(255, 157, 176, 0.06);
   color: #ffd4dc;
@@ -40,8 +39,6 @@
 
 .session-field-label {
   font-size: 12px;
-  letter-spacing: 0.6px;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -50,9 +47,9 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
-  color: #cadaea;
+  color: #d7d9dd;
 }
 
 /* --- Paths: one line, middle ellipsis, full value on hover + copy ---------- */
@@ -128,7 +125,7 @@
 }
 
 .session-table .mono {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 
 .session-table .alive-cell {

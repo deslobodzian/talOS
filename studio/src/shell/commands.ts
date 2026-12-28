@@ -204,7 +204,7 @@ export function workspaceCommands(onImport: () => void, onExport: () => void,
   if (more) {
     commands.push(
         {id: 'workspace:reset', title: 'Reset workspace…', run: more.onReset},
-        {id: 'recording:open', title: 'Open recording…',
+        {id: 'recording:open', title: 'Play back a saved match…',
          keywords: 'review session', run: more.onReview},
         {id: 'recording:import', title: 'Import .tlog file…',
          keywords: 'telemetry log', run: more.onImportLog});

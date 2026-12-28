@@ -93,7 +93,7 @@ export function SourceChooser({
           <h2>Review server (recorded sessions)</h2>
           <p>Browse multi-log session directories served over HTTP by <code>studio_review</code> (local default <code>127.0.0.1:5805</code> or a remote review server).</p>
         </div>
-        <button type="button" onClick={onReview}>Open recording…</button>
+        <button type="button" onClick={onReview}>Play back a saved match…</button>
       </div>
 
       <div className="source-option">

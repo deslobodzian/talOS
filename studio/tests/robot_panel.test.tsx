@@ -181,10 +181,11 @@ test('the routine card shows the routine label, else its index', () => {
   assert.equal(routine(text(2, null)), '2');
 });
 
-// REQ-OPS-37: the Alerts card lists the active alerts by level, each with its
-// level word, and the latch with each alert's activation count, including an
-// alert no longer active.
-test('the alerts card lists active alerts by level and the latch with counts', () => {
+// REQ-OPS-37: every alert of the session is on the page once, with how often it
+// was raised. The verdict names active warnings and errors, with how long they
+// have been on; the Alerts card holds active notices, by level word, and the
+// alerts that have cleared.
+test('the robot page names each alert once, active in the verdict and cleared in the card', () => {
   const alerts = {
     'hw/status/alert_error_link_lost': AlertLevel.Error,
     'drivetrain/status/alert_warning_module_offset': AlertLevel.Warning,
@@ -208,11 +209,15 @@ test('the alerts card lists active alerts by level and the latch with counts', (
     frame(1300, ['autonomous/status/alert_info_routine_not_selected',
                  'drivetrain/status/alert_warning_module_offset'])
   ]);
-  const active = html.slice(html.indexOf('Alerts'), html.indexOf('Raised'));
-  assert.match(active, /WARN\|+drivetrain\|+module offset.*INFO\|+autonomous\|+routine not selected/);
+  const verdict = html.slice(0, html.indexOf('Alerts'));
+  assert.match(verdict, /drivetrain: module offset\|+ ?\|*for 100[^|]* · ×2\|/);
+  const active = html.slice(html.indexOf('Alerts'), html.indexOf('Cleared'));
+  assert.match(active, /INFO\|+autonomous\|+routine not selected/);
   assert.doesNotMatch(active, /link lost/);
-  const latch = html.slice(html.indexOf('Raised'), html.indexOf('Recent events'));
-  assert.match(latch, /ERROR\|+hw\|+link lost\|+first [^|]* ×1\|.*WARN\|+drivetrain\|+module offset\|+first [^|]* ×2 · active/);
+  const cleared = html.slice(html.indexOf('Cleared'), html.indexOf('Recent events'));
+  assert.match(cleared, /ERROR\|+hw\|+link lost\|+first [^|]* ×1\|/);
+  for (const text of ['module offset', 'routine not selected', 'link lost'])
+    assert.equal(html.split(text).length - 1, 1, `${text} is on the page once`);
 
   const quiet = text([frame(1000, [])]);
   assert.match(quiet, /no active alerts/);
@@ -327,7 +332,9 @@ test('robot panel separates waiting, absent, current, and stale alert states fai
 // REQ-OPS-37, REQ-OPS-38 (Ticket #7): Robot panel puts robot condition
 // (Driver Station, Power, Link, Alerts) ahead of Routine and Pose, and clamps
 // long routine names cleanly so injected alerts stay above the fold.
-test('robot panel leads with DS, Power, Link, and Alerts ahead of long routine names', () => {
+// The verdict holds the active alert, ahead of everything else, so there is no
+// Alerts card repeating it.
+test('robot panel leads with the active alert, DS, Power and Link ahead of long routine names', () => {
   const longRoutine =
       'four_piece_source_side_with_midline_sweep_and_fallback_amp_score_competition_verified_v42';
   const html = renderPanel(createStaticStudio({
@@ -357,15 +364,15 @@ test('robot panel leads with DS, Power, Link, and Alerts ahead of long routine n
   const dsIdx = html.indexOf('<h2>Driver Station</h2>');
   const powerIdx = html.indexOf('<h2>Power</h2>');
   const linkIdx = html.indexOf('<h2>Link</h2>');
-  const alertsIdx = html.indexOf('<h2>Alerts</h2>');
+  const alertIdx = html.indexOf('hw: link lost');
   const routineIdx = html.indexOf('<h2>Routine</h2>');
   const poseIdx = html.indexOf('<h2>Pose</h2>');
   assert.ok(dsIdx >= 0 && dsIdx < powerIdx, 'DS leads Power');
   assert.ok(powerIdx < linkIdx, 'Power leads Link');
-  assert.ok(linkIdx < alertsIdx, 'Link leads Alerts');
-  assert.ok(alertsIdx < routineIdx, 'Alerts leads Routine');
+  assert.ok(alertIdx >= 0 && alertIdx < dsIdx, 'the active alert leads DS');
+  assert.ok(linkIdx < routineIdx, 'Link leads Routine');
   assert.ok(routineIdx < poseIdx, 'Routine leads Pose');
-  assert.match(html, /1 ACTIVE/);
-  assert.match(html, /link lost/);
+  assert.equal(html.split('link lost').length - 1, 1, 'named once');
+  assert.doesNotMatch(html, /<h2>Alerts<\/h2>/);
   assert.match(html, new RegExp(`class="routine-label" title="${longRoutine}"`));
 });

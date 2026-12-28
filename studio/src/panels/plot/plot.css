@@ -119,7 +119,7 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
 }
 .channel-drawer-header {
   display: flex;
@@ -128,8 +128,6 @@
   margin: 0;
   padding-top: 4px;
   font: 12px var(--font-sans);
-  letter-spacing: 1.1px;
-  text-transform: uppercase;
   color: var(--faint);
 }
 .channel-drawer-row {
@@ -159,7 +157,7 @@
 }
 .channel-drawer-row em {
   font-style: normal;
-  color: #6e839a;
+  color: #808388;
   margin-left: auto;
 }
 .channel-drawer-empty {
@@ -175,7 +173,7 @@
   padding: 6px 12px;
 }
 .uplot {
-  font: 12px var(--font-mono) !important;
+  font: 12px var(--font-sans) !important;
 }
 .u-legend {
   font-size: 12px;

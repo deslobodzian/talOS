@@ -66,6 +66,7 @@ import {
   type PointM,
   type Viewport
 } from './geometry';
+import {placeStopLabels, routeStops} from './route_stops';
 import './field.css';
 
 export type FieldLayers = {
@@ -425,6 +426,11 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
           flipWaypointsForAlliance(autoRoutine.waypoints, allianceRed, autoField) :
           [],
       [autoRoutine, allianceRed, autoField]);
+  const autoStops = useMemo(() => routeStops(autoWaypoints), [autoWaypoints]);
+  const autoStopLabels = useMemo(
+      () => placeStopLabels(
+          autoStops.map(stop => ({...stop, x: toPx(stop.x_m), y: toPy(stop.y_m)}))),
+      [autoStops]);
 
   const autoChevrons = useMemo(
       () => samplePathChevrons(autoTrajectory), [autoTrajectory]);
@@ -632,7 +638,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
            aria-label="Field, origin at the centre, X right toward the blue wall and Y up">
       <defs>
         <pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse">
-          <path d="M 50 0 H 0 V 50" fill="none" stroke="#273444"
+          <path d="M 50 0 H 0 V 50" fill="none" stroke="#2a2c2f"
                 strokeWidth=".6"/>
         </pattern>
         <marker id="velocity-arrow" viewBox="0 0 10 10" refX="9" refY="5"
@@ -643,7 +649,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       {fieldSize ? <>
         <rect className="field-outline" x={-fieldSize.width / 2}
               y={-fieldSize.height / 2} width={fieldSize.width}
-              height={fieldSize.height} rx="4" fill="#101c29" stroke="#637386"/>
+              height={fieldSize.height} rx="4" fill="#151617" stroke="#6b6e71"/>
         <rect className="field-grid" x={-fieldSize.width / 2}
               y={-fieldSize.height / 2} width={fieldSize.width}
               height={fieldSize.height} fill="url(#grid)"/>
@@ -703,38 +709,23 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
               </g>
             </g>
           )}
-          {autoWaypoints.map((wp, idx) => {
-            const wx = toPx(wp.x_m);
-            const wy = toPy(wp.y_m);
-            const isEvent = wp.kind === 'event';
-            const isGoal = wp.kind === 'goal';
-            const isStart = wp.kind === 'start';
+          {autoStops.map((stop, i) => {
+            const wx = toPx(stop.x_m);
+            const wy = toPy(stop.y_m);
+            const isStart = stop.kind === 'start';
             const fill = isStart ? autoStartColor :
-                isEvent ? colors.autoEvent : colors.autoPath;
+                stop.kind === 'event' ? colors.autoEvent : colors.autoPath;
+            const label = autoStopLabels[i];
             return (
-              <g key={`wp-${idx}-${wp.step_index}`}
-                 className={`field-auto-wp kind-${wp.kind}`}>
-                {isEvent ? (
-                  <polygon
-                      points={`${wx},${wy - 6} ${wx + 6},${wy} ${wx},${wy + 6} ${wx - 6},${wy}`}
-                      fill={fill} stroke="#0b121c" strokeWidth="1.5"/>
-                ) : isGoal ? (
-                  <>
-                    <circle cx={wx} cy={wy} r="7" fill="none" stroke={fill} strokeWidth="2"/>
-                    <circle cx={wx} cy={wy} r="3" fill={fill} stroke="#0b121c" strokeWidth="1"/>
-                  </>
-                ) : !isStart || !autoStartPose ? (
-                  <circle cx={wx} cy={wy} r="4.2" fill={fill} stroke="#0b121c" strokeWidth="1.4"/>
-                ) : null}
-                {wp.label && (
-                  <text
-                      className="field-auto-label"
-                      x={wx + (isStart ? 0 : 9)}
-                      y={wy + (isStart ? -24 : -8)}
-                      textAnchor={isStart ? 'middle' : 'start'}>
-                    {wp.label}
-                  </text>
-                )}
+              <g key={`stop-${stop.x_m}-${stop.y_m}`}
+                 className={`field-auto-wp kind-${stop.kind}`}>
+                <title>{[isStart ? 'Start' : '', ...stop.names].filter(Boolean).join('\n')}</title>
+                {(!isStart || !autoStartPose) &&
+                  <circle cx={wx} cy={wy} r="5" fill={fill} stroke="#111213" strokeWidth="1.5"/>}
+                <text className="field-auto-label" x={label.x} y={label.y}
+                      textAnchor="middle">
+                  {label.text}
+                </text>
               </g>
             );
           })}
@@ -767,7 +758,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
             {obs.yaw !== null && <path
                   d={`M ${cx} ${cy} L ${cx + Math.cos(obs.yaw) * 11} ${cy - Math.sin(obs.yaw) * 11}`}
                   stroke={obs.color} strokeWidth="1.5"/>}
-            <circle cx={cx} cy={cy} r="4" fill={obs.color} stroke="#101c29"
+            <circle cx={cx} cy={cy} r="4" fill={obs.color} stroke="#151617"
                     strokeWidth="1"/>
           </g>
         );

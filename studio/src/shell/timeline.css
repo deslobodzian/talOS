@@ -63,9 +63,9 @@
 }
 
 .timeline .playback .play {
-  background: var(--accent-soft);
-  border-color: var(--accent-soft);
-  color: var(--accent-ink);
+  background: var(--surface-2);
+  border-color: var(--border-2);
+  color: var(--text);
   font-weight: 700;
 }
 
@@ -82,14 +82,12 @@
   padding: 0 var(--space-3);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
 }
 
 .timeline .playback .live.selected {
-  color: var(--accent-ink);
-  background: var(--accent);
-  border-color: var(--accent);
+  color: var(--text);
+  background: var(--surface-selected);
+  border-color: var(--border-selected);
 }
 
 .timeline .playback .follow-demo {
@@ -101,7 +99,7 @@
 .timeline .playback .rate-select {
   min-height: 44px;
   padding: 0 var(--space-2);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   background: var(--bg);
@@ -128,7 +126,6 @@
   min-width: 0;
   flex-wrap: wrap;
   font-size: 12px;
-  letter-spacing: 0.02em;
   color: var(--text-3);
 }
 
@@ -149,7 +146,7 @@
   border: var(--border-width) solid var(--border-2);
   background: var(--surface);
   color: var(--text-2);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
   line-height: 1.2;
@@ -196,7 +193,7 @@
 }
 
 .timeline .scrub-readout {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--text);
@@ -228,10 +225,9 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
-  letter-spacing: 0.02em;
   color: var(--text-3);
 }
 
@@ -277,10 +273,10 @@
   justify-content: center;
   min-width: 18px;
   padding: 1px 5px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: var(--warn);
   color: var(--accent-ink);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   font-weight: 700;
@@ -323,8 +319,6 @@
   margin: 0;
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
   color: var(--text-2);
 }
 
@@ -388,7 +382,7 @@
 }
 
 .timeline .timeline-step-preview {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   color: var(--text-3);
@@ -408,7 +402,7 @@
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   gap: var(--space-1) var(--space-3);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
 }
@@ -458,13 +452,11 @@
 
 .timeline .timeline-stat small {
   font-size: 12px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
   color: var(--text-3);
 }
 
 .timeline .timeline-stat b {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 13px;
   font-weight: 600;

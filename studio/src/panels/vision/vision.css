@@ -28,7 +28,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
   gap: 10px 14px;
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -42,8 +42,6 @@
 .vision-node-stats dt {
   font-family: var(--font-sans);
   font-size: 12px;
-  letter-spacing: 0.7px;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -88,7 +86,6 @@
 table.grid.vision-grid th {
   white-space: normal;
   padding: 8px;
-  letter-spacing: 0;
   vertical-align: bottom;
 }
 .estimator .stat-list dd {
@@ -121,7 +118,7 @@ table.grid.vision-grid th {
 .vision-grid tr.detail td {
   padding: 8px 12px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: #0f1926;
+  background: #191a1c;
   white-space: normal;
 }
 
@@ -154,7 +151,7 @@ table.grid.vision-grid th {
 }
 
 /* Health pills: colour AND text, so a colour-blind reader keeps the state. */
-.ui-badge.healthy { border-color: #2f6f68; color: #6fd8c9; }
+.ui-badge.healthy { border-color: #2f6f68; color: var(--accent); }
 .ui-badge.unhealthy { border-color: #8a4a58; color: #ff9db0; }
 
 /* Estimator summary + chart. */
@@ -183,6 +180,5 @@ table.grid.vision-grid th {
   gap: 8px;
   flex-wrap: wrap;
   font-size: 12px;
-  letter-spacing: 0.6px;
   color: var(--text-3);
 }

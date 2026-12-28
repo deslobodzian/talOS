@@ -18,14 +18,14 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--text-3);
 }
 
 .ts-chart svg {
   display: block;
   border: 1px solid var(--border-soft);
-  background: #0b131e;
+  background: #131416;
   border-radius: var(--radius-sm);
 }
 
@@ -55,7 +55,7 @@
   color: var(--faint);
   font-size: 12px;
   border: 1px solid var(--border-soft);
-  background: #0b131e;
+  background: #131416;
   border-radius: var(--radius-sm);
 }
 

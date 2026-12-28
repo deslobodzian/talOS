@@ -5,11 +5,11 @@
  */
 
 .pose3d-root {
-  --pose3d-muted: #9ab0c4;
+  --pose3d-muted: #acaeb2;
   --pose3d-amber: #f5c15c;
   --pose3d-error: #ff8596;
-  --pose3d-ok: #6fd8c9;
-  --pose3d-active-bg: #15353c;
+  --pose3d-ok: var(--accent);
+  --pose3d-active-bg: #25282c;
   --pose3d-active-border: var(--accent);
 
   flex: 1;
@@ -62,10 +62,10 @@
 .pose3d-segmented .pose3d-btn.active {
   position: relative;
   z-index: 1;
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-ink);
-  font-weight: 700;
+  background: var(--surface-selected);
+  border-color: var(--border-selected);
+  color: var(--text);
+  font-weight: 600;
 }
 
 .pose3d-menu-anchor {
@@ -175,12 +175,12 @@
 
 .pose3d-btn:hover {
   background: var(--surface-hover);
-  border-color: #5b738b;
+  border-color: #6f7277;
   color: var(--text);
 }
 
 .pose3d-btn:active {
-  background: #1d2d3d;
+  background: #2a2c30;
 }
 
 .pose3d-btn.active {
@@ -242,7 +242,7 @@
   padding: 1px var(--space-2);
   border-top: 1px solid var(--border-soft);
   background: var(--surface-2);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 12px;
   line-height: 1.4;
@@ -336,8 +336,6 @@
   font-family: var(--font-sans);
   font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.4px;
-  text-transform: uppercase;
   color: var(--pose3d-muted);
 }
 

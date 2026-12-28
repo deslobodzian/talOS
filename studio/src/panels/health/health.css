@@ -1,9 +1,5 @@
 /* Health panel (stream / system / attention). */
 
-.overview > .panel-card {
-  min-height: 220px;
-}
-
 .attention {
   list-style: none;
   margin: 0;
@@ -19,12 +15,11 @@
   align-items: baseline;
   justify-content: space-between;
   border: 1px solid var(--border-soft);
-  border-left: 2px solid #7d6438;
   border-radius: var(--radius-sm);
   padding: 8px 10px;
   font-size: 12px;
-  background: #131f2c;
-  color: #c3d4e3;
+  background: #1e1f22;
+  color: #d0d2d6;
 }
 .attention li.warn {
   border-left-color: #8a4a58;
@@ -60,9 +55,8 @@
   gap: 10px;
   padding: 6px 10px;
   border: 1px solid var(--border-soft);
-  border-left: 2px solid var(--info);
   border-radius: var(--radius-sm);
-  background: #131f2c;
+  background: #1e1f22;
   font-size: 12px;
 }
 .recorded-list li.alert-warning {
@@ -93,4 +87,12 @@
 }
 .health-more > .panel-card {
   margin-top: 10px;
+}
+
+/* Folded: there are often dozens, and none is about this run. */
+.attention-wiring .attention li {
+  border: none;
+  background: none;
+  padding: 4px 0;
+  color: var(--text-3);
 }

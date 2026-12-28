@@ -40,7 +40,7 @@
   align-items: center;
   flex-wrap: nowrap;
   min-width: 0;
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--text-3);
 }
 
@@ -57,7 +57,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #7c8896;
+  background: #87898b;
   flex-shrink: 0;
 }
 
@@ -73,19 +73,18 @@
   color: var(--faint);
 }
 .sev-count.zero .sev-dot {
-  background: #55606c;
+  background: #5f6062;
   opacity: .6;
 }
 
 .follow {
   font-size: 12px;
-  letter-spacing: .4px;
   padding: 3px 9px;
   flex-shrink: 0;
 }
 .follow.selected {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--border-selected);
+  color: var(--text);
 }
 
 /* --- Single-row toolbar (search + compact filter summary + Clear all) ----- */
@@ -123,7 +122,7 @@
 }
 
 .events-filter-summary {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--accent);
   overflow: hidden;
@@ -164,8 +163,6 @@
 
 .filter-label {
   font-size: 12px;
-  letter-spacing: 1.2px;
-  text-transform: uppercase;
   color: var(--faint);
   width: 58px;
   flex-shrink: 0;
@@ -181,7 +178,7 @@
 }
 
 .filter-match-count {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 12px;
   color: var(--muted);
 }
@@ -240,7 +237,7 @@
   border-bottom: 1px solid var(--border-subtle);
   cursor: pointer;
   font-size: 12px;
-  color: #bacbdb;
+  color: #c8cacd;
   white-space: nowrap;
 }
 .event-row:hover {
@@ -260,8 +257,6 @@
   align-items: center;
   gap: 5px;
   font-size: 12px;
-  letter-spacing: 1px;
-  text-transform: uppercase;
   width: 58px;
   flex-shrink: 0;
   white-space: nowrap;
@@ -274,7 +269,7 @@
 .sev.sev-error .sev-dot { background: var(--error); }
 
 .rel {
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--muted);
   width: 58px;
   text-align: right;
@@ -283,13 +278,10 @@
 
 .cat-chip {
   font-size: 12px;
-  letter-spacing: .7px;
-  text-transform: uppercase;
-  padding: 2px 7px;
-  border: 1px solid #3c4d61;
-  border-radius: 999px;
-  color: #93a9bd;
+  padding: 0;
+  color: var(--muted);
   flex-shrink: 0;
+  width: 76px;
 }
 
 .event-body {
@@ -302,7 +294,7 @@
 }
 
 .event-title {
-  color: #cadaea;
+  color: #d7d9dd;
 }
 
 .event-detail {
@@ -312,22 +304,21 @@
 }
 
 .plot-afford {
-  border: 1px solid var(--border-2);
+  border: 1px solid transparent;
   background: none;
-  color: var(--accent);
+  color: var(--text-3);
   font-size: 12px;
-  letter-spacing: .6px;
-  text-transform: uppercase;
   padding: 2px 7px;
   border-radius: 3px;
   flex-shrink: 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 .plot-afford:hover {
   background: var(--surface-hover);
 }
 .plot-afford.plotted {
   color: var(--ok);
-  border-color: var(--ok);
 }
 
 @media (max-width: 767px), (pointer: coarse) {

@@ -9,7 +9,7 @@ import {useMemo} from 'react';
 import type {ReactNode} from 'react';
 
 import {channelDisplay, poseError, simTruthPose} from '../../core';
-import {AlertLevel} from '../../data/alerts';
+import {type AlertLatch, AlertLevel} from '../../data/alerts';
 import {canBusReading, canBusUnread, LINK_AGE_WARN_US} from '../../data/robot';
 import {
   useActions,
@@ -41,7 +41,7 @@ import {channelLeaf} from '../../ui/channel';
 import {duration, number} from '../../ui/formatters';
 import {EmptyState, StatList} from '../../ui/primitives';
 import {Sparkline} from '../../ui/Sparkline';
-import {ActiveAlertList, LatchedAlertList, latchSpan} from '../../ui/AlertList';
+import {activeFor, ActiveAlertList, LatchedAlertList, latchSpan} from '../../ui/AlertList';
 import type {PanelDefinition} from '../types';
 import {
   ChannelReading,
@@ -200,14 +200,19 @@ const VERDICT: Record<Readiness['level'], string> = {
   'not-ready': 'Not ready'
 };
 
-function Verdict({verdict, recorded}: {verdict: Readiness; recorded: boolean}) {
+function Verdict({verdict, recorded, latch, now_ns}: {
+  verdict: Readiness; recorded: boolean; latch: AlertLatch|null; now_ns: string|null;
+}) {
   const navigation = usePanelNavigation();
   return <section className={'verdict ' + verdict.level} role="status" aria-label="Robot verdict">
     <h2>{VERDICT[verdict.level]}</h2>
     {verdict.reasons.length ?
          <ul>{verdict.reasons.map(reason =>
            <li key={reason.text} className={reason.level}>
-             <span>{reason.text}</span>
+             <span>
+               {reason.text}
+               {reason.alert && <small> {activeFor(latch, reason.alert, now_ns)}</small>}
+             </span>
              {reason.panel !== 'robot' &&
               <button type="button" className="link"
                       onClick={() => navigation.openPanel(reason.panel)}>
@@ -431,6 +436,16 @@ function RobotPanel() {
   const routineMissing = !phaseChannel && !routineChannel;
   const poseMissing = estimator === null && configuredPose === null;
 
+  // The verdict names every active warning and error, so the card holds the
+  // rest: active notices, and alerts that have cleared. Each alert is on the
+  // page once, and a card with nothing to add is left out.
+  const now_ns = snapshot?.timestamp_ns ?? null;
+  const named = new Set(verdict.reasons.map(reason => reason.alert));
+  const otherAlerts = alerts.filter(a => !named.has(a.channel));
+  const cleared = latch && {...latch, alerts: latch.alerts.filter(a => !a.active)};
+  const showAlertsCard = alertSummary.availability !== 'current' ||
+      alerts.length === 0 || otherAlerts.length > 0 || Boolean(cleared?.alerts.length);
+
   // Alert card header and fail-closed state (Ticket #2, REQ-OPS-37).
   const alertEyebrow =
       alertSummary.availability === 'absent' ? 'NO ALERT CHANNELS' :
@@ -446,7 +461,8 @@ function RobotPanel() {
       alertSummary.availability === 'waiting';
 
   return <div className="robot-panel">
-    <Verdict verdict={verdict} recorded={recorded !== null}/>
+    <Verdict verdict={verdict} recorded={recorded !== null} latch={latch}
+             now_ns={now_ns}/>
     <FreshnessNotice/>
     <details className="robot-details">
       <summary>Driver Station, power and link readings</summary>
@@ -542,7 +558,7 @@ function RobotPanel() {
     </details>
 
     <div className="robot-grid">
-      <Card title="Alerts" eyebrow={alertEyebrow}
+      {showAlertsCard && <Card title="Alerts" eyebrow={alertEyebrow}
             compact={alertsCompact} highlight={alertHighlight}>
         {alertSummary.availability === 'absent' ?
              <EmptyState>no alert channels in the dictionary</EmptyState> :
@@ -554,15 +570,15 @@ function RobotPanel() {
                    Alert telemetry stale ({formatFreshnessAge(alertSummary.maxStaleAge_ns)}) —
                    {alerts.length > 0 ? ' showing last-known active alerts' : ' active fault status unknown'}
                  </p>}
-               {(alertSummary.availability === 'current' || alerts.length > 0) &&
-                 <ActiveAlertList alerts={alerts} latch={latch}
-                                  now_ns={snapshot?.timestamp_ns ?? null}/>}
+               {(otherAlerts.length > 0 ||
+                 (alertSummary.availability === 'current' && alerts.length === 0)) &&
+                 <ActiveAlertList alerts={otherAlerts} latch={latch} now_ns={now_ns}/>}
                <div className="alerts-latched">
-                 <h3>Raised · {latchSpan(latch)}</h3>
-                 <LatchedAlertList latch={latch} now_ns={snapshot?.timestamp_ns ?? null}/>
+                 <h3>Cleared · {latchSpan(latch)}</h3>
+                 <LatchedAlertList latch={cleared} now_ns={now_ns}/>
                </div>
              </div>}
-      </Card>
+      </Card>}
 
       <Card title="Routine" compact={routineMissing}>
         {routineMissing ?

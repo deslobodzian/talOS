@@ -28,22 +28,27 @@ function Name({alert}: {alert: ActiveAlert}) {
   </span>;
 }
 
-// `now_ns` ages each active alert from its latest activation, when the latch
-// knows it and it is not after `now_ns`.
+// How long an active alert has been on and how often it was raised: "for 6 s ·
+// ×2". `now_ns` ages it from its latest activation, when the latch knows it
+// and it is not after `now_ns`.
+export function activeFor(latch: AlertLatch|null, channel: string, now_ns: string|null): string {
+  const latched = latch?.alerts.find(a => a.channel === channel);
+  if (!latched) return '';
+  const age = now_ns !== null && BigInt(latched.last_ns) <= BigInt(now_ns) ?
+      `for ${duration(Number(BigInt(now_ns) - BigInt(latched.last_ns)))}` : '';
+  return [age, latched.count > 1 ? `×${latched.count}` : ''].filter(Boolean).join(' · ');
+}
+
 export function ActiveAlertList({alerts, latch, now_ns}: {
   alerts: ActiveAlert[]; latch: AlertLatch|null; now_ns: string|null;
 }) {
   if (!alerts.length) return <EmptyState>no active alerts</EmptyState>;
-  const since = new Map(latch?.alerts.map(a => [a.channel, a.last_ns]) ?? []);
   return <ul className="alert-list">
     {alerts.map(alert => {
-      const last = since.get(alert.channel);
-      const age = last !== undefined && now_ns !== null && BigInt(last) <= BigInt(now_ns) ?
-          duration(Number(BigInt(now_ns) - BigInt(last))) : null;
       return <li key={alert.channel} className={'alert ' + LEVEL[alert.level].className}>
         <LevelTag level={alert.level}/>
         <Name alert={alert}/>
-        <span className="alert-meta">{age === null ? '' : `for ${age}`}</span>
+        <span className="alert-meta">{activeFor(latch, alert.channel, now_ns)}</span>
       </li>;
     })}
   </ul>;

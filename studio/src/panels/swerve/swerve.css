@@ -187,7 +187,6 @@
 .swerve-figure text {
   fill: var(--muted);
   font: 600 12px var(--font-sans);
-  letter-spacing: 1.5px;
   text-anchor: middle;
 }
 .swerve-frame {
@@ -203,7 +202,7 @@
   stroke-width: 5;
 }
 .swerve-wheel {
-  fill: #33475c;
+  fill: #44474b;
   stroke: var(--text-3);
   stroke-width: 2;
 }
@@ -224,7 +223,6 @@
 }
 .swerve-figure .swerve-tag {
   fill: var(--text);
-  letter-spacing: 0;
 }
 .swerve-heading-ring {
   stroke: var(--border-2);

@@ -372,14 +372,14 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
              <directionalLight position={[-6, 10, 8]} intensity={0.65}/>
              {robotOnly ?
                <gridHelper args={[ROBOT_VIEW_GRID_M, ROBOT_VIEW_GRID_M / ROBOT_VIEW_GRID_CELL_M,
-                                  '#466173', '#233644']}
+                                  '#4d5053', '#2a2c2f']}
                            rotation={[Math.PI / 2, 0, 0]}/> :
                <>
                {slab && <mesh position={[centre[0], centre[1], FLOOR_SLAB_CENTER_Z_M]}>
                  <boxGeometry args={[slab.length_m, slab.width_m, FLOOR_SLAB_HEIGHT_M]}/>
                  <meshStandardMaterial color="#152634" roughness={0.9}/>
                </mesh>}
-               <gridHelper args={[gridM, gridM, '#466173', '#233644']}
+               <gridHelper args={[gridM, gridM, '#4d5053', '#2a2c2f']}
                            rotation={[Math.PI / 2, 0, 0]}
                            position={[centre[0], centre[1], 0.001]}/>
                {!slab && <axesHelper args={[1]}/>}

@@ -324,6 +324,7 @@ STUDIO_TESTS = {
     "system_test": "system.test.ts",
     "telemetry_golden_test": "telemetry_golden.test.ts",
     "timeline_transport_test": "timeline_transport.test.tsx",
+    "top_bar_test": "top_bar.test.tsx",
     "tuning_test": "tuning.test.tsx",
     "view_test": "view.test.tsx",
     "vision_test": "vision.test.tsx",

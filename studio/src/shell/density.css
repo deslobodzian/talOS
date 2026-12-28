@@ -15,24 +15,7 @@
   header .source-indicator {
     min-height: 32px;
   }
-  header .brand .mark {
-    width: 28px;
-    height: 28px;
-    font-size: 21px;
-    line-height: 23px;
-  }
-  header .brand small {
-    display: none;
-  }
 
-  .status-strip {
-    min-height: 38px;
-    height: 38px;
-    padding: 2px 14px;
-  }
-  .status-item {
-    gap: 0;
-  }
 
   .page-tabs {
     min-height: 34px;
@@ -50,9 +33,6 @@
     min-height: 26px;
   }
 
-  main {
-    padding: 8px;
-  }
   .panel-heading,
   .panel-title {
     min-height: 32px;
@@ -60,6 +40,10 @@
   .panel-actions button {
     min-width: 28px;
     min-height: 28px;
+  }
+  /* The layout tools step back until the pane is in use. */
+  .panel-shell:not(:hover, :focus-within) .panel-actions {
+    opacity: .45;
   }
   .panel-switcher {
     top: 32px;
@@ -119,8 +103,8 @@
     display: none;
   }
 }
-@media (max-width: 1240px) {
-  .palette-trigger span {
+@media (max-width: 1000px) {
+  .palette-trigger kbd {
     display: none;
   }
 }
@@ -170,7 +154,7 @@
   border-radius: var(--radius-sm);
   background: var(--surface-3);
   color: var(--text);
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 

@@ -77,11 +77,10 @@
   align-items: baseline;
   flex-wrap: wrap;
   border: 1px solid var(--border-soft);
-  border-left: 2px solid #3f4c5c;
   border-radius: var(--radius-sm);
   padding: 8px 10px;
   font-size: 12px;
-  background: #131f2c;
+  background: #1e1f22;
 }
 .declared-nodes li.warn,
 .diagnostics li.error {
@@ -98,13 +97,11 @@
 }
 .diagnostics li em {
   font-size: 12px;
-  letter-spacing: 1.1px;
-  text-transform: uppercase;
-  color: #93a9bd;
+  color: #a5a7ab;
 }
 .declared-nodes li span,
 .diagnostics li span {
-  color: #8fa4b8;
+  color: #a0a3a7;
   flex: 1;
   min-width: 180px;
 }
@@ -126,7 +123,7 @@
 }
 .node-card.selected {
   border-color: var(--accent);
-  background: #172a34;
+  background: #232528;
 }
 .node-card.dead {
   border-color: var(--error);
@@ -144,7 +141,7 @@
 }
 .node-card code {
   font-size: 12px;
-  color: #6d8497;
+  color: #7f8185;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -154,7 +151,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
   gap: 3px 10px;
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
 }
 .node-card dl div {
   display: flex;
@@ -162,11 +159,11 @@
   gap: 6px;
 }
 .node-card dt {
-  color: #7c92a7;
+  color: #8e9195;
 }
 .node-card dd {
   margin: 0;
-  color: #bacbdb;
+  color: #c8cacd;
 }
 .node-card small.warn {
   font-size: 12px;
@@ -177,7 +174,7 @@
   grid-column: 1 / -1;
 }
 .node-card dd.driving { color: var(--accent); }
-.node-card dd.idle { color: #7c92a7; }
+.node-card dd.idle { color: #8e9195; }
 .node-card dd.held { color: var(--warn); }
 
 .ui-badge.sim { border-color: #7a6bd0; color: #c4b8ff; }
@@ -186,8 +183,6 @@
 
 .health {
   font-size: 12px;
-  letter-spacing: 1.1px;
-  text-transform: uppercase;
   margin-left: 8px;
   padding: 1px 5px;
   border-radius: 3px;
@@ -197,8 +192,8 @@
 .health.orphaned { border-color: #8a4a58; color: #ff9db0; }
 .health.unread { border-color: #7d6438; color: #ffce8f; }
 .health.lossy { border-color: #8a5c3f; color: #ffb182; }
-.health.idle { border-color: #3f4c5c; color: #8fa1b3; }
-.health.bridged { border-color: #3d5c86; color: #9dc2f5; }
+.health.idle { border-color: #4b4d50; color: #9ea0a4; }
+.health.bridged { border-color: #5c6067; color: var(--info); }
 .health.unconnected { border-color: #4b4670; color: #b0a8e0; }
 
 .wiring {
@@ -214,10 +209,8 @@
 .wiring h4 {
   margin: 0 0 7px;
   font-size: 12px;
-  letter-spacing: 1.3px;
-  color: #879cb0;
+  color: #989b9f;
   font-weight: 500;
-  text-transform: uppercase;
 }
 .wiring h4 small {
   font-size: 12px;
@@ -234,10 +227,9 @@
 }
 .wiring li {
   border: 1px solid var(--border-soft);
-  border-left: 2px solid #3d6b4b;
   border-radius: var(--radius-sm);
   padding: 6px 9px;
-  background: #131f2c;
+  background: #1e1f22;
 }
 .wiring li.dangling {
   border-left-color: #8a4a58;
@@ -252,7 +244,7 @@
   font-size: 12px;
 }
 .edge-rate {
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--ok);
 }
 .edge-meta {
@@ -266,17 +258,15 @@
 .edge-meta em {
   font-style: normal;
   color: var(--faint);
-  letter-spacing: .8px;
-  text-transform: uppercase;
 }
 .wiring-node {
   display: flex;
   align-items: center;
   gap: 9px;
   justify-content: center;
-  border: 1px solid #3a5c6b;
+  border: 1px solid #4f5256;
   border-radius: var(--radius);
-  background: #172a34;
+  background: #232528;
   padding: 9px;
 }
 .wiring-node b {

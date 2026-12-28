@@ -7,7 +7,7 @@
   padding: 8px 18px 0;
   flex-wrap: wrap;
   font-size: 12px;
-  color: #9badbd;
+  color: #a9abaf;
 }
 .field-controls label {
   display: flex;
@@ -35,7 +35,7 @@
   align-items: center;
   font-size: 12px;
   padding: 4px 18px;
-  color: #9badbd;
+  color: #a9abaf;
   flex-wrap: nowrap;
   overflow-x: auto;
   overflow-y: hidden;
@@ -98,12 +98,16 @@
 .field-auto-overlay {
   pointer-events: none;
 }
+/* A stop answers a hover with the names of its steps. */
+.field-auto-wp {
+  pointer-events: auto;
+}
 .field-auto-label {
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-family: var(--font-sans);
+  font-size: 13px;
   font-weight: 600;
-  fill: #e3ecf5;
-  stroke: #0b121c;
+  fill: #ebeced;
+  stroke: #121315;
   stroke-width: 3px;
   paint-order: stroke fill;
   stroke-linejoin: round;

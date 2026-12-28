@@ -36,12 +36,11 @@
 }
 
 .subsystem-card {
-  border: 1px solid var(--border);
   background: var(--surface);
-  border-radius: var(--radius-md);
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  border-top: 1px solid var(--border);
 }
 
 .subsystem-head {
@@ -49,9 +48,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border-soft);
-  background: var(--surface-2);
+  padding: 10px 16px 0;
 }
 
 .subsystem-head h3 {
@@ -66,19 +63,14 @@
 
 .subsystem-enabled {
   font-size: 12px;
-  letter-spacing: 1px;
-  text-transform: uppercase;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border-2);
+  padding: 0;
+  border-radius: var(--radius-sm);
   color: var(--muted);
 }
 .subsystem-enabled.on {
-  border-color: #3d6b4b;
   color: var(--ok);
 }
 .subsystem-enabled.off {
-  border-color: #3f4c5c;
   color: var(--text-3);
 }
 
@@ -100,16 +92,15 @@
 
 .lane {
   font-size: 12px;
-  letter-spacing: .6px;
   padding: 3px 8px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-2);
   color: var(--text-2);
   background: var(--surface-2);
 }
 .lane.selected {
   border-color: var(--accent);
-  color: #cbeee8;
+  color: var(--text);
 }
 .lane.none {
   border-style: dashed;
@@ -132,7 +123,7 @@
 .subsystem-health dd {
   margin: 0;
   color: var(--text-2);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 .subsystem-health dd.ok {
   color: var(--ok);
@@ -166,12 +157,12 @@
 }
 
 .channel-name {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   color: var(--text-2);
 }
 
 .channel-value {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   color: var(--text);
   white-space: nowrap;
 }
@@ -182,7 +173,7 @@
 }
 .channel-value.enum {
   font-family: var(--font-sans);
-  color: #c8d7e6;
+  color: #d5d7d9;
 }
 
 .spark-slot {
@@ -215,7 +206,7 @@
   margin-left: auto;
 }
 .pair-measured {
-  font-size: 32px;
+  font-size: 28px;
   font-weight: 600;
   line-height: 1.2;
   color: var(--text);
@@ -256,7 +247,7 @@
 }
 .subsystem-readings dd {
   margin: 0;
-  font-size: 18px;
+  font-size: 14px;
   color: var(--text);
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;

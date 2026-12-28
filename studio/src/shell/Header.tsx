@@ -1,18 +1,28 @@
-// The shell header: brand, shared source/connection status (Ticket #1),
-// recovery Connect control, and the workspace menu (Tickets #3, #5, #6, #10).
-// Source state comes from useSourceState() so Header, Timeline, StatusStrip,
-// Robot, and Events always agree. On narrow screens secondary actions collapse
-// into one menu while keeping the source indicator and Connect recovery visible.
+// The shell header: one bar with the brand, the data source, the robot's
+// condition (StatusStrip, passed in as `status`), search, Connect while there
+// is something to connect to, and a settings menu. Everything a person sets up
+// once (address, demo, recordings, layout, shortcuts) lives in that menu, on
+// every screen size. Source state comes from useSourceState() so Header,
+// Timeline, StatusStrip, Robot, and Events always agree.
 
-import {useEffect, useRef, useState} from 'react';
+import {type ReactNode, useEffect, useRef, useState} from 'react';
 
 import {useSourceState} from '../data/hooks';
+
+function GearIcon() {
+  return <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"
+              aria-hidden="true">
+    <circle cx="12" cy="12" r="3.2"/>
+    <path d="M10.3 3h3.4l.5 2.6 1.9 1.1 2.5-.9 1.7 3-2 1.7v2.9l2 1.7-1.7 3-2.5-.9-1.9 1.1-.5 2.7h-3.4l-.5-2.7-1.9-1.1-2.5.9-1.7-3 2-1.7v-2.9l-2-1.7 1.7-3 2.5.9 1.9-1.1z"/>
+  </svg>;
+}
 
 // `review`: studio_review served this Studio, which only reviews recorded
 // sessions, so there is no live connection to offer.
 export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, onReset, onReview,
                         onImportLogClick, onShowSources, onPalette, onShortcuts,
-                        onUndo, onRedo, urlListId,
+                        onUndo, onRedo, urlListId, status,
                         review = false, narrow = false}: {
   review?: boolean;
   narrow?: boolean;
@@ -31,6 +41,7 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
   onUndo?: () => void;  // absent when there is nothing to undo
   onRedo?: () => void;
   urlListId?: string;   // a <datalist> of recent bridge addresses
+  status?: ReactNode;   // the robot's condition; a narrow shell shows it below
 }) {
   const source = useSourceState();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -85,169 +96,91 @@ export function Header({url, onUrl, onConnect, onDemo, onImportClick, onExport, 
   const showDetail = Boolean(source.detail) &&
       source.detail.toLowerCase() !== source.sourceLabel.toLowerCase() &&
       source.detail.toLowerCase() !== source.playbackLabel.toLowerCase();
+  const connectLabel = source.isLost || source.isError ? 'Reconnect' : 'Connect';
+  // Connected, there is nothing to press: the address and a manual reconnect
+  // are in the menu.
+  const showConnect = !review && source.kind !== 'live';
 
-  const sourceBadge = <div className="source-indicator"
-                           data-source-kind={source.kind}
-                           data-tone={source.tone}
-                           title={source.detail || source.playbackLabel}>
-    <span className={'status-dot ' + source.tone} aria-hidden="true"/>
-    <span className="source-label">{source.sourceLabel}</span>
-    {showDetail && <span className="source-detail"> · {source.detail}</span>}
-  </div>;
+  const item = (label: string, action: (() => void)|undefined, hint?: string,
+                restoreFocus = true, className?: string) =>
+    <button type="button" role="menuitem" className={className} disabled={!action}
+            onClick={() => {
+              action?.();
+              closeMenu(restoreFocus);
+            }}>
+      {label}{hint && <span>{hint}</span>}
+    </button>;
 
-  const layoutHistoryItems = <>
-    <button type="button" role="menuitem" disabled={!onUndo} onClick={() => {
-      onUndo?.();
-      closeMenu(true);
-    }}>Undo layout change</button>
-    <button type="button" role="menuitem" disabled={!onRedo} onClick={() => {
-      onRedo?.();
-      closeMenu(true);
-    }}>Redo layout change</button>
-    <hr className="menu-sep"/>
-  </>;
-
-  if (narrow) {
-    return <header className="header-narrow">
-      <div className="brand brand-compact">
-        <div className="mark" aria-hidden="true">t</div>
-        <span className="sr-only">talOS Studio</span>
-      </div>
-      {sourceBadge}
-      <div className="header-narrow-actions">
-        {!review && (source.isDisconnected || source.isLost) &&
-          <button type="button" className="primary header-connect-compact"
-                  onClick={onConnect}>
-            {source.isLost || source.isError ? 'Retry' : 'Connect'}
-          </button>}
-        <div className="workspace-menu">
-          <button ref={triggerRef} type="button" className="header-menu-btn"
-                  onClick={() => setMenuOpen(o => !o)} aria-haspopup="menu"
-                  aria-expanded={menuOpen} aria-label="Studio menu">
-            Menu ▾
-          </button>
-          {menuOpen && <>
-            <div ref={menuRef} className="menu header-overflow-menu" role="menu"
-                 aria-label="Studio actions" onKeyDown={onMenuKeyDown}>
-              {!review && <form className="menu-connect-form" onSubmit={e => {
-                e.preventDefault();
-                onConnect();
-                closeMenu(true);
-              }}>
-                <label className="menu-field-label" htmlFor="narrow-ws-url">WebSocket URL</label>
-                <input id="narrow-ws-url" aria-label="WebSocket URL" value={url} list={urlListId}
-                       onChange={e => onUrl(e.target.value)}/>
-                <button type="submit" className="primary">Connect</button>
-              </form>}
-              <div className="menu-section-label">Data source</div>
-              {onShowSources && <button type="button" role="menuitem" onClick={() => {
-                onShowSources();
-                closeMenu(true);
-              }}>Choose data source…</button>}
-              <button type="button" role="menuitem" onClick={() => {
-                onDemo();
-                closeMenu(true);
-              }}>Demo data (simulated)</button>
-              <button type="button" role="menuitem" onClick={() => {
-                onReview();
-                closeMenu(true);
-              }}>Open recording…</button>
-              {onImportLogClick && <button type="button" role="menuitem" onClick={() => {
-                onImportLogClick();
-                closeMenu(true);
-              }}>Import .tlog file…</button>}
-              <hr className="menu-sep"/>
-              {onPalette && <button type="button" role="menuitem" onClick={() => {
-                onPalette();
-                closeMenu(false);
-              }}>Search commands…</button>}
-              <hr className="menu-sep"/>
-              <div className="menu-section-label">Workspace layout</div>
-              {layoutHistoryItems}
-              <button type="button" role="menuitem" onClick={() => {
-                onImportClick();
-                closeMenu(true);
-              }}>Import workspace…</button>
-              <button type="button" role="menuitem" onClick={() => {
-                onExport();
-                closeMenu(true);
-              }}>Export workspace</button>
-              <hr className="menu-sep"/>
-              <button type="button" role="menuitem" className="danger" onClick={() => {
-                onReset();
-                closeMenu(true);
-              }}>Reset workspace…</button>
-            </div>
-            <div className="menu-backdrop" onClick={() => closeMenu(true)}/>
-          </>}
-        </div>
-      </div>
-    </header>;
-  }
-
-  return <header>
-    <div className="brand">
-      <div className="mark" aria-hidden="true">t</div>
-      <div>
-        talOS <strong>STUDIO</strong>
-        <small>DETERMINISTIC TELEMETRY</small>
-      </div>
+  return <header className={narrow ? 'header-narrow' : undefined}>
+    <div className={'brand' + (narrow ? ' brand-compact' : '')}>
+      {narrow ? <><strong>talOS</strong><span className="sr-only"> Studio</span></> :
+                <span>talOS <strong>Studio</strong></span>}
     </div>
-    {onPalette && <button type="button" className="palette-trigger" onClick={onPalette}
-                          aria-label="Search commands and channels">
-      <span>Search commands and channels</span>
-      <kbd>⌘/Ctrl K</kbd>
-    </button>}
-    <div className="connection">
-      {sourceBadge}
-      {!review && <>
-        <input aria-label="WebSocket URL" value={url} list={urlListId}
-               title="Bridge address. A bare host such as 10.0.0.5 is enough."
-               onChange={e => onUrl(e.target.value)}
-               onKeyDown={e => {
-                 if (e.key === 'Enter') {
-                   e.preventDefault();
-                   onConnect();
-                 }
-               }}/>
-        <button type="button" className="primary" onClick={onConnect}>
-          {source.isLost || source.isError ? 'Reconnect' : 'Connect'}
+    <div className="source-indicator" data-source-kind={source.kind} data-tone={source.tone}
+         title={source.detail || source.playbackLabel}>
+      <span className={'status-dot ' + source.tone} aria-hidden="true"/>
+      <span className="source-label">{source.sourceLabel}</span>
+      {showDetail && <span className="source-detail"> · {source.detail}</span>}
+    </div>
+    {status}
+    <div className="header-actions">
+      {onPalette && !narrow &&
+        <button type="button" className="palette-trigger" onClick={onPalette}
+                aria-label="Search commands and channels">
+          <span>Search</span>
+          <kbd>⌘/Ctrl K</kbd>
+        </button>}
+      {showConnect &&
+        <button type="button" onClick={onConnect}
+                className={source.isDisconnected || source.isLost ? 'primary' : undefined}>
+          {connectLabel}
+        </button>}
+      <div className="workspace-menu">
+        <button ref={triggerRef} type="button" className="settings-trigger"
+                onClick={() => setMenuOpen(o => !o)} aria-haspopup="menu"
+                aria-expanded={menuOpen} aria-label="Settings" title="Settings">
+          <GearIcon/>
         </button>
-      </>}
-      <button type="button" className={source.isSimulated ? 'active-source' : undefined}
-              onClick={onDemo}>Demo data</button>
-      <button type="button" onClick={onReview}>Open recording…</button>
-    </div>
-    <div className="workspace-menu">
-      <button ref={triggerRef} type="button" onClick={() => setMenuOpen(o => !o)}
-              aria-haspopup="menu" aria-expanded={menuOpen}>Workspace ▾</button>
-      {menuOpen && <>
-        <div ref={menuRef} className="menu" role="menu"
-             aria-label="Workspace actions" onKeyDown={onMenuKeyDown}>
-          {layoutHistoryItems}
-          <button type="button" role="menuitem" onClick={() => {
-            onImportClick();
+        {/* Kept in the page while closed, so the address keeps its caret. */}
+        <div ref={menuRef} className="menu settings-menu" role="menu" hidden={!menuOpen}
+             aria-label="Settings" onKeyDown={onMenuKeyDown}>
+          {!review && <form className="menu-connect-form" onSubmit={e => {
+            e.preventDefault();
+            onConnect();
             closeMenu(true);
-          }}>Import workspace…</button>
-          <button type="button" role="menuitem" onClick={() => {
-            onExport();
-            closeMenu(true);
-          }}>Export workspace</button>
+          }}>
+            <label className="menu-field-label" htmlFor="settings-ws-url">Robot address</label>
+            <div className="menu-connect-row">
+              <input id="settings-ws-url" aria-label="WebSocket URL" value={url} list={urlListId}
+                     title="A bare host such as 10.0.0.5 is enough."
+                     onChange={e => onUrl(e.target.value)}/>
+              <button type="submit">{source.kind === 'live' ? 'Reconnect' : connectLabel}</button>
+            </div>
+          </form>}
+          <div className="menu-section-label">Look at something else</div>
+          {onShowSources && item('Choose data source…', onShowSources)}
+          {item('Play back a saved match…', onReview,
+                'Opens a log the robot recorded, to scrub, plot and check afterwards')}
+          {onImportLogClick && item('Import .tlog file…', onImportLogClick,
+                                    'A log file from this computer')}
+          {item('Demo data (simulated)', onDemo, 'A made-up robot, to try Studio without one')}
           <hr className="menu-sep"/>
-          <button type="button" role="menuitem" className="danger" onClick={() => {
-            onReset();
-            closeMenu(true);
-          }}>Reset workspace…</button>
-          {onShortcuts && <>
-            <hr className="menu-sep"/>
-            <button type="button" role="menuitem" onClick={() => {
-              closeMenu(false);
-              onShortcuts();
-            }}>Keyboard shortcuts</button>
-          </>}
+          <div className="menu-section-label">Page layout</div>
+          <div className="menu-pair">
+            {item('Undo change', onUndo)}
+            {item('Redo change', onRedo)}
+          </div>
+          <div className="menu-pair">
+            {item('Import…', onImportClick)}
+            {item('Export', onExport)}
+          </div>
+          {item('Reset all pages…', onReset, undefined, true, 'danger')}
+          {(onPalette || onShortcuts) && <hr className="menu-sep"/>}
+          {onPalette && narrow && item('Search commands…', onPalette, undefined, false)}
+          {onShortcuts && item('Keyboard shortcuts', onShortcuts, undefined, false)}
         </div>
-        <div className="menu-backdrop" onClick={() => closeMenu(true)}/>
-      </>}
+        {menuOpen && <div className="menu-backdrop" onClick={() => closeMenu(true)}/>}
+      </div>
     </div>
   </header>;
 }

@@ -15,13 +15,12 @@
 .kind {
   font-style: normal;
   font-size: 12px;
-  letter-spacing: 1.1px;
   padding: 2px 5px;
   border-radius: 3px;
-  border: 1px solid #35465a;
-  color: #8fa4b8;
+  border: 1px solid #45474a;
+  color: #a0a3a7;
 }
-.kind.SENDER { border-color: #2f6f68; color: #6fd8c9; }
+.kind.SENDER { border-color: #2f6f68; color: var(--accent); }
 .kind.WATCHER { border-color: #5f52a3; color: #bcaeff; }
-.kind.FETCHER { border-color: #3d5c86; color: #9dc2f5; }
+.kind.FETCHER { border-color: #5c6067; color: var(--info); }
 .kind.TIMER { border-color: #7d6438; color: #ffce8f; }

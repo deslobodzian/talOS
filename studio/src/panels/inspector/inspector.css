@@ -99,7 +99,7 @@
   background: none;
   text-align: left;
   padding: 0 6px;
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--text-2);
   cursor: pointer;
 }

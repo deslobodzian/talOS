@@ -36,7 +36,7 @@
 }
 
 .tuning-config-file {
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--text-2);
   padding: 3px 7px;
   border-radius: var(--radius-sm);
@@ -89,8 +89,6 @@
   padding: 4px 6px 2px;
   font-size: 12px;
   font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -103,7 +101,7 @@
 .tuning-subsystem-label {
   margin: 4px 0 2px;
   padding: 0 6px;
-  font: 600 12px var(--font-mono);
+  font: 600 12px var(--font-sans);
   color: var(--text-3);
 }
 
@@ -139,7 +137,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font: 500 12px var(--font-mono);
+  font: 500 12px var(--font-sans);
 }
 
 .tuning-item-tags {
@@ -150,7 +148,7 @@
 }
 
 .tuning-mini-tag {
-  font: 600 12px/1.1 var(--font-mono);
+  font: 600 12px/1.1 var(--font-sans);
   padding: 2px 5px;
   border-radius: 3px;
   border: 1px solid var(--border-2);
@@ -184,7 +182,7 @@
 }
 
 .tuning-item-val {
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
@@ -223,7 +221,7 @@
 
 .tuning-detail-title h3 {
   margin: 0;
-  font: 600 16px/1.2 var(--font-mono);
+  font: 600 16px/1.2 var(--font-sans);
   color: var(--text);
   word-break: break-word;
 }
@@ -233,7 +231,7 @@
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-2);
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
@@ -271,7 +269,7 @@
   color: var(--text-3);
   padding: 6px 14px;
   min-height: 34px;
-  font: 600 12px var(--font-mono);
+  font: 600 12px var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -300,11 +298,11 @@
 
 .tuning-gravity-control select {
   min-height: 34px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
 }
 
 .tuning-gravity-meta {
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--ds-test);
 }
 
@@ -319,7 +317,7 @@
 .tuning-table {
   width: 100%;
   border-collapse: collapse;
-  font: 12px/1.35 var(--font-mono);
+  font: 12px/1.35 var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -330,8 +328,6 @@
   border-bottom: 1px solid var(--border);
   color: var(--muted);
   font: 600 12px var(--font-sans);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
   white-space: nowrap;
 }
 
@@ -346,8 +342,6 @@
   border-bottom: 1px solid var(--border-soft);
   color: var(--text-3);
   font: 700 12px var(--font-sans);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
 }
 
 .tuning-table tbody th[scope='row'] {
@@ -456,7 +450,7 @@
   padding: 8px 12px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
-  font: 12px var(--font-mono);
+  font: 12px var(--font-sans);
   color: var(--text-2);
 }
 

@@ -7,7 +7,10 @@ import {AlertLevel, type ActiveAlert} from './alerts';
 import {BATTERY_WARN_V, canBusUnread, LINK_AGE_WARN_US, type RobotStatus} from './robot';
 
 export type ReadinessLevel = 'ready'|'caution'|'unknown'|'not-ready';
-export type Reason = {level: Exclude<ReadinessLevel, 'ready'>; text: string; panel: string};
+// `alert` is the channel of the alert a reason names, if it names one.
+export type Reason = {
+  level: Exclude<ReadinessLevel, 'ready'>; text: string; panel: string; alert?: string;
+};
 export type Readiness = {level: ReadinessLevel; reasons: Reason[]};
 
 export type ReadinessInput = {
@@ -44,8 +47,9 @@ export function readiness({status, alerts, staleReadings, nodes}: ReadinessInput
 
   for (const alert of alerts.active) {
     if (alert.level === AlertLevel.Info) continue;
-    add(alert.level === AlertLevel.Error ? 'not-ready' : 'caution',
-        `${alert.owner}: ${alert.text}`, 'events');
+    reasons.push({level: alert.level === AlertLevel.Error ? 'not-ready' : 'caution',
+                  text: `${alert.owner}: ${alert.text}`, panel: 'events',
+                  alert: alert.channel});
   }
   if (alerts.availability !== 'current')
     add('unknown', alerts.availability === 'stale' ? 'Alerts stopped updating' :

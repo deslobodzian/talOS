@@ -271,7 +271,7 @@ test('narrow mode shows one selectable panel at a time and widening restores ori
               onDemo={noop} onImportClick={noop} onExport={noop} onReset={noop}
               onReview={noop} narrow/>);
   assert.match(narrowHeader, /header-narrow/);
-  assert.match(narrowHeader, /aria-label="Studio menu"/);
+  assert.match(narrowHeader, /aria-label="Settings"/);
   assert.match(narrowHeader, /Disconnected/);
 
   const pages = [
@@ -310,7 +310,7 @@ test('SourceChooser groups all 4 workflows, retains failed URL with Retry, and y
   assert.match(chooserHtml, /Retry connection/);
   assert.match(chooserHtml, /WebSocket connection failed/);
   assert.match(chooserHtml, /Demo data/);
-  assert.match(chooserHtml, /Open recording/);
+  assert.match(chooserHtml, /Play back a saved match/);
   assert.match(chooserHtml, /Import \.tlog file/);
   assert.match(chooserHtml, /studio_review/);
   assert.match(chooserHtml, /Open saved workspace/);
