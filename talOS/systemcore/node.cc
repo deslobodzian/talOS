@@ -626,7 +626,9 @@ bool SystemCoreNode::Open() {
         .name = kNodeName,
         .target = kNodeTarget,
         .session_id = s.options.session_id,
-        .flags = s.options.simulation ? introspect::kFlagSimulation : 0u,
+        .flags = static_cast<uint32_t>(
+            introspect::kFlagConstructing |
+            (s.options.simulation ? introspect::kFlagSimulation : 0u)),
     });
   } catch (const std::exception& e) {
     std::fprintf(stderr, "systemcore_node: node registry unavailable: %s\n",

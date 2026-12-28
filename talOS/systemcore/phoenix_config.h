@@ -30,29 +30,34 @@ inline constexpr double kMinValidBatteryV =
 inline constexpr uint8_t kMaxClosedLoopSlot = 2;
 inline constexpr int kConfigRetryAttempts = 5;
 // Right after SetSystemcoreCANSpeed switches can_s2 to CAN FD on cold boot,
-// Phoenix's CAN FD interface (`TxFailed`) and Season Pass team-number
-// heartbeat (`UsingProFeatureOnUnlicensedDevice`) can take ~0.3-1.5 s to
-// settle before the first device accepts config frames. Retry with brief
-// backoff on both transient boot states before failing closed.
-inline constexpr int kTransientBootRetryAttempts = 15;
-inline constexpr int kTransientBootRetryDelayMs = 100;
-
-inline bool IsTransientBootStatus(ctre::phoenix::StatusCode status) noexcept {
-  return status == ctre::phoenix::StatusCode::UsingProFeatureOnUnlicensedDevice ||
-         status == ctre::phoenix::StatusCode::TxFailed;
-}
+// CTRE's CAN FD transceiver/daemon (`TxFailed`) can take several seconds to
+// start transmitting frames, and Phoenix's Season Pass team-number heartbeat
+// (`UsingProFeatureOnUnlicensedDevice`) can take ~0.3-1.5 s to unlock Pro
+// features. Retry with bounded backoff on both transient boot states.
+inline constexpr int kProLicenseRetryAttempts = 15;
+inline constexpr int kProLicenseRetryDelayMs = 100;
+inline constexpr int kTxFailedRetryAttempts = 80;
+inline constexpr int kTxFailedRetryDelayMs = 150;
 
 template <typename Call>
 inline ctre::phoenix::StatusCode Retry(Call&& call) {
+  const auto budget_for = [](ctre::phoenix::StatusCode s) -> std::pair<int, int> {
+    if (s == ctre::phoenix::StatusCode::TxFailed) {
+      return {kTxFailedRetryAttempts, kTxFailedRetryDelayMs};
+    }
+    if (s == ctre::phoenix::StatusCode::UsingProFeatureOnUnlicensedDevice) {
+      return {kProLicenseRetryAttempts, kProLicenseRetryDelayMs};
+    }
+    return {kConfigRetryAttempts, 0};
+  };
   ctre::phoenix::StatusCode status = call();
-  int max_attempts = IsTransientBootStatus(status)
-                         ? kTransientBootRetryAttempts
-                         : kConfigRetryAttempts;
+  auto [max_attempts, delay_ms] = budget_for(status);
   for (int attempt = 1; attempt < max_attempts && !status.IsOK(); ++attempt) {
-    if (IsTransientBootStatus(status)) {
-      max_attempts = kTransientBootRetryAttempts;
-      std::this_thread::sleep_for(
-          std::chrono::milliseconds{kTransientBootRetryDelayMs});
+    const auto [next_max, next_delay] = budget_for(status);
+    if (next_max > max_attempts) max_attempts = next_max;
+    delay_ms = next_delay;
+    if (delay_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{delay_ms});
     }
     status = call();
   }
