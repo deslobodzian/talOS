@@ -147,5 +147,27 @@ TEST(CanFdSetupTest, ExhaustedTimeoutWithPublishedServiceReportsTimeout) {
   EXPECT_NE(out.diagnostic.find("timed out or refused"), std::string::npos);
 }
 
+// REQ-DEV-34
+TEST(CanFdSetupTest, WaitForCanS2BusReadyPollsUntilStatusOkOrExhausted) {
+  int calls = 0;
+  std::vector<int> sleeps_ms;
+  const int ready_on = WaitForCanS2BusReady(
+      [&]() { return ++calls >= 4; },
+      [&](int ms) { sleeps_ms.push_back(ms); },
+      /*max_attempts=*/6, /*delay_ms=*/50);
+  EXPECT_EQ(ready_on, 4);
+  EXPECT_EQ(calls, 4);
+  ASSERT_EQ(sleeps_ms.size(), 3u);
+  for (int d : sleeps_ms) EXPECT_EQ(d, 50);
+
+  sleeps_ms.clear();
+  const int never_ready = WaitForCanS2BusReady(
+      []() { return false; },
+      [&](int ms) { sleeps_ms.push_back(ms); },
+      /*max_attempts=*/3, /*delay_ms=*/25);
+  EXPECT_EQ(never_ready, 0);
+  EXPECT_EQ(sleeps_ms.size(), 2u);
+}
+
 }  // namespace
 }  // namespace talos::systemcore

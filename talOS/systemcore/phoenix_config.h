@@ -30,25 +30,29 @@ inline constexpr double kMinValidBatteryV =
 inline constexpr uint8_t kMaxClosedLoopSlot = 2;
 inline constexpr int kConfigRetryAttempts = 5;
 // Right after SetSystemcoreCANSpeed switches can_s2 to CAN FD on cold boot,
-// Phoenix's Season Pass team-number heartbeat can take ~100-300 ms to unlock
-// Pro features on the first FusedCANcoder TalonFX. Retry with brief backoff
-// specifically on UsingProFeatureOnUnlicensedDevice before failing closed.
-inline constexpr int kProLicenseRetryAttempts = 15;
-inline constexpr int kProLicenseRetryDelayMs = 100;
+// Phoenix's CAN FD interface (`TxFailed`) and Season Pass team-number
+// heartbeat (`UsingProFeatureOnUnlicensedDevice`) can take ~0.3-1.5 s to
+// settle before the first device accepts config frames. Retry with brief
+// backoff on both transient boot states before failing closed.
+inline constexpr int kTransientBootRetryAttempts = 15;
+inline constexpr int kTransientBootRetryDelayMs = 100;
+
+inline bool IsTransientBootStatus(ctre::phoenix::StatusCode status) noexcept {
+  return status == ctre::phoenix::StatusCode::UsingProFeatureOnUnlicensedDevice ||
+         status == ctre::phoenix::StatusCode::TxFailed;
+}
 
 template <typename Call>
 inline ctre::phoenix::StatusCode Retry(Call&& call) {
   ctre::phoenix::StatusCode status = call();
-  int max_attempts =
-      status == ctre::phoenix::StatusCode::UsingProFeatureOnUnlicensedDevice
-          ? kProLicenseRetryAttempts
-          : kConfigRetryAttempts;
+  int max_attempts = IsTransientBootStatus(status)
+                         ? kTransientBootRetryAttempts
+                         : kConfigRetryAttempts;
   for (int attempt = 1; attempt < max_attempts && !status.IsOK(); ++attempt) {
-    if (status ==
-        ctre::phoenix::StatusCode::UsingProFeatureOnUnlicensedDevice) {
-      max_attempts = kProLicenseRetryAttempts;
+    if (IsTransientBootStatus(status)) {
+      max_attempts = kTransientBootRetryAttempts;
       std::this_thread::sleep_for(
-          std::chrono::milliseconds{kProLicenseRetryDelayMs});
+          std::chrono::milliseconds{kTransientBootRetryDelayMs});
     }
     status = call();
   }

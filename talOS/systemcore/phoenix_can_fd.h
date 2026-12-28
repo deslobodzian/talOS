@@ -68,11 +68,17 @@ inline bool EnableSystemCoreCanS2CtreFd(hardware::ConfigError* error_out) {
     return false;
   }
 
-  const bool is_fd = ph::CANBus{wpi::CANPort::CAN_S2}.IsNetworkFD();
+  const ph::CANBus s2_bus{wpi::CANPort::CAN_S2};
+  const int ready_attempts = WaitForCanS2BusReady(
+      [&]() { return s2_bus.GetStatus().Status.IsOK(); },
+      [](int delay_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{delay_ms});
+      });
+  const bool is_fd = s2_bus.IsNetworkFD();
   std::fprintf(stderr,
                "systemcore_node: [phoenix] enabled CTRE CAN FD on can_s2 "
-               "(is_fd=%d, attempts=%d)\n",
-               is_fd ? 1 : 0, outcome.attempts);
+               "(is_fd=%d, attempts=%d, bus_ready_attempts=%d)\n",
+               is_fd ? 1 : 0, outcome.attempts, ready_attempts);
   return true;
 }
 

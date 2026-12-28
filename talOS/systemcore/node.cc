@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -617,10 +618,37 @@ bool SystemCoreNode::Open() {
   Impl& s = *impl_;
   if (s.opened) return true;
 
+  // Claim the registry slot with kFlagConstructing before HAL/CAN FD bringup
+  // so cold-boot Phoenix device configuration gets kConstructionTimeout (30 s)
+  // rather than being killed by the 5 s startup heartbeat grace.
+  try {
+    s.registration.emplace(introspect::NodeRegistration::Identity{
+        .name = kNodeName,
+        .target = kNodeTarget,
+        .session_id = s.options.session_id,
+        .flags = s.options.simulation ? introspect::kFlagSimulation : 0u,
+    });
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "systemcore_node: node registry unavailable: %s\n",
+                 e.what());
+  }
+  std::jthread construct_beat;
+  if (s.registration) {
+    construct_beat = std::jthread([&s](std::stop_token stop) {
+      while (!stop.stop_requested()) {
+        s.registration->heartbeat();
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+      }
+    });
+  }
+
   s.hal->SetCanS2FdEnabled(s.robot_config.systemcore_can_s2_fd);
 
   std::string hal_error;
   if (!s.hal->Init(&hal_error)) {
+    construct_beat.request_stop();
+    if (construct_beat.joinable()) construct_beat.join();
+    s.registration.reset();
     std::fprintf(stderr, "systemcore_node: HAL init failed: %s\n",
                  hal_error.c_str());
     return false;
@@ -664,13 +692,10 @@ bool SystemCoreNode::Open() {
     s.log->start(s.manifest, event::Poller::now());
   }
 
-  try {
-    auto& reg = s.registration.emplace(introspect::NodeRegistration::Identity{
-        .name = kNodeName,
-        .target = kNodeTarget,
-        .session_id = s.options.session_id,
-        .flags = s.options.simulation ? introspect::kFlagSimulation : 0u,
-    });
+  construct_beat.request_stop();
+  if (construct_beat.joinable()) construct_beat.join();
+  if (s.registration) {
+    auto& reg = *s.registration;
     reg.publish(s.manifest, s.EndpointAttributes());
     if (s.log) {
       const introspect::NodeRegistration::FlagsWord row = reg.flags_word();
@@ -680,9 +705,6 @@ bool SystemCoreNode::Open() {
                             .expected = row.claimed});
     }
     reg.activate();
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "systemcore_node: node registry unavailable: %s\n",
-                 e.what());
   }
 
   s.opened = true;
@@ -931,12 +953,9 @@ bridge::BridgeStatus SystemCoreNode::Status(uint64_t now_us) const {
       /*alert_warning_owner_timed_out=*/owner_silent,
       /*alert_warning_brownout=*/brownout,
       /*clock_boot_id=*/s.boot_id,
-      /*clock_offset_us=*/0,
-      /*clock_offset_spread_us=*/0,
-      /*clock_resets_count=*/0,
-      /*clock_ignored_count=*/0,
-      /*clock_window_count=*/1,
-      /*clock_offset_valid=*/true,
+      /*clock_offset_us=*/0, /*clock_offset_spread_us=*/0,
+      /*clock_resets_count=*/0, /*clock_ignored_count=*/0,
+      /*clock_window_count=*/1, /*clock_offset_valid=*/true,
       /*health_valid=*/health_valid,
       /*alert_error_hardware_fault=*/hardware_fault,
       /*alert_error_config_refused_enabled=*/false,
@@ -945,9 +964,7 @@ bridge::BridgeStatus SystemCoreNode::Status(uint64_t now_us) const {
       /*alert_warning_can_bus_unread=*/false,  // filled by s.can_buses.Fill
       /*can_bus_count=*/0,                     // filled by s.can_buses.Fill
       /*alert_error_protocol_mismatch=*/false,
-      motor_fault_mask,
-      forward_limit_mask,
-      reverse_limit_mask,
+      motor_fault_mask, forward_limit_mask, reverse_limit_mask,
       s.last_state.counters.rejected_command_count,
       s.last_state.counters.neutralized_motor_count,
       s.last_state.counters.apply_failure_count,
@@ -955,24 +972,18 @@ bridge::BridgeStatus SystemCoreNode::Status(uint64_t now_us) const {
       /*gateway_program=*/bridge::GatewayProgram::UNKNOWN,
       /*gateway_build_dirty=*/false,
       /*protocol_version_id=*/protocol::kProtocolVersion,
-      /*mismatched_protocol_version_id=*/0,
-      /*gateway_build_id=*/0,
-      /*clock_offset_uncertainty_us=*/0,
-      /*clock_min_round_trip_us=*/0,
-      /*socket_send_failures_count=*/0,
-      /*socket_reopens_count=*/0,
-      /*state_sequence_gaps_count=*/0,
-      /*state_decode_failures_count=*/0,
-      /*socket_send_would_block_count=*/0,
-      /*alert_error_clock_unsynced=*/false,
+      /*mismatched_protocol_version_id=*/0, /*gateway_build_id=*/0,
+      /*clock_offset_uncertainty_us=*/0, /*clock_min_round_trip_us=*/0,
+      /*socket_send_failures_count=*/0, /*socket_reopens_count=*/0,
+      /*state_sequence_gaps_count=*/0, /*state_decode_failures_count=*/0,
+      /*socket_send_would_block_count=*/0, /*alert_error_clock_unsynced=*/false,
       /*gateway_health_valid=*/configured,
       /*alert_warning_sensor_fault=*/
       (sensor_fault_mask != 0 || backend_health.encoder_fault_mask != 0),
       /*alert_warning_rio_overrun=*/false,
       /*alert_error_motor_unlicensed=*/
       backend_health.motor_unlicensed_mask != 0,
-      /*rio_overrun_count=*/0,
-      /*rio_max_tick_us=*/0,
+      /*rio_overrun_count=*/0, /*rio_max_tick_us=*/0,
       /*rio_watchdog_stall_count=*/0,
       backend_health.neutral_send_failure_count,
       s.gateway ? s.gateway->restore_attempt_count() : 0u,

@@ -25,6 +25,12 @@ inline constexpr int kStatusCodeFailedSettingBusSpeed = -10045;
 inline constexpr int kCanFdSetupMaxAttempts = 8;
 inline constexpr int kCanFdSetupRetryDelayMs = 250;
 
+// After SetSystemcoreCANSpeed switches can_s2 to CTRE CAN FD on a cold boot,
+// the kernel/daemon CAN FD interface can take ~0.5-3 s before accepting TX
+// frames without TxFailed (-1001). Poll CANBus::GetStatus() until OK.
+inline constexpr int kCanFdBusReadyMaxAttempts = 30;
+inline constexpr int kCanFdBusReadyDelayMs = 100;
+
 inline constexpr std::string_view kCtreCanBusOwner = "CTRE";
 
 struct CanFdAttemptResult {
@@ -110,6 +116,23 @@ inline CanFdSetupOutcome RunCanS2FdSetup(
   out.diagnostic =
       DescribeCanFdFailure(out.vendor_status, out.status_name, probe);
   return out;
+}
+
+template <typename IsBusReadyFn, typename SleepMsFn>
+inline int WaitForCanS2BusReady(
+    IsBusReadyFn&& is_ready, SleepMsFn&& sleep_ms,
+    int max_attempts = kCanFdBusReadyMaxAttempts,
+    int delay_ms = kCanFdBusReadyDelayMs) {
+  const int bounded = max_attempts > 0 ? max_attempts : 1;
+  for (int attempt = 1; attempt <= bounded; ++attempt) {
+    if (is_ready()) {
+      return attempt;
+    }
+    if (attempt < bounded) {
+      sleep_ms(delay_ms);
+    }
+  }
+  return 0;
 }
 
 }  // namespace talos::systemcore
