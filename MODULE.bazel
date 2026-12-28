@@ -199,11 +199,20 @@ studio_http_archive(
 
 # The Python node package (//talOS/python) needs the flatbuffers runtime for
 # the flatc --python bindings. Pinned to the same version as the C++ dep above.
+# target_platforms matches the four platforms whose wheels are hash-pinned in
+# //talOS/python:requirements.txt so cross-compiling Python nodes (e.g. macOS
+# host -> --config=systemcore linux_aarch64) resolves target wheels.
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
 pip.parse(
     hub_name = "pypi",
     python_version = "3.11",
     requirements_lock = "//talOS/python:requirements.txt",
+    target_platforms = [
+        "linux_aarch64",
+        "linux_x86_64",
+        "osx_aarch64",
+        "osx_x86_64",
+    ],
 )
 use_repo(pip, "pypi")
 
