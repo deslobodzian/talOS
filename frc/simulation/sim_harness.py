@@ -10,8 +10,8 @@ Wall-clock reads and sleeps stay in calling `*_test.py` files so
 `lint_test_time.py` audits every test's real-clock usage directly.
 """
 
-from _posixshmem import shm_unlink
 from collections.abc import Callable, Iterable, Iterator, Sequence
+import ctypes
 import json
 import math
 import os
@@ -27,6 +27,11 @@ import tomllib
 from typing import Any
 import uuid
 
+if sys.platform != "win32":
+    from _posixshmem import shm_unlink
+else:
+    shm_unlink = None  # type: ignore[assignment]
+
 from python.runfiles import runfiles
 from talOS.build.udp_ports import udp_ports
 from talOS.launcher import tlog_read
@@ -35,9 +40,16 @@ from talOS.memory.shm_name import shm_name
 NEUTRAL = ("neutral", 0, 0.0, 0.0)
 
 # Nodes stamp dispatch logs with CLOCK_MONOTONIC_RAW on macOS (which counts
-# host sleep) and CLOCK_MONOTONIC on Linux (talOS/events/poller.h).
+# host sleep), CLOCK_MONOTONIC on Linux, and QPC (None here) on Windows
+# (talOS/events/os/poller.h).
 NODE_CLOCK = (
-    time.CLOCK_MONOTONIC_RAW if sys.platform == "darwin" else time.CLOCK_MONOTONIC
+    None
+    if sys.platform == "win32"
+    else (
+        time.CLOCK_MONOTONIC_RAW
+        if sys.platform == "darwin"
+        else time.CLOCK_MONOTONIC
+    )
 )
 
 # Shared-memory segments `@talos//talOS/simulation:sim_gateway --physics`
@@ -98,7 +110,9 @@ def link_bazel_bin(directory: Path, root: Path | None = None) -> None:
     bazel_bin = Path(directory) / "bazel-bin"
     bazel_bin.mkdir()
     for entry in source_root.iterdir():
-        (bazel_bin / entry.name).symlink_to(entry)
+        (bazel_bin / entry.name).symlink_to(
+            entry, target_is_directory=entry.is_dir()
+        )
     (bazel_bin / "external").symlink_to(
         source_root.parent, target_is_directory=True
     )
@@ -337,7 +351,17 @@ def assert_neutral(
 
 
 def unlink_shm(topic: str, namespace: str) -> None:
-    """Unlink a namespaced POSIX shared-memory segment if present."""
+    """Unlink a namespaced shared-memory segment if present."""
+    if sys.platform == "win32":
+        if topic == AUTONOMOUS_PROGRESS_OBJECT:
+            mapped = shm_name(topic, namespace).lstrip("/")
+            base = Path(tempfile.gettempdir())
+            try:
+                (base / f"talos-progress-{mapped}.shm").unlink()
+            except FileNotFoundError:
+                pass
+        return
+    assert shm_unlink is not None
     try:
         shm_unlink(shm_name(topic, namespace))
     except FileNotFoundError:
@@ -495,15 +519,20 @@ class SimSession:
             self._log_handle = self.launcher_log_path.open(
                 "w+", encoding="utf-8"
             )
-            self.proc = subprocess.Popen(
-                cmd,
-                cwd=self.tmp_dir,
-                env=self.env,
-                stdout=self._log_handle,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                text=True,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "cwd": self.tmp_dir,
+                "env": self.env,
+                "stdout": self._log_handle,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = (
+                    subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            self.proc = subprocess.Popen(cmd, **popen_kwargs)
         except BaseException:
             self._cleanup()
             raise
@@ -610,7 +639,21 @@ class SimSession:
         if self.proc is None:
             raise RuntimeError("SimSession has not been entered")
         if self.proc.poll() is None:
-            self.proc.send_signal(sig)
+            if sys.platform == "win32":
+                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                event_modify_state = 0x0002
+                handle = kernel32.OpenEventW(
+                    event_modify_state,
+                    False,
+                    f"Local\\talos_stop_{self.proc.pid}",
+                )
+                if handle:
+                    kernel32.SetEvent(handle)
+                    kernel32.CloseHandle(handle)
+                else:
+                    self.proc.terminate()
+            else:
+                self.proc.send_signal(sig)
         return self.wait(timeout_s=timeout_s)
 
     def _dump_args(
@@ -713,10 +756,13 @@ class SimSession:
     def _cleanup(self) -> None:
         if self.proc is not None:
             if self.proc.poll() is None:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if sys.platform == "win32":
+                    self.proc.kill()
+                else:
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             try:
                 self.proc.wait(timeout=_DEFAULT_KILL_REAP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
