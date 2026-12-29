@@ -1,0 +1,10 @@
+--- a/npm/private/npm_translate_lock.bzl
++++ b/npm/private/npm_translate_lock.bzl
+@@ -259,6 +259,7 @@
+         """),
+         "use_pnpm": attr.label(default = "@pnpm//:package/bin/pnpm.cjs", doc = "label of the pnpm entry point to use."),
+         "pnpm_lock": attr.label(doc = "The `pnpm-lock.yaml` file, containing resolved and pinned package versions."),
++        "root_package": attr.string(doc = "Compatibility shim for flatbuffers@25.9.23 (ignored; derived from pnpm_lock package)."),
+         "preupdate": attr.label_list(doc = """
+             Node.js scripts to run in this repository rule before auto-updating the pnpm lock file.
+ 

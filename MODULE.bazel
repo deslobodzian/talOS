@@ -110,7 +110,7 @@ bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.1")
 # scope).
 
 # Starlark common_settings (bool_flag) loaded by MuJoCo's root BUILD.bazel.
-bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
 
 # Convex collision detection library (libccd) linked by MuJoCo's engine.
 bazel_dep(name = "ccd", version = "2.1.0.bcr.2")
@@ -155,10 +155,21 @@ git_override(
 )
 
 # Studio frontend: Bazel owns the Node runtime and the locked npm dependency graph.
-bazel_dep(name = "aspect_rules_js", version = "2.8.2", dev_dependency = True)
+# 3.6.1 adds native Windows ARM64 toolchains (yq_windows_arm64,
+# nodejs_windows_arm64, coreutils_windows_arm64, bsd_tar_toolchains_windows_arm64).
+# single_version_override re-adds the ignored `root_package` tag attr dropped in
+# 3.x so flatbuffers@25.9.23's npm_translate_lock evaluates without bumping
+# flatbuffers (only applies in talOS as root module, matching dev_dependency).
+bazel_dep(name = "aspect_rules_js", version = "3.6.1", dev_dependency = True)
+single_version_override(
+    module_name = "aspect_rules_js",
+    patch_strip = 1,
+    patches = ["//third_party:aspect_rules_js_root_package.patch"],
+    version = "3.6.1",
+)
 
 # Studio frontend Node runtime (dev only; paired with aspect_rules_js).
-bazel_dep(name = "rules_nodejs", version = "6.6.2", dev_dependency = True)
+bazel_dep(name = "rules_nodejs", version = "6.7.7", dev_dependency = True)
 
 node = use_extension("@rules_nodejs//nodejs:extensions.bzl", "node", dev_dependency = True)
 node.toolchain(node_version = "22.14.0")

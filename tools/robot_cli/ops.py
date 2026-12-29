@@ -543,7 +543,7 @@ def _ensure_theia_web_built(vision_web_dir: str) -> None:
     if not pnpm:
         raise RuntimeError(
             "Theia web UI dist is missing and `pnpm` was not found on PATH "
-            "(install pnpm or run `./robot sim --headless`)"
+            "(install pnpm via `robot setup` or run `robot sim --headless`)"
         )
     sub_name = os.path.basename(os.path.dirname(vision_web_dir))
     config.say(f"building Theia vision UI ({sub_name}/web/dist)...")

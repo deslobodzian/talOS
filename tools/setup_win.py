@@ -61,6 +61,27 @@ def _set_hklm_dword(subkey: str, value_name: str, value: int) -> bool:
         return False
 
 
+def _broadcast_env_change() -> None:
+    """Notify Windows shells (Explorer/Terminal) of HKCU\\Environment updates."""
+    try:
+        import ctypes
+
+        hwnd_broadcast = 0xFFFF
+        wm_settingchange = 0x001A
+        smto_abortifhung = 0x0002
+        ctypes.windll.user32.SendMessageTimeoutW(  # type: ignore[attr-defined]
+            hwnd_broadcast,
+            wm_settingchange,
+            0,
+            "Environment",
+            smto_abortifhung,
+            2000,
+            None,
+        )
+    except Exception:
+        pass
+
+
 def _set_user_env(runner, name: str, value: str) -> None:
     import winreg  # type: ignore[import-not-found]
 
@@ -68,6 +89,7 @@ def _set_user_env(runner, name: str, value: str) -> None:
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
             winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+        _broadcast_env_change()
     except OSError as exc:
         runner.warn(f"could not persist User env {name}: {exc}")
 
@@ -75,6 +97,7 @@ def _set_user_env(runner, name: str, value: str) -> None:
 def add_user_path(runner, directory: str) -> None:
     import winreg  # type: ignore[import-not-found]
 
+    changed = False
     try:
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
             try:
@@ -87,8 +110,11 @@ def add_user_path(runner, directory: str) -> None:
             ):
                 parts.append(directory)
                 winreg.SetValueEx(key, "Path", 0, reg_type, ";".join(parts))
+                changed = True
     except OSError as exc:
         runner.warn(f"could not persist User PATH entry {directory}: {exc}")
+    if changed:
+        _broadcast_env_change()
     cur_env = os.environ.get("PATH", "").split(";")
     if not any(
         os.path.normcase(p) == os.path.normcase(directory) for p in cur_env if p
@@ -373,6 +399,21 @@ def install_clang_cl(runner) -> bool:
     return bool(llvm)
 
 
+def _prepend_env_path(directory: str) -> None:
+    if not directory or not os.path.isdir(directory):
+        return
+    cur = os.environ.get("PATH", "").split(";")
+    if not any(os.path.normcase(p) == os.path.normcase(directory) for p in cur if p):
+        os.environ["PATH"] = directory + ";" + os.environ.get("PATH", "")
+
+
+def _npm_global_bin_dir() -> str:
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        return os.path.join(appdata, "npm")
+    return os.path.join(os.path.expanduser("~"), "AppData", "Roaming", "npm")
+
+
 def detect_node_pnpm(node_major: int, pnpm_version: str) -> Tuple[str, str]:
     if not shutil.which("node"):
         return "missing", f"node >= {node_major} not found"
@@ -381,22 +422,42 @@ def detect_node_pnpm(node_major: int, pnpm_version: str) -> Tuple[str, str]:
     major_str = ver.split(".", 1)[0]
     if not (major_str.isdigit() and int(major_str) >= node_major):
         return "wrong-version", f"node v{ver} (need >= {node_major})"
-    if not shutil.which("pnpm"):
+    pnpm_exe = shutil.which("pnpm")
+    if not pnpm_exe:
         return "missing", f"node v{ver} found, pnpm {pnpm_version} missing"
-    _, pout, _ = _capture(["pnpm", "--version"])
+    _, pout, _ = _capture([pnpm_exe, "--version"])
     return "ok", f"node v{ver}, pnpm {pout.strip()}"
 
 
 def install_node_pnpm(runner, pnpm_version: str) -> bool:
+    node_dir = r"C:\Program Files\nodejs"
     if not shutil.which("node"):
-        if not _install_winget(runner, "OpenJS.NodeJS.LTS"):
-            return False
-    if shutil.which("corepack"):
-        runner.run(["corepack", "enable"])
+        if not os.path.isfile(os.path.join(node_dir, "node.exe")):
+            if not _install_winget(runner, "OpenJS.NodeJS.LTS"):
+                return False
+        if os.path.isfile(os.path.join(node_dir, "node.exe")):
+            add_user_path(runner, node_dir)
+    if not shutil.which("node"):
+        _prepend_env_path(node_dir)
+    if not shutil.which("node"):
+        return False
+
+    npm_bin = _npm_global_bin_dir()
+    os.makedirs(npm_bin, exist_ok=True)
+    add_user_path(runner, npm_bin)
+
+    npm = shutil.which("npm")
+    if npm:
+        if runner.run([npm, "install", "-g", f"pnpm@{pnpm_version}"]) == 0:
+            return bool(shutil.which("pnpm"))
+
+    corepack = shutil.which("corepack")
+    if corepack:
+        runner.run([corepack, "enable", "--install-directory", npm_bin])
         env = dict(os.environ, COREPACK_ENABLE_DOWNLOAD_PROMPT="0")
         return (
             runner.run(
-                ["corepack", "prepare", f"pnpm@{pnpm_version}", "--activate"],
+                [corepack, "prepare", f"pnpm@{pnpm_version}", "--activate"],
                 env=env,
             )
             == 0
