@@ -17,6 +17,8 @@ import subprocess
 import sys
 from typing import List, Optional, Tuple
 
+from . import lint as _lint
+
 _PREPUSH_STDIN_RE = re.compile(
     r"^.+[ \t]+(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})[ \t]+\S+[ \t]+(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$"
 )
@@ -276,7 +278,7 @@ def _stdin_is_pipe() -> bool:
 def _run_check_commissioning(repo_root: str, check_args: List[str]) -> int:
     script = _find_check_commissioning_script(repo_root)
     if script:
-        python = os.environ.get("TALOS_PYTHON") or sys.executable
+        python = _lint.select_python_311_or_newer()
         env = dict(os.environ)
         env.pop("BUILD_WORKSPACE_DIRECTORY", None)
         env.pop("BUILD_WORKING_DIRECTORY", None)

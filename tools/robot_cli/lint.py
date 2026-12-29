@@ -108,14 +108,14 @@ def _run_lint(
     return False
 
 
-def _select_lint_python() -> str:
+def select_python_311_or_newer() -> str:
     """Prefer TALOS_PYTHON, else sys.executable (or Python 3.11+ for tomllib tools)."""
     explicit = os.environ.get("TALOS_PYTHON")
     if explicit:
         return explicit
     if sys.version_info >= (3, 11):
         return sys.executable
-    for cand in ("python3.11", "python3.12", "python3.13", "/opt/homebrew/bin/python3"):
+    for cand in ("python3.11", "python3.12", "python3.13", "python3.14", "/opt/homebrew/bin/python3"):
         found = shutil.which(cand)
         if found:
             try:
@@ -140,7 +140,7 @@ def cmd_lint(args: argparse.Namespace, repo_dir: str) -> int:
         sys.stderr.write(f"{exc}\n")
         return 2
 
-    python = _select_lint_python()
+    python = select_python_311_or_newer()
     env = dict(os.environ)
     # Ensure child tools judge `root` rather than an ambient Bazel workspace env var.
     env.pop("BUILD_WORKSPACE_DIRECTORY", None)

@@ -142,6 +142,21 @@ class RobotPrepushAndLintTest(unittest.TestCase):
                 chained = fh.read()
             self.assertIn("pre-push.local", chained)
 
+    # REQ-DEV-33, REQ-OPS-56
+    def test_prepush_uses_python_311_selector(self):
+        seen = []
+
+        def fake_run(argv, **_kw):
+            seen.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.object(robot_prepush._lint, "select_python_311_or_newer", return_value="/opt/py312"), \
+             mock.patch.object(robot_prepush, "_find_check_commissioning_script", return_value="/talos/tools/check_commissioning.py"), \
+             mock.patch.object(robot_prepush.subprocess, "run", side_effect=fake_run):
+            rc = robot_prepush._run_check_commissioning("/repo", ["--base", "origin/main"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [["/opt/py312", "/talos/tools/check_commissioning.py", "--base", "origin/main"]])
+
     # REQ-OPS-56
     def test_lint_subcommand_invokes_expected_tools(self):
         seen_cmds = []
