@@ -35,7 +35,8 @@ export function SourceChooser({
   const edited = url !== attemptedUrl;
   // Only the first try blocks the button: a bridge that never answers keeps
   // retrying, and a mistyped address must stay correctable meanwhile.
-  const waiting = isConnecting && !source.isUnanswered && !edited;
+  const waiting =
+      isConnecting && !source.isUnanswered && !source.isViewerLimit && !edited;
 
   return <section className="source-chooser" aria-labelledby="source-chooser-title"
                   data-testid="source-chooser">
@@ -62,7 +63,7 @@ export function SourceChooser({
         </label>
         <button type="submit" className="primary" disabled={waiting}>
           {waiting ? 'Connecting…' :
-           (isError || source.isUnanswered) && !edited ? 'Retry connection' : 'Connect'}
+           (isError || source.isUnanswered || source.isViewerLimit) && !edited ? 'Retry connection' : 'Connect'}
         </button>
       </form>
       {addressError && <div className="alert-error source-connect-error" role="alert">
@@ -73,7 +74,9 @@ export function SourceChooser({
         <button type="button" onClick={onConnect}>Retry</button>
       </div>}
       {isConnecting && !addressError && <p className="source-connect-status" role="status">
-        {source.isUnanswered ?
+        {source.isViewerLimit ?
+            <>{source.detail} to <code>{attemptedUrl}</code>. Close Studio in another window or device, or raise <code>max_clients</code> in <code>robot.toml</code>. Still trying.</> :
+         source.isUnanswered ?
             <>No answer from <code>{attemptedUrl}</code>. Still trying. Check that the robot is on and this computer is on its network, or correct the address.</> :
             <>Connecting to <code>{attemptedUrl}</code>…</>}
       </p>}

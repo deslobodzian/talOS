@@ -129,6 +129,7 @@
   border-color: var(--error);
 }
 .node-card-head {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 7px;

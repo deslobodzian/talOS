@@ -297,6 +297,40 @@ test('vision discovers and populates consolidated multi-camera vision/state/<cam
   assert.ok(html.includes('0.100'), 'expected front_left disagreement 0.100 m');
 });
 
+// A camera that never reported is a fault once another one has.
+test('vision names a camera that stays silent while others report', () => {
+  const render = (reporting: readonly string[]) => {
+    const names = ['left', 'right'].flatMap(cam => ['sample_time_ns', 'pose/x_m', 'pose/y_m', 'pose/yaw_rad', 'x_std_m', 'y_std_m', 'yaw_std_rad', 'valid', 'tag_count']
+        .map(leaf => `vision/state/${cam}/${leaf}`));
+    // Every channel appears by the second frame, past the playhead, so a silent
+    // camera is one Studio knows of and has nothing from yet.
+    const frame = (timestamp_ns: string, shown: readonly string[]) => ({
+      stream_id: '1', sequence_id: timestamp_ns, timestamp_ns, dictionary_id: shown.length,
+      chassis: {x: 0, y: 0, z: 0, roll: 0, pitch: 0, yaw: 0},
+      channels: Object.fromEntries(shown.map(n => [n, 1])),
+      units: Object.fromEntries(shown.map(n => [n, ''])), labels: {}
+    });
+    const studio = createStaticStudio({
+      frames: [
+        frame('1000000000', names.filter(n => reporting.some(cam => n.includes(`/${cam}/`)))),
+        frame('1020000000', names)
+      ],
+      playback: {mode: 'PAUSED', cursor_ns: '1000000000', clock_ns: '1000000000'}
+    });
+    return renderToStaticMarkup(
+        <StudioProvider studio={studio}>
+          <visionPanel.component config={visionPanel.defaultConfig}
+                                 setConfig={() => {}} instanceId="test"/>
+        </StudioProvider>);
+  };
+  const oneSilent = render(['left']);
+  assert.match(oneSilent, /NO DATA/);
+  assert.match(oneSilent, /right has sent/);
+  assert.doesNotMatch(render(['left', 'right']), /NO DATA/);
+  // Before any camera reports, all are simply waiting.
+  assert.doesNotMatch(render([]), /NO DATA/);
+});
+
 // REQ-OPS-23: Vision supports both consolidated and legacy cameras simultaneously.
 test('vision renders both consolidated vision/state/<cam> and legacy <cam>/state cameras', () => {
   const channels: Record<string, number> = {

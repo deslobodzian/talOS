@@ -156,6 +156,12 @@ export function AutoPanelView(props: AutoViewProps) {
         detail: canAutoStageHeldRun ?
             `Last run still held (${props.data?.phase}) — Reset Sim or switch routine to run again` :
             `Last run still held (${props.data?.phase}) — Reset Sim to run again`
+      } : autoGate?.kind === 'ready' && props.mismatchAlertActive ? {
+        // Writes are allowed, but "ready" beside the start-mark alert below
+        // would read as ready to run.
+        ...autoGate,
+        label: 'NOT READY — OFF START MARK',
+        tone: 'bad' as const
       } : autoGate;
 
   const gateAllowsSelect = Boolean(autoGate?.canWrite || canAutoStageHeldRun);

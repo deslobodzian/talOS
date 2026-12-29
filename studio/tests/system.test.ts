@@ -887,3 +887,28 @@ test('a graph of another version is named as a mismatch, never read', () => {
     assert.ok(stream.ingest(update, 2000));
   }
 });
+
+// REQ-OPS-23: a graph over the bridge's largest message comes in parts.
+test('a graph sent in parts is the graph sent whole, and a gap is refused', () => {
+  const whole = demoSystemGraph(3n);
+  const structure = '0123456789abcdef';
+  const cut = Math.floor(whole.length / 3);
+  const slices = [whole.slice(0, cut), whole.slice(cut, 2 * cut), whole.slice(2 * cut)];
+  let offset = 0;
+  const parts = slices.map((text, i) => {
+    const part = JSON.stringify({
+      kind: 'talos.system_graph.part', structure, offset, last: i === 2, text});
+    offset += new TextEncoder().encode(text).byteLength;
+    return part;
+  });
+
+  const stream = new SystemGraphStream();
+  assert.equal(stream.ingest(parts[0], 1), null);
+  assert.equal(stream.ingest(parts[1], 2), null);
+  assert.deepEqual(stream.ingest(parts[2], 3), parseSystemGraph(whole));
+  assert.equal(stream.arrival, 3);
+
+  assert.equal(stream.ingest(parts[0], 4), null);
+  assert.throws(() => stream.ingest(parts[2], 5), /part out of order/);
+  assert.throws(() => stream.ingest(parts[1], 6), /part out of order/);
+});

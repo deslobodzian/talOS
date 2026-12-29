@@ -32,6 +32,7 @@ import {
   zoomViewport,
   type Viewport
 } from '../src/panels/field/geometry';
+import {fieldShapes} from '../src/panels/field/shapes';
 import {floorOf, NO_FIELD_GRID_M} from '../src/panels/pose3d/floor';
 
 // A field no game has, so a size built into the panel cannot pass for it:
@@ -805,4 +806,27 @@ test('FieldPanel renders true rectangular robot_footprint on robot, sim-truth, a
   } finally {
     resetAutoOverlayStoresForTest();
   }
+});
+
+// REQ-DEV-56: the scene's solids seen from above, without its floor.
+test('fieldShapes outlines each solid where it stands and leaves out the floor', () => {
+  const quarterTurn: [number, number, number, number] = [Math.SQRT1_2, 0, 0, Math.SQRT1_2];
+  const geom = {quat_wxyz: quarterTurn, rgba: [1, 0, 0, 1] as [number, number, number, number]};
+  const shapes = fieldShapes({
+    ...FIELD,
+    geoms: [
+      {...geom, name: 'high', kind: 'cylinder', pos_m: [-2, 0, 1], size_m: [0.5, 0.2, 0]},
+      {...geom, name: 'wall', kind: 'box', pos_m: [3, 1, 0.5], size_m: [1, 0.25, 0.5]},
+      {...geom, name: 'floor', kind: 'box', pos_m: [0, 0, 0], size_m: [2.5, 5, 0.01]}
+    ]
+  });
+  assert.deepEqual(shapes.map(s => s.name), ['wall', 'high']);
+  // Turned a quarter turn, the 2 by 0.5 m wall is 0.5 m along X, 2 m along Y.
+  const span = (values: number[]) =>
+      [Math.min(...values), Math.max(...values)].map(v => Math.round(v * 1e6) / 1e6);
+  assert.equal(shapes[0].points.length, 4);
+  assert.deepEqual(span(shapes[0].points.map(p => p.x)), [2.75, 3.25]);
+  assert.deepEqual(span(shapes[0].points.map(p => p.y)), [0, 2]);
+  assert.deepEqual(span(shapes[1].points.map(p => p.x)), [-2.5, -1.5]);
+  assert.deepEqual(fieldShapes(null), []);
 });

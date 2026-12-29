@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "nlohmann/json.hpp"
 #include "studio/bridge/system.h"
 #include "studio/bridge/telemetry.h"
 #include "studio/bridge/tests/telemetry_test_support.h"
@@ -498,10 +499,9 @@ TEST(ClientFeeds, StarvedClientKeepsTheGraphCurrentAndNeverStale) {
                 kRateBytesPerS * static_cast<double>(now_ns) * 1e-9);
 }
 
-// The largest graph a client can be sent is the one whose framed size is the
-// burst. One byte larger it can never be afforded, so it must never be
-// treated as waiting for budget either: that would hold the client's
-// telemetry behind a graph that never goes.
+// The largest graph sent in one message is the one whose framed size is the
+// burst. One byte larger it goes in parts (REQ-OPS-23), and telemetry is
+// never held behind a message that could never be afforded.
 TEST(ClientFeeds, GraphAtTheBurstGoesAndOneByteLargerNeverHoldsTelemetry) {
   constexpr double kRateBytesPerS = 40000;
   constexpr std::int64_t kRunDurationNs = 3 * kSecNs;
@@ -514,6 +514,7 @@ TEST(ClientFeeds, GraphAtTheBurstGoesAndOneByteLargerNeverHoldsTelemetry) {
     ClientFeeds feeds;
     EgressBudget budget;
     std::size_t documents = 0;
+    std::string joined;
     std::int64_t last_page_ns = 0;
     std::int64_t longest_gap_ns = 0;
     for (std::int64_t now_ns = 0; now_ns <= kRunDurationNs; now_ns += kMsNs) {
@@ -525,6 +526,9 @@ TEST(ClientFeeds, GraphAtTheBurstGoesAndOneByteLargerNeverHoldsTelemetry) {
           [&](std::string_view text) {
             budget.spend(EgressBudget::framed(text.size()));
             documents += text == document.json ? 1 : 0;
+            if (text.starts_with("{\"kind\":\"talos.system_graph.part\"")) {
+              joined += nlohmann::json::parse(text)["text"].get<std::string>();
+            }
             return true;
           },
           [&](std::string_view page) {
@@ -537,8 +541,66 @@ TEST(ClientFeeds, GraphAtTheBurstGoesAndOneByteLargerNeverHoldsTelemetry) {
     EXPECT_EQ(documents, size == EgressBudget::kMaxPayloadBytes ? 1u : 0u);
     if (size > EgressBudget::kMaxPayloadBytes) {
       EXPECT_LE(longest_gap_ns, ClientFeed::kHeartbeatNs);
+      EXPECT_EQ(joined, document.json);
     }
   }
+}
+
+// A graph over the burst reaches the client whole: the parts join to exactly
+// one refresh's document even when the graph changes while they go, no part
+// splits a UTF-8 character, and updates follow the joined graph.
+// REQ-OPS-23
+TEST(GraphFeed, SendsAGraphOverTheBurstInPartsOfOneRefresh) {
+  constexpr std::size_t kMaxBytes = EgressBudget::kMaxPayloadBytes;
+  std::string text = "{\"kind\":\"talos.system_graph\",\"pad\":\"x";
+  while (text.size() <= kMaxBytes + GraphFeed::kPartBytes) text += "\u00e9";
+  text += "\"}";
+  const SystemGraphDocument first{
+      .json = text, .structure = "a", .values = "[1]"};
+  const SystemGraphDocument newer{
+      .json = "{\"new\":1}", .structure = "b", .values = "[2]"};
+  GraphFeed feed;
+  std::vector<nlohmann::json> sent;
+  std::size_t allowance = 1;
+  const auto afford = [&](std::size_t bytes) {
+    EXPECT_LE(bytes, kMaxBytes);
+    return allowance > 0;
+  };
+  const auto send = [&](std::string_view message) {
+    --allowance;
+    sent.push_back(nlohmann::json::parse(message));
+    return true;
+  };
+  // One part a turn, the next due at once; held back, it waits on the budget.
+  EXPECT_FALSE(feed.Pump(first, 0, kMaxBytes, afford, send));
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_EQ(feed.NextDueNs(first), 0);
+  EXPECT_TRUE(feed.Pump(first, 0, kMaxBytes, afford, send));
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_EQ(feed.NextDueNs(first), kNeverNs);
+
+  // The structure changes with the first graph still on its way.
+  allowance = 1000;
+  const std::size_t parts = text.size() / GraphFeed::kPartBytes + 1;
+  while (!sent.back()["last"].get<bool>() && sent.size() < 2 * parts) {
+    EXPECT_FALSE(feed.Pump(newer, 1, kMaxBytes, afford, send));
+  }
+  std::string joined;
+  for (std::size_t i = 0; i < sent.size(); ++i) {
+    EXPECT_EQ(sent[i]["kind"], "talos.system_graph.part");
+    EXPECT_EQ(sent[i]["structure"], "a");
+    EXPECT_EQ(sent[i]["offset"], joined.size());
+    EXPECT_EQ(sent[i]["last"], i + 1 == sent.size());
+    joined += sent[i]["text"].get<std::string>();
+  }
+  EXPECT_EQ(joined, text);
+
+  // The newer graph follows once a whole one may go again.
+  sent.clear();
+  EXPECT_FALSE(
+      feed.Pump(newer, 1 + GraphFeed::kResendNs, kMaxBytes, afford, send));
+  ASSERT_EQ(sent.size(), 1u);
+  EXPECT_EQ(sent[0]["new"], 1);
 }
 
 // A node restarting every second changes the graph's structure every second,

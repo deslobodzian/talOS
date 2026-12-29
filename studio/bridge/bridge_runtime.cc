@@ -493,20 +493,6 @@ void Bridge::refresh_system() {
   input.nodes.push_back(self());
 
   system_graph = BuildSystemGraph(input);
-
-  // A send must fit the egress burst, so a larger graph is never delivered
-  // whole: a client that needs it gets nothing, and Studio marks its last
-  // graph stale. Logged once per crossing, not on every refresh.
-  const bool oversized =
-      static_cast<double>(EgressBudget::framed(system_graph.json.size())) >
-      EgressBudget::kBurstBytes;
-  if (oversized && !system_json_oversized) {
-    std::cerr << "system graph is " << system_graph.json.size()
-              << " B, over the " << EgressBudget::kBurstBytes
-              << " B WebSocket egress burst; clients will not receive it "
-                 "(/system.json still serves it)\n";
-  }
-  system_json_oversized = oversized;
 }
 
 talos::introspect::NodeSnapshot Bridge::self() const {

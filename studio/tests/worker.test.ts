@@ -13,7 +13,7 @@ import {GRAPH_STALE_AFTER_MS, readingClock, sampleStale} from '../src/data/fresh
 import type {SessionManifest} from '../src/data/manifest';
 import {createWorkerStudio} from '../src/data/studio';
 import {TelemetryStore} from '../src/data/store';
-import {NO_ANSWER_STATUS, type PlaybackState, type Snapshot, type SystemState} from '../src/data/types';
+import {NO_ANSWER_STATUS, viewerLimitStatus, type PlaybackState, type Snapshot, type SystemState} from '../src/data/types';
 import {UPDATE_CAPACITY, WorkerUpdateStream} from '../src/data/worker-stream';
 import type {WorkerPort} from '../src/data/worker-client';
 import {isChannelStaleInStudio} from '../src/panels/pose3d/scene_controller';
@@ -362,6 +362,37 @@ test('attempts that never open report no answer until one does', () => {
   assert.equal(status(), 'WebSocket connected');
   captureTimeout(() => sockets.at(-1)!.onclose!());
   assert.equal(status(), 'Disconnected · retrying');
+});
+
+// REQ-OPS-23: a browser is not told why its socket was refused, so a bridge
+// that answers over HTTP but is full is named as full, not as silent.
+test('a refused attempt says the viewer limit is reached when it is', async () => {
+  const realFetch = globalThis.fetch;
+  let connected = 2;
+  globalThis.fetch = (async (input: string) =>
+      String(input).endsWith('/api/capabilities') ?
+          new Response(JSON.stringify({viewers: {connected, limit: 2}})) :
+          new Response('', {status: 404})) as typeof fetch;
+  try {
+    send({type: 'connect', url: 'ws://127.0.0.1:5800/telemetry'});
+    const refuse = async () => {
+      const retry = captureTimeout(() => sockets.at(-1)!.onclose!());
+      await new Promise(resolve => setImmediate(resolve));
+      advance(40);
+      return retry;
+    };
+    const retry = await refuse();
+    assert.equal(playback!.status, viewerLimitStatus(2, 2));
+    retry();
+    advance(40);
+    assert.equal(playback!.status, viewerLimitStatus(2, 2));
+    // A free slot means the limit is not why this attempt failed.
+    connected = 1;
+    await refuse();
+    assert.equal(playback!.status, NO_ANSWER_STATUS);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
 
 // An export from an older telemetry format is refused by name, not decoded

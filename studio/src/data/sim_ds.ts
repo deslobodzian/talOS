@@ -65,6 +65,8 @@ export interface SimDsStatusResponse {
   port_ready: boolean;
   last_sequence: number;
   last_sent_age_ms: number|null;
+  // The bridge holds an E-stop, whichever page pressed it.
+  estop_latched: boolean;
 }
 
 export interface SimCapabilitiesSummary {
@@ -368,7 +370,8 @@ export function parseSimDsStatus(raw: unknown): SimDsStatusResponse|null {
     sim_ds_enabled: raw.sim_ds_enabled,
     port_ready: raw.port_ready,
     last_sequence: raw.last_sequence,
-    last_sent_age_ms: age
+    last_sent_age_ms: age,
+    estop_latched: raw.estop_latched === true
   };
 }
 

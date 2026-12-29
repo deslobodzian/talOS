@@ -16,7 +16,7 @@ import {deriveSourceState} from '../src/data/hooks';
 import {parseChannels} from '../src/data/review';
 import {TelemetryStore} from '../src/data/store';
 import {createStaticStudio, StudioProvider} from '../src/data/studio';
-import {NO_ANSWER_STATUS, type PlaybackState} from '../src/data/types';
+import {NO_ANSWER_STATUS, viewerLimitStatus, type PlaybackState} from '../src/data/types';
 import {ChannelKind} from '../src/generated/talos/telemetry/channel-kind';
 import {subsystemsPanel} from '../src/panels/subsystems';
 import {normalizeBridgeUrl} from '../src/shell/bridgeUrl';
@@ -63,6 +63,10 @@ test('a bridge that never answers says so and leaves the address correctable', (
   const unanswered = render(NO_ANSWER_STATUS, URL_A);
   assert.match(unanswered, /No answer from <code>ws:\/\/10\.0\.0\.5:5800/);
   assert.doesNotMatch(submit(unanswered), /disabled/);
+  const full = render(viewerLimitStatus(2, 2), URL_A);
+  assert.match(full, /Viewer limit reached: 2 of 2 connected/);
+  assert.doesNotMatch(full, /No answer/);
+  assert.doesNotMatch(submit(full), /disabled/);
   // Editing the address never renames what is being tried.
   const edited = render('Connecting', '10.0.0.6');
   assert.match(edited, /Connecting to <code>ws:\/\/10\.0\.0\.5:5800/);

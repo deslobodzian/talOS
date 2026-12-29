@@ -385,6 +385,11 @@ bool GraphFeed::PumpImpl(const SystemGraphDocument& document,
                          std::int64_t now_ns, std::size_t max_bytes,
                          void* afford_ctx, AffordFn afford, void* send_ctx,
                          SendFn send) {
+  // What was started is finished first, even if the structure has changed
+  // since: the client then holds a graph, and the newer one follows it.
+  if (transfer_) {
+    return PumpParts(now_ns, max_bytes, afford_ctx, afford, send_ctx, send);
+  }
   if (document.json.empty()) return false;
   std::string update;
   std::string_view message;
@@ -405,7 +410,13 @@ bool GraphFeed::PumpImpl(const SystemGraphDocument& document,
   } else {
     return false;
   }
-  if (message.size() > max_bytes) return false;
+  if (message.size() > max_bytes) {
+    if (!whole) return false;
+    transfer_ = Transfer{.json = document.json,
+                         .structure = document.structure,
+                         .values = document.values};
+    return PumpParts(now_ns, max_bytes, afford_ctx, afford, send_ctx, send);
+  }
   if (afford(afford_ctx, message.size())) {
     if (!send(send_ctx, message)) {
       // Whatever the client holds now is unknown: start it over.
@@ -422,7 +433,61 @@ bool GraphFeed::PumpImpl(const SystemGraphDocument& document,
   return true;
 }
 
+// Sends the next part, or returns true when the budget holds it back.
+bool GraphFeed::PumpParts(std::int64_t now_ns, std::size_t max_bytes,
+                          void* afford_ctx, AffordFn afford, void* send_ctx,
+                          SendFn send) {
+  Transfer& transfer = *transfer_;
+  std::size_t end =
+      std::min(transfer.sent_bytes + kPartBytes, transfer.json.size());
+  // Never split a UTF-8 character: each part is a text message of its own.
+  while (end < transfer.json.size() && end > transfer.sent_bytes + 1 &&
+         (static_cast<unsigned char>(transfer.json[end]) & 0xC0u) == 0x80u) {
+    --end;
+  }
+  const bool last = end == transfer.json.size();
+  std::string part = "{\"kind\":\"talos.system_graph.part\",\"structure\":\"";
+  part += transfer.structure;
+  part += "\",\"offset\":";
+  part += std::to_string(transfer.sent_bytes);
+  part += ",\"last\":";
+  part += last ? "true" : "false";
+  part += ",\"text\":";
+  AppendEscaped(part, std::string_view{transfer.json}.substr(
+                          transfer.sent_bytes, end - transfer.sent_bytes));
+  part += '}';
+  if (part.size() > max_bytes) {
+    transfer_.reset();
+    return false;
+  }
+  transfer.waiting = !afford(afford_ctx, part.size());
+  if (transfer.waiting) {
+    Notice(now_ns, afford_ctx, afford, send_ctx, send);
+    return true;
+  }
+  if (!send(send_ctx, part)) {
+    transfer_.reset();
+    structure_.clear();
+    return false;
+  }
+  transfer.sent_bytes = end;
+  sent_ns_ = now_ns;
+  if (last) {
+    structure_ = std::move(transfer.structure);
+    values_ = std::move(transfer.values);
+    updated_ns_ = whole_ns_ = now_ns;
+    transfer_.reset();
+  }
+  return false;
+}
+
 std::int64_t GraphFeed::NextDueNs(const SystemGraphDocument& document) const {
+  if (transfer_) {
+    // The next part is due at once, or when the budget refills, which the
+    // caller tracks.
+    if (!transfer_->waiting) return sent_ns_;
+    return structure_.empty() ? kNeverNs : sent_ns_ + kNoticeNs;
+  }
   if (document.json.empty() || structure_.empty()) return kNeverNs;
   const bool whole = structure_ != document.structure;
   if (!whole && values_ == document.values) return kNeverNs;

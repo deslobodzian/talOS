@@ -343,6 +343,9 @@ test('AutoPanelView renders sim staging, enabled lockout, real-robot read-only, 
   assert.match(mismatchHtml, /alert_warning_start_pose_mismatch/);
   assert.match(mismatchHtml, /MISMATCH ALERT/);
   assert.match(mismatchHtml, /1\.25 m/);
+  // Never "ready" beside the alert that says it is not.
+  assert.match(mismatchHtml, /NOT READY — OFF START MARK/);
+  assert.doesNotMatch(mismatchHtml, />READY — DISABLED/);
 
   // The start-pose check belongs only before a run (hidden during held runs).
   assert.match(simHtml, /Start-Pose Check/);

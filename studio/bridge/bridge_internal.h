@@ -181,7 +181,6 @@ struct Bridge {
   std::optional<talos::introspect::RegistryReader> registry;
   RegistrySyncState registry_sync;
   SystemGraphDocument system_graph;
-  bool system_json_oversized = false;
   std::int64_t started_wall_ns = talos::introspect::wall_now_ns();
 
   Bridge() = default;

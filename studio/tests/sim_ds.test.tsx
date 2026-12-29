@@ -349,6 +349,12 @@ test('buildSimDsPayload enforces fail-closed enable, E-Stop, release, and saniti
     last_sequence: 3, last_sent_age_ms: 12.5
   }));
   assert.equal(parseSimDsStatus({simulation: true}), null);
+  // The bridge's latch reaches a page that did not press the E-stop itself.
+  for (const latched of [true, false])
+    assert.equal(parseSimDsStatus({
+      simulation: true, sim_ds_enabled: true, port_ready: true,
+      last_sequence: 3, last_sent_age_ms: null, estop_latched: latched
+    })?.estop_latched, latched);
   assert.deepEqual(
       parseSimCapabilities({simulation: true, sim_ds_enabled: true, field_glb: '/field.glb'}),
       {simulation: true, sim_ds_enabled: true, field_glb: '/field.glb'});

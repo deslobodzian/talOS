@@ -664,6 +664,15 @@ TEST(FieldGlbTest, ValidatesMagicFollowsSymlinksAndEnforcesSizeBounds) {
   EXPECT_TRUE(on_doc["sim_ds_enabled"].get<bool>());
   EXPECT_EQ(on_doc["field_glb"].get<std::string>(), "/field.glb");
   EXPECT_EQ(on_doc["robot_glb"].get<std::string>(), "/robot.glb");
+  EXPECT_FALSE(on_doc.contains("viewers"));
+
+  // A page refused at the viewer limit reads the count here (REQ-OPS-23).
+  const json viewers_doc = json::parse(EnrichCapabilitiesJson(
+      "{}", /*simulation=*/true, /*sim_ds_enabled=*/true,
+      /*field_glb_available=*/false, /*robot_glb_available=*/false,
+      ViewerCount{.connected = 2, .limit = 3}));
+  EXPECT_EQ(viewers_doc["viewers"]["connected"], 2);
+  EXPECT_EQ(viewers_doc["viewers"]["limit"], 3);
 
   const std::string enriched_robot_only = EnrichCapabilitiesJson(
       R"({"writes_enabled":false})", /*simulation=*/true,

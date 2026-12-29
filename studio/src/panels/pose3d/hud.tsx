@@ -16,6 +16,7 @@ import {
 import {useStudio, type Studio} from '../../data/studio';
 import type {ChannelInfo, StudioActions} from '../../data/types';
 import {readEgoPose3d, readWorldState} from '../../data/world_state';
+import {usePopover} from '../../ui/usePopover';
 import {
   countActiveMechanisms,
   formatMechanismTooltip,
@@ -29,7 +30,6 @@ import {
   readChassisFromStudio
 } from './scene_controller';
 import {ROBOT_VIEW_GRID_CELL_M} from './scene_geometry';
-import {usePopover} from './toolbar';
 
 const HUD_UPDATE_INTERVAL_MS = 50;
 const RAD_TO_DEG = 180 / Math.PI;

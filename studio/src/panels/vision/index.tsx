@@ -171,7 +171,9 @@ function Cell({value, children}: {value: unknown; children: ReactNode}) {
 }
 
 function HealthBadge(
-    {freshness, healthy}: {freshness: StreamFreshness; healthy: boolean|null}) {
+    {freshness, healthy, silent = false}:
+        {freshness: StreamFreshness; healthy: boolean|null; silent?: boolean}) {
+  if (silent) return <Badge tone="unhealthy">NO DATA</Badge>;
   if (freshness.state === 'waiting') {
     return <Badge>WAITING</Badge>;
   }
@@ -533,6 +535,9 @@ function VisionPanel() {
       () => cameras.some(c => c.statusScope === 'camera'),
       [cameras]);
   const columnCount = showPerCamStatusCols ? 10 : 8;
+  // A camera that never reported while others do is a fault, not a wait.
+  const someReport = rows.some(r => r.freshness.state === 'current');
+  const silent = rows.filter(r => someReport && r.freshness.state === 'waiting');
 
   return <div className="vision">
     {nodeSummaries.map(node =>
@@ -605,13 +610,19 @@ function VisionPanel() {
                                              onToggle={() => setOpen(
                                                  open === row.id ? null :
                                                                    row.id)}
-                                             health={<HealthBadge freshness={row.freshness} healthy={row.healthy}/>}
+                                             health={<HealthBadge freshness={row.freshness} healthy={row.healthy}
+                                                                   silent={silent.includes(row)}/>}
                                              std={stdOf(row)}
                                              showPerCamStatusCols={showPerCamStatusCols}
                                              columnCount={columnCount}
                                              spark={open === row.id ? openSpark : null}/>)}
                </tbody>
              </table>
+             {silent.length > 0 &&
+               <p className="vision-node-alerts text-warn" role="status">
+                 {silent.map(r => r.name).join(', ')} {silent.length === 1 ? 'has' : 'have'} sent
+                 nothing since Studio connected. The vision server's own page shows why.
+               </p>}
            </div> :
            <EmptyState>
              No cameras discovered. Connect to a robot that publishes pose

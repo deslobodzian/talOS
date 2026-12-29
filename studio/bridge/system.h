@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -181,8 +182,17 @@ std::string SystemGraphJson(const SystemGraphInput& input);
 // the next one carries the latest values. While the client's graph is behind
 // and it has heard nothing for kNoticeNs, a small notice tells it its graph
 // is deferred, not lost, so it does not mark it stale.
+//
+// A whole document larger than one send may be goes as consecutive
+// `talos.system_graph.part` messages, each a slice of the same refresh's
+// document, which the client joins: a robot with many nodes must not lose
+// its node list for being large. One part goes per Pump, so the client's
+// telemetry takes its turn between parts.
 class GraphFeed {
  public:
+  // Document bytes per part. Escaped into JSON a part is at most about twice
+  // this, so it fits the client's burst and leaves telemetry room beside it.
+  static constexpr std::size_t kPartBytes = 16'000;
   static constexpr std::int64_t kUpdateNs = 500'000'000;
   static constexpr std::int64_t kResendNs = 2'000'000'000;
   // Past the update interval, so an update only briefly held (the usual case
@@ -193,8 +203,9 @@ class GraphFeed {
 
   // `afford(bytes)` says whether a message of that many payload bytes may be
   // sent now; `send(text)` sends one and returns false if it was not sent.
-  // A message over `max_bytes` can never be afforded: it is not sent, the
-  // client gets no notice, and its graph goes stale, which is the truth.
+  // A whole document over `max_bytes` goes in parts. Any other message over
+  // it can never be afforded: it is not sent, the client gets no notice, and
+  // its graph goes stale, which is the truth.
   // Returns true while a message waits for budget, so the caller holds the
   // client's lower-priority traffic and the budget refills for this one.
   template <class Afford, class Send>
@@ -230,9 +241,21 @@ class GraphFeed {
   bool PumpImpl(const SystemGraphDocument& document, std::int64_t now_ns,
                 std::size_t max_bytes, void* afford_ctx, AffordFn afford,
                 void* send_ctx, SendFn send);
+  bool PumpParts(std::int64_t now_ns, std::size_t max_bytes, void* afford_ctx,
+                 AffordFn afford, void* send_ctx, SendFn send);
   void Notice(std::int64_t now_ns, void* afford_ctx, AffordFn afford,
               void* send_ctx, SendFn send);
 
+  // A whole document being sent in parts: a copy, since the bridge rebuilds
+  // its own each refresh and every part must come from the same one.
+  struct Transfer {
+    std::string json;
+    std::string structure;
+    std::string values;
+    std::size_t sent_bytes{0};
+    bool waiting{false};  // the budget held the next part back
+  };
+  std::optional<Transfer> transfer_;
   std::string structure_;  // empty until the client holds a document
   std::string values_;
   std::int64_t updated_ns_{0};

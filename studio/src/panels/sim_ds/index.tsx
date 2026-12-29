@@ -307,6 +307,8 @@ function SimDsPanel() {
   const [simDsEnabled, setSimDsEnabled] = useState(false);
   const [portReady, setPortReady] = useState(false);
   const [lastSequence, setLastSequence] = useState(0);
+  // The bridge's E-stop, so a reloaded page or another device can clear it.
+  const [estopLatched, setEstopLatched] = useState(false);
   const [error, setError] = useState('');
 
   const [control, setControl] = useState<ControlState>({
@@ -437,6 +439,8 @@ function SimDsPanel() {
       setOffline(false);
       setPortReady(true);
       setLastSequence(result.sequence);
+      if (payload.estop) setEstopLatched(true);
+      else if (payload.clear_estop) setEstopLatched(false);
       setError('');
     } else if (result.portNotReady) {
       setOffline(false);
@@ -479,6 +483,7 @@ function SimDsPanel() {
       setSimDsEnabled(false);
       setPortReady(false);
       setLastSequence(0);
+      setEstopLatched(false);
       setError('');
       resetKeyboardInput();
       flushQueueRef.current?.reset();
@@ -506,6 +511,7 @@ function SimDsPanel() {
             setSimDsEnabled(status.sim_ds_enabled);
             setPortReady(status.port_ready);
             setLastSequence(status.last_sequence);
+            setEstopLatched(status.estop_latched);
           }
           if (initial) setError('');
           return;
@@ -781,7 +787,7 @@ function SimDsPanel() {
         controlling={control.controlling}
         mode={control.mode}
         enabled={control.enabled}
-        estop={control.estop}
+        estop={control.estop || estopLatched}
         alliance={control.alliance}
         station={control.station}
         keyboardEnabled={control.keyboardEnabled}

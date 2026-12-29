@@ -279,6 +279,8 @@ export class SystemGraphStream {
   // The last whole graph was of another version: what its updates and
   // notices are refused as, until a graph of this page's version arrives.
   private mismatch: GraphVersionMismatch|null = null;
+  // A whole graph too large for one message, as far as its parts have come.
+  private joining: {structure: string; text: string; bytes: number}|null = null;
   // performance.now() when the bridge last spoke about the graph: a graph,
   // an update or a deferral notice. Null while it speaks another version.
   arrival: number|null = null;
@@ -293,6 +295,11 @@ export class SystemGraphStream {
       if (text.length > MAX_SYSTEM_BYTES) fail('document too large');
       return record(JSON.parse(text), 'document');
     });
+    if (root.kind === 'talos.system_graph.part') {
+      const joined = parsing('system graph', () => this.join(root));
+      this.arrival = now;
+      return joined === null ? null : this.ingest(joined, now);
+    }
     if (root.kind === 'talos.system_graph') {
       const version = parsing('system graph', () => num(root, 'version'));
       if (version !== SYSTEM_GRAPH_VERSION) {
@@ -338,8 +345,27 @@ export class SystemGraphStream {
     return result.graph;
   }
 
+  // Adds one part; the whole document once its last part is in. Parts come in
+  // order on one socket, so one that does not follow the last is refused.
+  private join(part: Record<string, unknown>): string|null {
+    const structure = str(part, 'structure');
+    const text = part.text;
+    if (typeof text !== 'string') return fail('part without text');
+    const held = part.offset === 0 ? {structure, text: '', bytes: 0} : this.joining;
+    this.joining = null;
+    if (!held || held.structure !== structure || held.bytes !== part.offset)
+      return fail('part out of order');
+    held.text += text;
+    held.bytes += new TextEncoder().encode(text).byteLength;
+    if (held.bytes > MAX_SYSTEM_BYTES) return fail('document too large');
+    if (bool(part, 'last')) return held.text;
+    this.joining = held;
+    return null;
+  }
+
   reset() {
     this.document = null;
+    this.joining = null;
     this.mismatch = null;
     this.arrival = null;
   }

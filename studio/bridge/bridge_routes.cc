@@ -384,9 +384,10 @@ void RegisterRoutes(uWS::App& app, Bridge& bridge,
     const bool sim_ds_enabled = bridge.simulation && bridge.sim_ds.configured();
     const bool field_glb_available = bridge.assets.FieldGlbAvailable();
     const bool robot_glb_available = bridge.assets.RobotGlbAvailable();
-    const std::string enriched =
-        EnrichCapabilitiesJson(reply.body, bridge.simulation, sim_ds_enabled,
-                               field_glb_available, robot_glb_available);
+    const std::string enriched = EnrichCapabilitiesJson(
+        reply.body, bridge.simulation, sim_ds_enabled, field_glb_available,
+        robot_glb_available,
+        ViewerCount{bridge.clients.clients().size(), bridge.max_clients});
     SendApiJson(res, reply.status, enriched,
                 AllowedCorsOriginForHeaders(headers));
   });

@@ -17,7 +17,7 @@
 // no outline, only the metric grid and the origin's axes, and its whole view
 // fits the poses and trails shown.
 
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {useEffect, useId, useMemo, useRef, useState} from 'react';
 import type {ChangeEvent, PointerEvent as RPointerEvent} from 'react';
 
 import {simTruthPose} from '../../core';
@@ -45,12 +45,14 @@ import {
   usePlayback,
   useRecorded,
   useRobotStatus,
+  useSimScene,
   useSnapshot,
   useSource,
   useSourceVersion
 } from '../../data/hooks';
 import {number} from '../../ui/formatters';
 import {FreshnessNotice} from '../../ui/FreshnessNotice';
+import {usePopover} from '../../ui/usePopover';
 import type {PanelDefinition, PanelProps} from '../types';
 import {
   PX_PER_M,
@@ -67,9 +69,11 @@ import {
   type Viewport
 } from './geometry';
 import {placeStopLabels, routeStops} from './route_stops';
+import {fieldShapes} from './shapes';
 import './field.css';
 
 export type FieldLayers = {
+  field: boolean;
   trail: boolean;
   truth: boolean;
   cameras: boolean;
@@ -83,10 +87,19 @@ export type FieldConfig = {
 };
 
 const defaultConfig: FieldConfig = {
-  layers: {trail: true, truth: true, cameras: true, velocity: true, autoPath: true},
+  layers: {field: true, trail: true, truth: true, cameras: true, velocity: true, autoPath: true},
   trailSeconds: 5,
   follow: false
 };
+
+const LAYERS: readonly (readonly [keyof FieldLayers, string])[] = [
+  ['field', 'Field structures'],
+  ['autoPath', 'Auto path'],
+  ['trail', 'Trail'],
+  ['truth', 'Sim truth'],
+  ['cameras', 'Cameras'],
+  ['velocity', 'Velocity']
+];
 
 const asBool = (v: unknown, d: boolean) => (typeof v === 'boolean' ? v : d);
 const asNumber = (v: unknown, d: number) =>
@@ -102,6 +115,7 @@ function parseConfig(raw: unknown): FieldConfig {
       {};
   return {
     layers: {
+      field: asBool(layersRaw.field, defaultConfig.layers.field),
       trail: asBool(layersRaw.trail, defaultConfig.layers.trail),
       truth: asBool(layersRaw.truth, defaultConfig.layers.truth),
       cameras: asBool(layersRaw.cameras, defaultConfig.layers.cameras),
@@ -245,6 +259,10 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const {manifest} = useManifest();
   const {snapshot: autoOverlay} = useAutoOverlay(recorded ? null : bridgeHttpUrl);
   const field = manifest?.field ?? null;
+  const {scene} = useSimScene();
+  const shapes = useMemo(() => fieldShapes(scene?.field), [scene]);
+  const menuId = useId();
+  const menu = usePopover();
   const fieldSize = fieldPx(field);
   // In LIVE_STREAMING, store.cursor (reflected by snapshot.timestamp_ns)
   // advances at telemetry rate ahead of the 30 Hz playback.cursor_ns.
@@ -572,30 +590,31 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const viewBoxStr = `${viewBox.x} ${viewBox.y} ${viewBox.width} ${viewBox.height}`;
 
   return <>
-    <div className="field-controls">
-      {(['trail', 'truth', 'cameras', 'velocity'] as const).map(key => (
-        <label key={key}>
-          <input type="checkbox" checked={config.layers[key]}
-                 onChange={setLayer(key)}/>
-          {key[0].toUpperCase() + key.slice(1)}
-        </label>
-      ))}
-      <label>
-        <input type="checkbox" checked={config.layers.autoPath}
-               onChange={setLayer('autoPath')}/>
-        Auto path
-      </label>
+    <div className="field-controls" ref={menu.rootRef} onKeyDown={menu.onKeyDown}>
+      <button ref={menu.buttonRef} type="button" aria-expanded={menu.open}
+              aria-controls={menuId} onClick={menu.toggle}>
+        Show…
+      </button>
       <label>
         <input type="checkbox" checked={config.follow} onChange={setFollow}/>
-        Follow
-      </label>
-      <label className="field-trail-seconds">
-        Trail
-        <input type="number" min="0.5" max="3600" step="0.5" value={config.trailSeconds}
-               onChange={setTrailSeconds}/>
-        s
+        Follow robot
       </label>
       <button type="button" onClick={() => setManualView(null)}>Reset view</button>
+      <div id={menuId} className="field-menu" role="group" aria-label="Field layers"
+           hidden={!menu.open}>
+        {LAYERS.map(([key, label]) => (
+          <label key={key}>
+            <input type="checkbox" checked={config.layers[key]} onChange={setLayer(key)}/>
+            {label}
+          </label>
+        ))}
+        <label className="field-trail-seconds">
+          Trail length
+          <input type="number" min="0.5" max="3600" step="0.5" value={config.trailSeconds}
+                 onChange={setTrailSeconds}/>
+          s
+        </label>
+      </div>
     </div>
     <div className="legend field-legend">
       {chassis && <span><i style={{background: colors.estimate}}/>Estimate</span>}
@@ -658,6 +677,13 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       </> :
        <rect className="field-grid" x={viewBox.x} y={viewBox.y}
              width={viewBox.width} height={viewBox.height} fill="url(#grid)"/>}
+      {config.layers.field && shapes.length > 0 &&
+       <g className="field-structures" aria-hidden="true">
+         {shapes.map(shape => (
+           <polygon key={shape.name} points={shape.points.map(point).join(' ')}
+                    fill={shape.fill} stroke={shape.stroke}/>
+         ))}
+       </g>}
       {config.layers.autoPath && hasAutoOverlay && autoRoutine && (
         <g className="field-auto-overlay" aria-label={`Planned trajectory for ${autoRoutine.name}`}>
           {autoTrajectory.length > 1 && (

@@ -107,6 +107,8 @@ export function StatusStrip() {
         sourceState.kind === 'error' ? `${playback.status} · Reconnect to restart` :
         sourceState.isUnanswered ?
             'No answer from the bridge yet — retrying' :
+        sourceState.isViewerLimit ?
+            `${playback.status}. Close Studio in another window or device — retrying` :
         sourceState.kind === 'connecting' ? 'Connecting — waiting for telemetry' :
         sourceState.kind === 'live' ? 'Connected — waiting for first telemetry frame' :
         sourceState.kind === 'demo' ? 'Starting simulated demo — waiting for data' :

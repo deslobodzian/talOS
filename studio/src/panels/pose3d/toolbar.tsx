@@ -2,9 +2,10 @@
 // for everything set once and left alone (layers, 3D models). They float over
 // a corner of the canvas so the scene keeps the panel's full height.
 
-import {memo, useCallback, useEffect, useId, useRef, useState} from 'react';
+import {memo, useId} from 'react';
 import type * as THREE from 'three';
 
+import {usePopover} from '../../ui/usePopover';
 import type {Pose3dConfig, Pose3dLayers} from './scene_controller';
 import type {CameraPreset, RobotCameraPreset, ViewportView} from './scene_geometry';
 import type {GlbModelOrigin} from './use_glb_model';
@@ -45,32 +46,6 @@ const LAYERS: readonly {key: keyof Pose3dLayers; label: string; inRobotView: boo
   {key: 'wheels', label: 'Wheels', inRobotView: false},
   {key: 'mechanisms', label: 'Mechanisms', inRobotView: true}
 ];
-
-// Open/close state for a button and its popover: a click outside or Escape
-// closes it, and Escape returns focus to the button.
-export function usePopover() {
-  const [open, setOpen] = useState(false);
-  const rootRef = useRef<HTMLDivElement|null>(null);
-  const buttonRef = useRef<HTMLButtonElement|null>(null);
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (e.target instanceof Node && rootRef.current?.contains(e.target)) return;
-      setOpen(false);
-    };
-    // Capture: OrbitControls and the Sim DS both stop events on the way up.
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return () => window.removeEventListener('pointerdown', onPointerDown, true);
-  }, [open]);
-  const onKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (e.key !== 'Escape' || !open) return;
-    e.stopPropagation();
-    setOpen(false);
-    buttonRef.current?.focus();
-  }, [open]);
-  const toggle = useCallback(() => setOpen(v => !v), []);
-  return {open, toggle, rootRef, buttonRef, onKeyDown};
-}
 
 function Segmented<T extends string>({label, options, value, onSelect}: {
   label: string;

@@ -29,6 +29,10 @@ export type StreamStats = {skipped: number; late: number; invalid: number};
 // PlaybackState.status while connection attempts get no answer. A browser cannot
 // tell a refused connection from one the bridge rejected.
 export const NO_ANSWER_STATUS = 'No answer · retrying';
+// The bridge answers but holds all the viewers it allows.
+export const VIEWER_LIMIT_PREFIX = 'Viewer limit reached';
+export const viewerLimitStatus = (connected: number, limit: number) =>
+    `${VIEWER_LIMIT_PREFIX}: ${connected} of ${limit} connected`;
 
 export type Connection = 'idle'|'connecting'|'live'|'demo'|'replay'|'error';
 

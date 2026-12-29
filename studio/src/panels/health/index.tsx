@@ -377,7 +377,7 @@ function LiveHealthPanel() {
         if (topic.dropped !== '0')
           out.push({
             severity: 'warn',
-            text: `${topic.name} lost ${integer(topic.dropped)} messages`,
+            text: `${topic.name} lost ${integer(topic.dropped)} ${topic.dropped === '1' ? 'message' : 'messages'}`,
             panel: 'timing'
           });
         if (state === 'unread' && !linted.has(topic.name))

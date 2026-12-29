@@ -327,7 +327,8 @@ bool FieldGlbAvailable(const std::filesystem::path& path,
 std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
                                    bool simulation, bool sim_ds_enabled,
                                    bool field_glb_available,
-                                   bool robot_glb_available) {
+                                   bool robot_glb_available,
+                                   std::optional<ViewerCount> viewers) {
   json doc = json::parse(base_capabilities_json, nullptr, false);
   if (doc.is_discarded() || !doc.is_object()) {
     doc = json::object();
@@ -336,6 +337,10 @@ std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
   doc["sim_ds_enabled"] = json(sim_ds_enabled);
   doc["field_glb"] = field_glb_available ? json("/field.glb") : json(nullptr);
   doc["robot_glb"] = robot_glb_available ? json("/robot.glb") : json(nullptr);
+  if (viewers) {
+    doc["viewers"] =
+        json{{"connected", viewers->connected}, {"limit", viewers->limit}};
+  }
   return doc.dump();
 }
 
@@ -490,6 +495,7 @@ ApiResponse SimDsClient::HandleGetSimDs(std::int64_t now_ns) const {
   doc["port_ready"] = json(port_ready);
   doc["reset_pose_available"] = json(simulation_ && port_ready);
   doc["last_sequence"] = json(last_sequence_);
+  doc["estop_latched"] = json(estop_latched_);
   if (has_sent_ && now_ns >= last_sent_ns_) {
     const double age_ms =
         static_cast<double>(now_ns - last_sent_ns_) / kNsPerMs;

@@ -237,7 +237,7 @@ function SubsystemTile({subsystem, channels, labels}: {
 }) {
   const enabledName = subsystem.stateChannels.find(c => c.endsWith('/enabled'));
   const enabled = enabledName === undefined ? null : asBool(channels[enabledName]);
-  const selected = subsystem.selection?.selected ?? 'none';
+  const selected = subsystem.selection?.selected ?? null;
   const enumBadge = useMemo(() => {
     for (const name of subsystem.stateChannels) {
       const badge = badgeFor(channels[name], labels[name]);
@@ -249,11 +249,12 @@ function SubsystemTile({subsystem, channels, labels}: {
 
   return <div className="subsystem-tile">
     <b className="tile-name">{subsystem.name}</b>
-    <span className={'tile-enabled' + (enabled === true ? ' on' :
-                 enabled === false ? ' off' : '')}>
-      {enabledName ? <ChannelReading channel={enabledName}>{enabled === null ? '—' : enabled ? 'enabled' : 'disabled'}</ChannelReading> : '—'}
-    </span>
-    <span className="tile-source">← {selected}</span>
+    {enabledName && <span className={'tile-enabled' + (enabled === true ? ' on' :
+                                  enabled === false ? ' off' : '')}>
+      <ChannelReading channel={enabledName}>{enabled === null ? '—' : enabled ? 'enabled' : 'disabled'}</ChannelReading>
+    </span>}
+    {/* "none" says nothing commands it, which only matters if something could. */}
+    {(selected || enabledName) && <span className="tile-source">← {selected ?? 'none'}</span>}
     {enumBadge && <span className="tile-enum">{enumBadge.leaf}: {enumBadge.label}</span>}
   </div>;
 }

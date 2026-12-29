@@ -261,7 +261,8 @@ TEST(ClientRotation, ADisconnectDoesNotSkipTheClientOwedTheTurn) {
 // graph message (60,000 B, and at the exact kBurstBytes boundary) is reserved
 // the shared bucket after kSharedReserveDelayNs and sends strictly within
 // kSharedReserveDelayNs + G / R_shared, driven purely by WakeSchedule; a
-// message one byte past kBurstBytes is never reserved and never stalls others.
+// graph one byte past kBurstBytes goes in parts, never whole, and stalls
+// neither the client's own telemetry nor others.
 TEST(SharedReservation, LargeMessageSendsWithinBoundUnderSixtyFourClientFlood) {
   constexpr std::size_t kClients = 64;
   constexpr double kSharedRateBytesPerS = 112000;  // default programmer share
@@ -420,8 +421,8 @@ TEST(SharedReservation, LargeMessageSendsWithinBoundUnderSixtyFourClientFlood) {
       EXPECT_LE(peers[0].large_sent_ns - kStartNs, bound_ns);
     } else {
       EXPECT_EQ(peers[0].large_sent_ns, -1);
-      // Oversized graph was never reserved and never blocked client 0's own
-      // telemetry or any peer.
+      // The oversized graph's parts never blocked client 0's own telemetry or
+      // any peer.
       EXPECT_GT(peers[0].binary_sends, 0u);
       EXPECT_LE(static_cast<double>(reservation.reserved_bytes()),
                 EgressBudget::kBurstBytes);

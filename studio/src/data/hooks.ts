@@ -30,7 +30,7 @@ import type {
   StudioActions,
   SystemState
 } from './types';
-import {NO_ANSWER_STATUS} from './types';
+import {NO_ANSWER_STATUS, VIEWER_LIMIT_PREFIX} from './types';
 
 export function useSource(): DataSource {
   const studio = useStudio();
@@ -71,6 +71,7 @@ export type SourceState = {
   isError: boolean;         // playback.connection === 'error'
   isPlaying: boolean;       // hasData && (isLiveActive || playback.mode === 'REPLAY_PLAYING' || (kind === 'demo' && playback.mode === 'LIVE_STREAMING'))
   isUnanswered: boolean;    // kind === 'connecting' and attempts are getting no answer
+  isViewerLimit: boolean;   // kind === 'connecting' and the bridge has no viewer slot free
   canPlayPause: boolean;    // hasData
   canStep: boolean;         // hasData
   canSeek: boolean;         // hasData
@@ -174,6 +175,7 @@ export function deriveSourceState(
     isError,
     isPlaying,
     isUnanswered: kind === 'connecting' && playback.status === NO_ANSWER_STATUS,
+    isViewerLimit: kind === 'connecting' && playback.status.startsWith(VIEWER_LIMIT_PREFIX),
     canPlayPause: hasData,
     canStep: hasData,
     canSeek: hasData,

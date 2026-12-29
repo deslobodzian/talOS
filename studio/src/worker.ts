@@ -18,7 +18,7 @@ import {
 import {AlertTracker} from './data/alerts';
 import {decodeColumnarLog} from './data/columnar';
 import {graphStale} from './data/freshness';
-import {fetchSimSceneFromUrl, isAbortError, PayloadTooLargeError, readBoundedText} from './data/http';
+import {bridgeHttpUrl, fetchSimSceneFromUrl, isAbortError, PayloadTooLargeError, readBoundedText} from './data/http';
 import {LiveSessionIngest} from './data/live_ingest';
 import {MAX_MANIFEST_BYTES, manifestUrl, parseManifest, type SessionManifest} from './data/manifest';
 import {isPiecesMessage, PiecesDecoder, PiecesHistory, type PiecesSnapshot} from './data/pieces';
@@ -29,7 +29,7 @@ import {
   type SimSceneState
 } from './data/sim_scene';
 import {STORE_CAPACITY} from './data/store';
-import {NO_ANSWER_STATUS, type Connection, type PlaybackState} from './data/types';
+import {NO_ANSWER_STATUS, viewerLimitStatus, type Connection, type PlaybackState} from './data/types';
 import {WorkerUpdateStream} from './data/worker-stream';
 import {demoDeclaredGraph, demoPacket, demoSystemGraph} from './demo';
 
@@ -169,6 +169,7 @@ function syncPieces() {
   updates.push(
       {type: 'pieces', pieces: time === null ? null : piecesHistory.at(time)});
 }
+const MAX_CAPABILITIES_BYTES = 64 * 1024;
 let wsClient: ReconnectingWsClient|null = null, demo = false, sequence = 0n,
             status = 'Disconnected';
 let nextDemo = 0, lastTick = performance.now();
@@ -416,6 +417,24 @@ function ingest(bytes: Uint8Array, now: number) {
   }
   live.ingestTelemetry(bytes, now);
 }
+// A browser is not told why its WebSocket was refused, so ask over HTTP
+// whether the bridge is up and full. Null: not known to be.
+async function fetchViewerLimit(url: string): Promise<string|null> {
+  const target = bridgeHttpUrl(url, '/api/capabilities');
+  if (!target) return null;
+  try {
+    const response = await fetch(target, {cache: 'no-store'});
+    if (!response.ok) return null;
+    const body: unknown = JSON.parse(await readBoundedText(
+        response, MAX_CAPABILITIES_BYTES, 'capabilities'));
+    const viewers = (body as {viewers?: {connected?: unknown; limit?: unknown}}|null)?.viewers;
+    if (typeof viewers?.connected !== 'number' || typeof viewers.limit !== 'number' ||
+        viewers.connected < viewers.limit) return null;
+    return viewerLimitStatus(viewers.connected, viewers.limit);
+  } catch {
+    return null;
+  }
+}
 function connect(url: string, gen: number) {
   let parsedUrl: URL;
   try {
@@ -426,6 +445,7 @@ function connect(url: string, gen: number) {
     return;
   }
   let opened = false, unanswered = false;
+  let refusal = NO_ANSWER_STATUS;  // why attempts are not opening
   const client = new ReconnectingWsClient({
     wsFactory: () => new WebSocket(parsedUrl) as unknown as WebSocketLike,
     initialBackoffMs: DEFAULT_RECONNECT_MS,
@@ -434,7 +454,7 @@ function connect(url: string, gen: number) {
     reconnectOnConstructError: false,
     onConnecting: () => {
       if (gen !== generation) return;
-      status = unanswered ? NO_ANSWER_STATUS : 'Connecting';
+      status = unanswered ? refusal : 'Connecting';
       connection = 'connecting';
       manifestBase = url;
       nextManifestPoll = performance.now();
@@ -480,8 +500,16 @@ function connect(url: string, gen: number) {
       if (gen !== generation) return;
       unanswered = !opened;
       opened = false;
-      status = unanswered ? NO_ANSWER_STATUS : 'Disconnected · retrying';
+      status = unanswered ? refusal : 'Disconnected · retrying';
       connection = 'connecting';
+      if (unanswered) {
+        const openGen = openGeneration;
+        void fetchViewerLimit(url).then(limit => {
+          if (gen !== generation || openGen !== openGeneration) return;
+          refusal = limit ?? NO_ANSWER_STATUS;
+          if (unanswered) status = refusal;
+        });
+      }
       // What the stream held, and a version mismatch, were about the bridge
       // on this socket; the next one starts over with a whole graph, as the
       // headless agent's close does (agent/server.ts). The last good graph

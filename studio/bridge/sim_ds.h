@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -58,12 +59,20 @@ FieldGlbResult ReadFieldGlb(const std::filesystem::path& path,
 bool FieldGlbAvailable(const std::filesystem::path& path,
                        std::uintmax_t max_bytes = kMaxFieldGlbBytes);
 
+// Programmer clients held and allowed. A browser cannot read why its
+// WebSocket was refused, so a page turned away at the limit reads it here.
+struct ViewerCount {
+  std::size_t connected{0};
+  std::size_t limit{0};
+};
+
 // Augments `DisabledWritesManager::HandleGetCapabilities` JSON with
 // `"simulation"`, `"sim_ds_enabled"`, `"field_glb"`, and `"robot_glb"`.
-std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
-                                   bool simulation, bool sim_ds_enabled,
-                                   bool field_glb_available,
-                                   bool robot_glb_available = false);
+std::string EnrichCapabilitiesJson(
+    std::string_view base_capabilities_json, bool simulation,
+    bool sim_ds_enabled, bool field_glb_available,
+    bool robot_glb_available = false,
+    std::optional<ViewerCount> viewers = std::nullopt);
 
 // Parses a non-zero TCP/UDP port (`1..65535`) from `text` (strict digits only).
 bool ParseNonZeroPort(std::string_view text, std::uint16_t& port_out) noexcept;
