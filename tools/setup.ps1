@@ -253,6 +253,29 @@ function Install-Bazel {
     return (Test-Path $dest)
 }
 
+# --- 5b. Short Bazel output_user_root (avoids Win32 LoadLibrary MAX_PATH) ---
+function Check-BazelRoot {
+    $rcPath = Join-Path $env:USERPROFILE ".bazelrc"
+    if (Test-Path $rcPath) {
+        $content = Get-Content -Path $rcPath -Raw -ErrorAction SilentlyContinue
+        if ($content -match '(?m)^\s*startup\s+--output_user_root=') {
+            return @{ Status = "ok"; Detail = "configured in $rcPath" }
+        }
+    }
+    return @{ Status = "missing"; Detail = "no short --output_user_root in $rcPath (required for rules_python DLL paths < 260 chars)" }
+}
+
+function Install-BazelRoot {
+    $rcPath = Join-Path $env:USERPROFILE ".bazelrc"
+    $line = "startup --output_user_root=C:/_b"
+    if (Test-Path $rcPath) {
+        Add-Content -Path $rcPath -Value "`r`n# Keep Bazel execroot/runfiles paths under Win32 LoadLibrary 260-char MAX_PATH`r`n$line"
+    } else {
+        Set-Content -Path $rcPath -Value "# Keep Bazel execroot/runfiles paths under Win32 LoadLibrary 260-char MAX_PATH`r`n$line"
+    }
+    return $true
+}
+
 # --- 6. VS 2022 Build Tools + LLVM clang-cl + BAZEL_LLVM ---------------------
 function Find-LlvmRoot {
     $arch = Get-HostArch
@@ -393,6 +416,7 @@ Invoke-Component "Long Paths"      ${function:Check-LongPaths}     ${function:In
 Invoke-Component "Git + BAZEL_SH"  ${function:Check-Git}           ${function:Install-Git}
 Invoke-Component "Python 3.11"     ${function:Check-Python}        ${function:Install-Python}
 Invoke-Component "Bazelisk"        ${function:Check-Bazel}         ${function:Install-Bazel}
+Invoke-Component "Bazel Root"      ${function:Check-BazelRoot}     ${function:Install-BazelRoot}
 Invoke-Component "VS + clang-cl"   ${function:Check-ClangCl}       ${function:Install-ClangCl}
 Invoke-Component "Node + pnpm"     ${function:Check-NodePnpm}      ${function:Install-NodePnpm}
 

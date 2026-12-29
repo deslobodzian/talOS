@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import os
 import shlex
 import subprocess
+import sys
 import unittest
 
 from python.runfiles import runfiles
@@ -33,28 +34,52 @@ TALOS_PIN_FIXTURE_RELPATH = os.path.join(
 )
 
 
+def _find_windows_runfiles_manifest() -> str | None:
+    """Locate Bazel's runfiles manifest on Windows even when --enable_runfiles
+    omits RUNFILES_MANIFEST_FILE from the test environment."""
+    candidates: list[str] = []
+    env_manifest = os.environ.get("RUNFILES_MANIFEST_FILE")
+    if env_manifest:
+        candidates.append(env_manifest)
+    rf_dir = os.environ.get("RUNFILES_DIR")
+    if rf_dir:
+        stripped = rf_dir.rstrip("/\\")
+        candidates.append(os.path.join(stripped, "MANIFEST"))
+        candidates.append(stripped + "_manifest")
+    if sys.argv and sys.argv[0]:
+        exe = sys.argv[0]
+        candidates.append(exe + ".runfiles_manifest")
+        candidates.append(os.path.join(exe + ".runfiles", "MANIFEST"))
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
 def rlocation(rel_path: str) -> str:
     """Resolve `rel_path` through Bazel runfiles, raising if missing.
 
     On Windows, Bazel may populate `RUNFILES_DIR` with file copies rather than
-    symlinks to the source checkout while `RUNFILES_MANIFEST_FILE` still maps
-    each runfile directly to its real source path. Prefer the manifest on
-    Windows so `os.path.realpath(rlocation(...))` resolves into the workspace
-    and `@talos` checkout just as symlinked runfiles do on POSIX.
+    symlinks to the source checkout while the runfiles manifest (`MANIFEST` or
+    `*.runfiles_manifest`) still maps each runfile directly to its real source
+    path. Prefer the manifest on Windows so `os.path.realpath(rlocation(...))`
+    resolves into the workspace and `@talos` checkout just as symlinked
+    runfiles do on POSIX.
     """
     if os.name == "nt":
-        manifest = os.environ.get("RUNFILES_MANIFEST_FILE")
-        if manifest and os.path.isfile(manifest):
+        manifest = _find_windows_runfiles_manifest()
+        if manifest:
             manifest_resolver = runfiles.Create(
                 env={"RUNFILES_MANIFEST_FILE": manifest}
             )
-            found = (
-                manifest_resolver.Rlocation(rel_path)
-                if manifest_resolver is not None
-                else None
-            )
-            if found and os.path.exists(found):
-                return found
+            if manifest_resolver is not None:
+                found = manifest_resolver.Rlocation(rel_path)
+                if not found or not os.path.exists(found):
+                    found = manifest_resolver.Rlocation(
+                        rel_path, source_repo=""
+                    )
+                if found and os.path.exists(found):
+                    return found
     resolver = runfiles.Create()
     found = resolver.Rlocation(rel_path) if resolver is not None else None
     if not found or not os.path.exists(found):

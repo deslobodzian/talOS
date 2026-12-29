@@ -67,6 +67,8 @@ set "TOOL=%TOOLCHAIN_ROOT%\\bin\\{tool}"\r
 set "TMP_PF="\r
 \r
 REM Fast path: single @params file (compiler_param_file / link params).\r
+REM Uses pure cmd.exe (no external findstr, which fails /X on LF-only files\r
+REM and may be absent from PATH under --incompatible_strict_action_env).\r
 set "ARG1=%~1"\r
 if not "%~2"=="" goto :multi_arg\r
 if not "%ARG1:~0,1%"=="@" goto :multi_arg\r
@@ -75,13 +77,8 @@ if not exist "%PF%" (\r
   "%TOOL%" %* "--sysroot=%SYSROOT%"\r
   exit /b %ERRORLEVEL%\r
 )\r
-findstr /X /L /C:"/std:c++latest" /C:"/EHsc" /C:"/O1" /C:"/O2" /C:"/Od" "%PF%" >nul 2>&1\r
-if errorlevel 1 (\r
-  "%TOOL%" %* "--sysroot=%SYSROOT%"\r
-  exit /b %ERRORLEVEL%\r
-)\r
 set "TMP_PF=%PF%.sc_filtered"\r
-findstr /V /X /L /C:"/std:c++latest" /C:"/EHsc" /C:"/O1" /C:"/O2" /C:"/Od" "%PF%" > "%TMP_PF%"\r
+call :filter_param_file "%PF%" "%TMP_PF%"\r
 "%TOOL%" "@%TMP_PF%" "--sysroot=%SYSROOT%"\r
 set "RC=%ERRORLEVEL%"\r
 if exist "%TMP_PF%" del /f /q "%TMP_PF%" >nul 2>&1\r
@@ -114,12 +111,32 @@ set "TOK=%~1"\r
 if not "%TOK:~0,1%"=="@" exit /b 0\r
 set "CAND=%TOK:~1%"\r
 if not exist "%CAND%" exit /b 0\r
-findstr /X /L /C:"/std:c++latest" /C:"/EHsc" /C:"/O1" /C:"/O2" /C:"/Od" "%CAND%" >nul 2>&1\r
-if errorlevel 1 exit /b 0\r
 set "PF=%CAND%"\r
 set "TMP_PF=%CAND%.sc_filtered"\r
-findstr /V /X /L /C:"/std:c++latest" /C:"/EHsc" /C:"/O1" /C:"/O2" /C:"/Od" "%CAND%" > "%TMP_PF%"\r
+call :filter_param_file "%CAND%" "%TMP_PF%"\r
 exit /b 0\r
+\r
+:filter_param_file\r
+set "IN_PF=%~1"\r
+set "OUT_PF=%~2"\r
+(\r
+  for /f "usebackq delims=" %%L in ("%IN_PF%") do (\r
+    set "LINE=%%L"\r
+    call :emit_if_ok\r
+  )\r
+) > "%OUT_PF%"\r
+exit /b 0\r
+\r
+:emit_if_ok\r
+setlocal EnableDelayedExpansion\r
+set "CHK=!LINE:"=!"\r
+if "!CHK!"=="/std:c++latest" (endlocal & exit /b 0)\r
+if "!CHK!"=="/EHsc" (endlocal & exit /b 0)\r
+if "!CHK!"=="/O1" (endlocal & exit /b 0)\r
+if "!CHK!"=="/O2" (endlocal & exit /b 0)\r
+if "!CHK!"=="/Od" (endlocal & exit /b 0)\r
+echo(!LINE!\r
+endlocal & exit /b 0\r
 """
 
 _WINDOWS_CLANG_CL_BUILD = """load("@platforms//host:constraints.bzl", "HOST_CONSTRAINTS")
