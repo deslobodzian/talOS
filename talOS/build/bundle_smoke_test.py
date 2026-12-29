@@ -155,7 +155,7 @@ def boot_command(
         os.chmod(uname_path, 0o755)
         env = dict(os.environ, PATH=fake + os.pathsep + os.environ["PATH"])
         out = subprocess.run(
-            [_bash_exe(), script, "enable-boot", "--dry-run", "--prefix", prefix],
+            [_bash_exe(), _sh_path(script), "enable-boot", "--dry-run", "--prefix", _sh_path(prefix)],
             check=True,
             capture_output=True,
             text=True,
@@ -325,6 +325,16 @@ def build_tree_paths(
     return sorted(paths)
 
 
+def _sh_path(path: str) -> str:
+    """Convert a Windows path (`C:\\foo\\bar`) to an MSYS/Git Bash POSIX path."""
+    if os.name != "nt":
+        return path
+    p = path.replace("\\", "/")
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        return f"/{p[0].lower()}{p[2:]}"
+    return p
+
+
 def _bash_exe() -> str:
     """Locate bash (honoring BAZEL_SH on Windows under strict action env)."""
     if os.name == "nt":
@@ -387,8 +397,10 @@ def install_bundle(
 
     script = deploy_sh or deploy_script()
     install_env = dict(clean_env() if env is None else env)
+    if os.name == "nt":
+        install_env.setdefault("MSYS", "winsymlinks:nativestrict")
     proc = subprocess.run(
-        [_bash_exe(), script, "install", bundle, "--prefix", prefix],
+        [_bash_exe(), _sh_path(script), "install", _sh_path(bundle), "--prefix", _sh_path(prefix)],
         capture_output=True,
         text=True,
         env=install_env,
@@ -460,6 +472,8 @@ def check_boot_command_describes_all_nodes(
         cmd = [*boot_command(prefix, deploy_sh=deploy_sh), "--describe-only"]
     else:
         cmd = [os.path.join(prefix, "current", "run.sh"), "--describe-only"]
+    if os.name == "nt":
+        cmd = [_bash_exe(), _sh_path(cmd[0]), *cmd[1:]]
     proc = subprocess.run(
         cmd,
         cwd=os.path.join(prefix, "current"),
@@ -652,30 +666,36 @@ def check_studio_drive_dashboard(
     launch_env = clean_env(strip_talos_log_dir=True)
     launch_env["TALOS_SHM_NAMESPACE"] = ns
     # Loopback remote: `--sim` refuses any non-loopback target.
-    launch = subprocess.Popen(
-        [
-            os.path.join(prefix, "current", "run.sh"),
-            "--sim",
-            "--remote",
-            "127.0.0.1",
-            "--remote-port",
-            str(gateway_port),
-            "--local-port",
-            str(bridge_port),
-            "--studio-http-port",
-            "0",
-            "--output-dir",
-            out,
-            "--duration-s",
-            str(hang_s),
-        ],
+    run_cmd = [
+        os.path.join(prefix, "current", "run.sh"),
+        "--sim",
+        "--remote",
+        "127.0.0.1",
+        "--remote-port",
+        str(gateway_port),
+        "--local-port",
+        str(bridge_port),
+        "--studio-http-port",
+        "0",
+        "--output-dir",
+        out,
+        "--duration-s",
+        str(hang_s),
+    ]
+    if os.name == "nt":
+        run_cmd = [_bash_exe(), _sh_path(run_cmd[0]), *run_cmd[1:]]
+    popen_kw = dict(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
-        start_new_session=True,
         env=launch_env,
     )
+    if os.name == "nt":
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kw["start_new_session"] = True
+    launch = subprocess.Popen(run_cmd, **popen_kw)
     output: list[str] = []
     up = threading.Event()
 
