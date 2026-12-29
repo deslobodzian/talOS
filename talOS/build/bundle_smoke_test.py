@@ -153,6 +153,11 @@ def boot_command(
         with open(uname_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("#!/bin/sh\necho Linux\n")
         os.chmod(uname_path, 0o755)
+        if os.name == "nt":
+            py3_path = os.path.join(fake, "python3")
+            with open(py3_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(f'#!/bin/sh\nexec "{_sh_path(sys.executable)}" "$@"\n')
+            os.chmod(py3_path, 0o755)
         env = dict(os.environ, PATH=fake + os.pathsep + os.environ["PATH"])
         out = subprocess.run(
             [_bash_exe(), _sh_path(script), "enable-boot", "--dry-run", "--prefix", _sh_path(prefix)],
@@ -399,6 +404,12 @@ def install_bundle(
     install_env = dict(clean_env() if env is None else env)
     if os.name == "nt":
         install_env.setdefault("MSYS", "winsymlinks:nativestrict")
+        shim_dir = tempfile.mkdtemp(prefix="py3shim_", dir=tmp_dir)
+        py3_path = os.path.join(shim_dir, "python3")
+        with open(py3_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(f'#!/bin/sh\nexec "{_sh_path(sys.executable)}" "$@"\n')
+        os.chmod(py3_path, 0o755)
+        install_env["PATH"] = shim_dir + os.pathsep + install_env.get("PATH", "")
     proc = subprocess.run(
         [_bash_exe(), _sh_path(script), "install", _sh_path(bundle), "--prefix", _sh_path(prefix)],
         capture_output=True,
