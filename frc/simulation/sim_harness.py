@@ -11,7 +11,6 @@ Wall-clock reads and sleeps stay in calling `*_test.py` files so
 """
 
 from collections.abc import Callable, Iterable, Iterator, Sequence
-import ctypes
 import json
 import math
 import os
@@ -640,17 +639,11 @@ class SimSession:
             raise RuntimeError("SimSession has not been entered")
         if self.proc.poll() is None:
             if sys.platform == "win32":
-                kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-                event_modify_state = 0x0002
-                handle = kernel32.OpenEventW(
-                    event_modify_state,
-                    False,
-                    f"Local\\talos_stop_{self.proc.pid}",
-                )
-                if handle:
-                    kernel32.SetEvent(handle)
-                    kernel32.CloseHandle(handle)
-                else:
+                try:
+                    self.proc.send_signal(
+                        getattr(signal, "CTRL_BREAK_EVENT", sig)
+                    )
+                except OSError:
                     self.proc.terminate()
             else:
                 self.proc.send_signal(sig)
