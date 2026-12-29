@@ -1147,7 +1147,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [
             (["bazel", "build", "//studio:web_dist"], talos_dir),
-            (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "10"], repo_abs),
+            (["bazel", "run", "--config=opt", "//:sim", "--", "--start-studio-bridge", "--duration-s", "10"], repo_abs),
         ])
         self.assertIn("http://localhost:5800", buf.getvalue())
         self.assertIn("/drive", buf.getvalue())
@@ -1162,7 +1162,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             rc = robot_main.main(["--repo", repo, "sim", "--no-studio", "--", "--physics"])
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [
-            (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--physics"], repo_abs),
+            (["bazel", "run", "--config=opt", "//:sim", "--", "--start-studio-bridge", "--physics"], repo_abs),
         ])
 
         # 3. `sim --headless`: skips //studio:web_dist and omits --start-studio-bridge.
@@ -1174,7 +1174,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             rc = robot_main.main(["--repo", repo, "sim", "--headless", "--duration-s", "5"])
         self.assertEqual(rc, 0)
         self.assertEqual(calls, [
-            (["bazel", "run", "//:sim", "--", "--duration-s", "5"], repo_abs),
+            (["bazel", "run", "--config=opt", "//:sim", "--", "--duration-s", "5"], repo_abs),
         ])
         self.assertNotIn("http://localhost:5800", buf_hd.getvalue())
 
@@ -1254,7 +1254,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
             self.assertEqual(run_calls, [
                 (["/usr/bin/pnpm", "install", "--frozen-lockfile"], web_dir),
                 (["/usr/bin/pnpm", "build"], web_dir),
-                (["bazel", "run", "//:sim", "--", "--start-studio-bridge", "--duration-s", "3"], repo_abs),
+                (["bazel", "run", "--config=opt", "//:sim", "--", "--start-studio-bridge", "--duration-s", "3"], repo_abs),
             ])
             out = buf.getvalue()
             for url in (
@@ -1274,7 +1274,7 @@ sys.exit(subprocess.run([{real_rsync!r}] + out).returncode)
                  mock.patch.object(sys, "stdout", buf_hd):
                 rc_hd = robot_main.main(["--repo", repo, "sim", "--headless", "--duration-s", "2"])
             self.assertEqual(rc_hd, 0)
-            self.assertEqual(run_calls, [(["bazel", "run", "//:sim", "--", "--duration-s", "2"], repo_abs)])
+            self.assertEqual(run_calls, [(["bazel", "run", "--config=opt", "//:sim", "--", "--duration-s", "2"], repo_abs)])
             self.assertNotIn("5806", buf_hd.getvalue())
 
         # _detect_tailscale_ipv4 parses valid IPv4 and fails soft on errors/timeouts/garbage.

@@ -113,8 +113,8 @@ test:tsan --test_tag_filters=-no_tsan,-perf
 # workspace sets beside its import (a path from its own root): talOS's
 # tools/workspace_status.sh prints the revision of the git checkout Bazel
 # runs in. Without one, the bundle records no revision.
-build:release --stamp --cxxopt=-O3
-build:opt --cxxopt=-O3
+build:release --stamp --compilation_mode=opt --cxxopt=-O3
+build:opt --compilation_mode=opt --cxxopt=-O3
 build:opt --per_file_copt=.*_test[.]cc$@-O3
 
 # Test lanes (fast, heavy, integration, e2e, perf). A test's lane is its tag: `heavy`,

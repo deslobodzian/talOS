@@ -590,7 +590,7 @@ def cmd_sim(args: argparse.Namespace, repo_dir: str) -> int:
                 config.say(f"Theia:  http://localhost:{DEFAULT_THEIA_PORT}")
     sim_args.extend(extra)
 
-    cmd = ["bazel", "run", "//:sim"]
+    cmd = ["bazel", "run", "--config=opt", "//:sim"]
     if sim_args:
         cmd.append("--")
         cmd.extend(sim_args)
