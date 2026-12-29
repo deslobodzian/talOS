@@ -41,6 +41,10 @@ cc_library(
         "//talOS/process",
         "//talOS/protocol",
     ],
+    linkopts = select({
+        "@platforms//os:windows": ["ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     visibility = [
         "//talOS:__subpackages__",
         "//tools:__pkg__",

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 #include "talOS/process/realtime_outcome.h"
 
@@ -55,7 +56,17 @@ bool ConsumeStopWake() noexcept;
 // interpreter importing its modules, which would turn a SIGINT into
 // KeyboardInterrupt and an exit 1) stays pending until InstallStopHandlers
 // unblocks them.
+#if defined(_WIN32)
+inline constexpr std::array kHeldStopSignals{SIGINT, SIGTERM};
+#else
 inline constexpr std::array kHeldStopSignals{SIGINT, SIGTERM, SIGHUP};
+#endif
+
+// Per-process manual-reset Win32 Event name used on Windows for graceful stop
+// between the launcher and child nodes (matching GetCurrentProcessId()).
+inline std::string StopEventName(std::uint64_t pid) {
+  return "Local\\talos_stop_" + std::to_string(pid);
+}
 
 // SIGINT and SIGTERM call RequestStop instead of ending the process, and the
 // stop pipe exists before either can arrive. The handlers restart an

@@ -1,10 +1,20 @@
 #include "talOS/rtms/process_liveness.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -16,7 +26,48 @@
 #include <string_view>
 #include <system_error>
 
-#if defined(__APPLE__)
+#if defined(_WIN32)
+// Process creation time in milliseconds since the Windows FILETIME epoch
+// (100 ns ticks / 10'000).
+constexpr std::uint64_t kFileTimeTicksPerMs = 10'000ULL;
+
+ProcessStart InspectProcess(std::uint64_t pid) {
+  HANDLE handle = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                static_cast<DWORD>(pid));
+  if (handle == nullptr) {
+    return {.running = ::GetLastError() == ERROR_ACCESS_DENIED};
+  }
+  DWORD exit_code = 0;
+  if (::GetExitCodeProcess(handle, &exit_code) != 0 &&
+      exit_code != STILL_ACTIVE) {
+    ::CloseHandle(handle);
+    return {};
+  }
+  FILETIME create_time{};
+  FILETIME exit_time{};
+  FILETIME kernel_time{};
+  FILETIME user_time{};
+  std::uint64_t start_ms = 0;
+  if (::GetProcessTimes(handle, &create_time, &exit_time, &kernel_time,
+                        &user_time) != 0) {
+    const std::uint64_t ticks =
+        (static_cast<std::uint64_t>(create_time.dwHighDateTime) << 32U) |
+        static_cast<std::uint64_t>(create_time.dwLowDateTime);
+    start_ms = ticks / kFileTimeTicksPerMs;
+  }
+  ::CloseHandle(handle);
+  return {.running = true, .start = start_ms};
+}
+
+// Windows has no POSIX pid namespaces.
+OwnIdentity InspectSelf() {
+  const auto pid =
+      static_cast<std::uint64_t>(::GetCurrentProcessId()) & kProcessPidMask;
+  const std::uint64_t start = InspectProcess(pid).start & kProcessStartMask;
+  return {.word = (start << kProcessPidBits) | pid,
+          .checker = kProcessNamespaceNone};
+}
+#elif defined(__APPLE__)
 #include <sys/types.h>
 // kinfo_proc embeds struct extern_proc (p_stat, p_starttime, SZOMB).
 #include <sys/proc.h>
@@ -59,7 +110,48 @@ struct OwnIdentity {
   std::uint64_t checker{kProcessNamespaceNone};
 };
 
-#if defined(__APPLE__)
+#if defined(_WIN32)
+// Process creation time in milliseconds since the Windows FILETIME epoch
+// (100 ns ticks / 10'000).
+constexpr std::uint64_t kFileTimeTicksPerMs = 10'000ULL;
+
+ProcessStart InspectProcess(std::uint64_t pid) {
+  HANDLE handle = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                static_cast<DWORD>(pid));
+  if (handle == nullptr) {
+    return {.running = ::GetLastError() == ERROR_ACCESS_DENIED};
+  }
+  DWORD exit_code = 0;
+  if (::GetExitCodeProcess(handle, &exit_code) != 0 &&
+      exit_code != STILL_ACTIVE) {
+    ::CloseHandle(handle);
+    return {};
+  }
+  FILETIME create_time{};
+  FILETIME exit_time{};
+  FILETIME kernel_time{};
+  FILETIME user_time{};
+  std::uint64_t start_ms = 0;
+  if (::GetProcessTimes(handle, &create_time, &exit_time, &kernel_time,
+                        &user_time) != 0) {
+    const std::uint64_t ticks =
+        (static_cast<std::uint64_t>(create_time.dwHighDateTime) << 32U) |
+        static_cast<std::uint64_t>(create_time.dwLowDateTime);
+    start_ms = ticks / kFileTimeTicksPerMs;
+  }
+  ::CloseHandle(handle);
+  return {.running = true, .start = start_ms};
+}
+
+// Windows has no POSIX pid namespaces.
+OwnIdentity InspectSelf() {
+  const auto pid =
+      static_cast<std::uint64_t>(::GetCurrentProcessId()) & kProcessPidMask;
+  const std::uint64_t start = InspectProcess(pid).start & kProcessStartMask;
+  return {.word = (start << kProcessPidBits) | pid,
+          .checker = kProcessNamespaceNone};
+}
+#elif defined(__APPLE__)
 // The start is in milliseconds since the epoch, fixed when the process forked
 // (the unit process_liveness.h chooses for its wrap).
 ProcessStart InspectProcess(pid_t pid) {
@@ -229,13 +321,19 @@ std::atomic<std::uint64_t> cached_word{0};
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 std::atomic<std::uint64_t> cached_checker{kProcessNamespaceNone};
 
+#if !defined(_WIN32)
 void ForgetIdentity() { cached_word.store(0, std::memory_order_relaxed); }
+#endif
 
 OwnIdentity Own() {
+#if !defined(_WIN32)
   static const bool registered =
       ::pthread_atfork(nullptr, nullptr, &ForgetIdentity) == 0;
   (void)registered;
   const auto pid = static_cast<std::uint64_t>(::getpid());
+#else
+  const auto pid = static_cast<std::uint64_t>(::GetCurrentProcessId());
+#endif
   const std::uint64_t word = cached_word.load(std::memory_order_acquire);
   if (word != 0 && (word & kProcessPidMask) == pid) {
     return {.word = word,
@@ -267,7 +365,11 @@ bool ProcessWordAliveFrom(std::uint64_t word, std::uint64_t checker) {
           (word >> kProcessNamespaceShift) & kProcessNamespaceMask, checker)) {
     return true;
   }
+#if defined(_WIN32)
+  const ProcessStart process = InspectProcess(pid);
+#else
   const ProcessStart process = InspectProcess(static_cast<pid_t>(pid));
+#endif
   const std::uint64_t recorded = (word >> kProcessPidBits) & kProcessStartMask;
   return process.running && (recorded == 0 || process.start == 0 ||
                              recorded == (process.start & kProcessStartMask));

@@ -1,9 +1,19 @@
 #include "frc/autonomous/selection.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <cstddef>
@@ -16,7 +26,9 @@
 namespace frc::autonomous {
 namespace {
 
+#if !defined(_WIN32)
 constexpr mode_t kSelectionFileMode = S_IRUSR | S_IWUSR;
+#endif
 constexpr std::size_t kRecordReservedBytes = 6;
 constexpr std::size_t kRecordBytes = 16;
 constexpr std::size_t kRecordIndexOffsetBytes = 8;
@@ -46,6 +58,34 @@ Selection::Selection(const std::optional<std::filesystem::path>& session,
   static_assert(std::is_trivially_copyable_v<Record>);
   if (!session) return;
   const auto path = *session / kSelectionFilename;
+#if defined(_WIN32)
+  const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, share,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("autonomous: open selection failed");
+  }
+  LARGE_INTEGER target{};
+  target.QuadPart = static_cast<LONGLONG>(sizeof(Record));
+  if (::SetFilePointerEx(file, target, nullptr, FILE_BEGIN) == 0 ||
+      ::SetEndOfFile(file) == 0) {
+    ::CloseHandle(file);
+    throw std::runtime_error("autonomous: size selection failed");
+  }
+  HANDLE mapping =
+      ::CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+  ::CloseHandle(file);
+  if (mapping == nullptr) {
+    throw std::runtime_error("autonomous: map selection failed");
+  }
+  void* memory =
+      ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Record));
+  ::CloseHandle(mapping);
+  if (memory == nullptr) {
+    throw std::runtime_error("autonomous: map selection failed");
+  }
+#else
   const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, kSelectionFileMode);
   if (fd < 0) {
     throw std::runtime_error("autonomous: open selection failed");
@@ -60,6 +100,7 @@ Selection::Selection(const std::optional<std::filesystem::path>& session,
   if (memory == MAP_FAILED) {
     throw std::runtime_error("autonomous: map selection failed");
   }
+#endif
   record_ = static_cast<Record*>(memory);
   if (record_->signature == signature &&
       static_cast<std::size_t>(record_->index) < count &&
@@ -73,7 +114,11 @@ Selection::Selection(const std::optional<std::filesystem::path>& session,
 
 Selection::~Selection() {
   if (record_ != nullptr) {
+#if defined(_WIN32)
+    ::UnmapViewOfFile(record_);
+#else
     ::munmap(record_, sizeof(Record));
+#endif
   }
 }
 

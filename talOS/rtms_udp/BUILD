@@ -85,6 +85,10 @@ cc_library(
     name = "udp_link",
     srcs = ["udp_link.cc"],
     hdrs = ["udp_link.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     visibility = _FRAMEWORK_VISIBILITY,
     deps = [":wire"],
 )

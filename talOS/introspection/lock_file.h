@@ -13,6 +13,7 @@ namespace talos::introspect {
 using talos::memory::DescribeOwner;
 using talos::memory::kLockFileMode;
 using talos::memory::LockDirectory;
+using talos::memory::LockFileExclusive;
 using talos::memory::LockFileIsCurrent;
 using talos::memory::LockFilePath;
 using talos::memory::OpenLockFile;

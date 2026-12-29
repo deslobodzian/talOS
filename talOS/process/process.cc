@@ -1,11 +1,23 @@
 #include "talOS/process/process.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -15,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string>
 
 #include "talOS/memory/residency.h"
 #include "talOS/process/stop_drain_hook.h"
@@ -27,7 +40,7 @@
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
 #include <pthread/qos.h>
-#else
+#elif !defined(_WIN32)
 #include <sched.h>
 #include <sys/syscall.h>
 #endif
@@ -39,6 +52,120 @@ std::atomic<bool> stop_requested{false};
 void (*detail::after_stop_drain_read)() noexcept = nullptr;
 
 namespace {
+
+#if defined(_WIN32)
+
+bool EnsureWinsock() noexcept {
+  static const bool initialized = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  return initialized;
+}
+
+SOCKET ToSocket(int fd) noexcept {
+  return static_cast<SOCKET>(static_cast<std::uintptr_t>(fd));
+}
+
+// Connected loopback UDP socketpair write end (-1 until created).
+std::atomic<int> stop_write_fd{-1};
+static_assert(std::atomic<int>::is_always_lock_free);
+
+// Manual-reset named Win32 Event ("Local\talos_stop_<pid>") opened by
+// InstallStopHandlers(), signaled by the launcher or RequestStop().
+std::atomic<void*> stop_event_handle{nullptr};
+
+void WriteStopByte() noexcept {
+  const int fd = stop_write_fd.load(std::memory_order_seq_cst);
+  if (fd >= 0) {
+    const char byte = 1;
+    (void)::send(ToSocket(fd), &byte, 1, 0);
+  }
+  if (void* ev = stop_event_handle.load(std::memory_order_acquire);
+      ev != nullptr) {
+    ::SetEvent(static_cast<HANDLE>(ev));
+  }
+}
+
+int CreateStopPipe() noexcept {
+  if (!EnsureWinsock()) return -1;
+  const SOCKET reader =
+      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                   WSA_FLAG_NO_HANDLE_INHERIT);
+  if (reader == INVALID_SOCKET) return -1;
+  const SOCKET writer =
+      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                   WSA_FLAG_NO_HANDLE_INHERIT);
+  if (writer == INVALID_SOCKET) {
+    ::closesocket(reader);
+    return -1;
+  }
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  sockaddr_in bound{};
+  int bound_len = sizeof(bound);
+  u_long non_blocking = 1;
+  const bool ok =
+      ::bind(reader, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) ==
+          0 &&
+      ::getsockname(reader, reinterpret_cast<sockaddr*>(&bound), &bound_len) ==
+          0 &&
+      ::connect(writer, reinterpret_cast<const sockaddr*>(&bound),
+                sizeof(bound)) == 0 &&
+      ::ioctlsocket(reader, FIONBIO, &non_blocking) == 0 &&
+      ::ioctlsocket(writer, FIONBIO, &non_blocking) == 0;
+  if (!ok) {
+    ::closesocket(reader);
+    ::closesocket(writer);
+    return -1;
+  }
+  stop_write_fd.store(static_cast<int>(writer), std::memory_order_seq_cst);
+  if (stop_requested.load(std::memory_order_seq_cst)) WriteStopByte();
+  return static_cast<int>(reader);
+}
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD ctrl_type) noexcept {
+  switch (ctrl_type) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT:
+    case CTRL_SHUTDOWN_EVENT:
+      RequestStop(SIGINT);
+      return TRUE;
+    default:
+      return FALSE;
+  }
+}
+
+void CALLBACK OnNamedStopEvent(PVOID /*param*/,
+                               BOOLEAN /*timer_or_wait_fired*/) noexcept {
+  RequestStop(SIGTERM);
+}
+
+void EnsureNamedStopEvent() noexcept {
+  static const bool initialized = [] {
+    const std::string name = StopEventName(::GetCurrentProcessId());
+    HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, name.c_str());
+    if (ev == nullptr) return false;
+    stop_event_handle.store(ev, std::memory_order_release);
+    // Match POSIX hold_stop: if the launcher already signaled the event before
+    // this process reached InstallStopHandlers(), honor it immediately.
+    if (::WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) {
+      RequestStop(SIGTERM);
+    }
+    HANDLE wait_handle = nullptr;
+    (void)::RegisterWaitForSingleObject(
+        &wait_handle, ev, &OnNamedStopEvent, nullptr, INFINITE,
+        WT_EXECUTEONLYONCE);
+    return true;
+  }();
+  (void)initialized;
+}
+
+#else
 
 // The stop pipe's write end, which the signal handler reads; -1 until the
 // pipe exists.
@@ -86,6 +213,8 @@ int CreateStopPipe() noexcept {
   return fds[0];
 }
 
+#endif
+
 // The refusals so far, as kStep* bits and as one line. Fixed storage: this
 // runs where an allocation failure must not turn into an exception.
 class Problems {
@@ -110,6 +239,7 @@ class Problems {
   std::size_t used_ = 0;
 };
 
+#if !defined(_WIN32)
 // How much of the loop thread's stack below ConfigureRealtime's frame is
 // prefaulted and locked, so a deeper update() than construction reached does
 // not fault. Less when the thread's stack has less room (kStackSpare kept).
@@ -213,6 +343,8 @@ bool StackBounds(char*& low, char*& high) {
 
 #endif
 
+#endif  // !defined(_WIN32) (LockStack / StackBounds)
+
 // What ConfigureRealtime keeps resident. Linux: mlockall(MCL_CURRENT |
 // MCL_FUTURE), which prefaults and locks every mapping, present and future.
 // macOS implements mlockall as a stub that always fails with ENOSYS, so it
@@ -223,6 +355,15 @@ bool StackBounds(char*& low, char*& high) {
 // and that when mlockall is refused (past RLIMIT_MEMLOCK) the rings and
 // stack are still locked one by one within the limit.
 void LockMemory(Problems& problems) {
+#if defined(_WIN32)
+  const memory::Residency rings = memory::KeepMappingsResident();
+  if (rings.failed != 0) {
+    char reason[96];
+    std::snprintf(reason, sizeof reason, "%zu of %zu: %s", rings.failed,
+                  rings.ranges, std::strerror(rings.first_error));
+    problems.add(kStepRingLock, "ring lock", reason);
+  }
+#else
 #if defined(__APPLE__)
   PrefaultText(problems);
 #else
@@ -238,6 +379,7 @@ void LockMemory(Problems& problems) {
     problems.add(kStepRingLock, "ring mlock", reason);
   }
   LockStack(problems);
+#endif
 }
 
 // XNU's admissible THREAD_TIME_CONSTRAINT_POLICY computation quantum bounds
@@ -245,7 +387,24 @@ void LockMemory(Problems& problems) {
 constexpr std::chrono::nanoseconds kMinRtQuantum{std::chrono::microseconds{50}};
 constexpr std::chrono::nanoseconds kMaxRtQuantum{std::chrono::milliseconds{50}};
 
-#if defined(__APPLE__)
+#if defined(_WIN32)
+
+void SetThreadPolicy(const LoopPolicy& loop, Problems& problems) {
+  const int priority = loop.time_constraint ? THREAD_PRIORITY_TIME_CRITICAL
+                                            : THREAD_PRIORITY_HIGHEST;
+  if (::SetThreadPriority(::GetCurrentThread(), priority) == 0) {
+    problems.add(kStepPolicy, "SetThreadPriority", "refused");
+  }
+}
+
+void SetBackground(Problems& problems) {
+  if (::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) ==
+      0) {
+    problems.add(kStepPolicy, "SetThreadPriority", "refused");
+  }
+}
+
+#elif defined(__APPLE__)
 
 void SetThreadPolicy(const LoopPolicy& loop, Problems& problems) {
   if (!loop.time_constraint) {
@@ -316,6 +475,7 @@ void SetThreadPolicy(const LoopPolicy& loop, Problems& problems) {
 
 #endif
 
+#if !defined(_WIN32)
 #if defined(__APPLE__)
 
 // Precedence delta applied when a thread that previously ran under
@@ -428,6 +588,7 @@ void SetBackground(Problems& problems) {
 }
 
 #endif
+#endif  // !defined(_WIN32)
 
 }  // namespace
 
@@ -456,6 +617,16 @@ bool ConsumeStopWake() noexcept {
   if (fd >= 0) {
     char stale[64];
     for (;;) {
+#if defined(_WIN32)
+      const int got = ::recv(ToSocket(fd), stale, sizeof stale, 0);
+      if (got > 0) {
+        if (detail::after_stop_drain_read != nullptr) {
+          detail::after_stop_drain_read();
+        }
+        continue;
+      }
+      break;
+#else
       const ssize_t got = ::read(fd, stale, sizeof stale);
       if (got > 0) {
         if (detail::after_stop_drain_read != nullptr) {
@@ -465,8 +636,15 @@ bool ConsumeStopWake() noexcept {
       }
       if (got < 0 && errno == EINTR) continue;
       break;
+#endif
     }
   }
+#if defined(_WIN32)
+  if (void* ev = stop_event_handle.load(std::memory_order_acquire);
+      ev != nullptr && !stop_requested.load()) {
+    ::ResetEvent(static_cast<HANDLE>(ev));
+  }
+#endif
   // A byte read above whose stop was requested after the first load: its
   // flag store came before its write, so this load sees it. Put a wake byte
   // back so StopFd() stays readable for every other watcher.
@@ -479,6 +657,12 @@ bool ConsumeStopWake() noexcept {
 
 void InstallStopHandlers() {
   StopFd();
+#if defined(_WIN32)
+  EnsureNamedStopEvent();
+  static const bool ctrl_installed =
+      ::SetConsoleCtrlHandler(&ConsoleCtrlHandler, TRUE) != 0;
+  (void)ctrl_installed;
+#else
   struct sigaction action {};
   action.sa_handler = RequestStop;
   sigemptyset(&action.sa_mask);
@@ -491,6 +675,7 @@ void InstallStopHandlers() {
   sigemptyset(&held);
   for (const int signal : kHeldStopSignals) sigaddset(&held, signal);
   ::pthread_sigmask(SIG_UNBLOCK, &held, nullptr);
+#endif
 }
 
 LoopPolicy PolicyFor(const RealtimeOptions& options) noexcept {
@@ -549,7 +734,11 @@ bool ConfigureBackgroundThread() noexcept {
 }
 
 bool ThreadIsBackground() noexcept {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+  const int priority = ::GetThreadPriority(::GetCurrentThread());
+  return priority != THREAD_PRIORITY_ERROR_RETURN &&
+         priority <= THREAD_PRIORITY_BELOW_NORMAL;
+#elif defined(__APPLE__)
   if (HasTimeConstraint()) return false;
   const qos_class_t qos = ::qos_class_self();
   if (qos != QOS_CLASS_UNSPECIFIED && qos <= QOS_CLASS_UTILITY) return true;

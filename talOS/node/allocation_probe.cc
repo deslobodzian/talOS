@@ -1,7 +1,9 @@
 #include "talOS/node/allocation_probe.h"
 
+#if !defined(_WIN32)
 #include <execinfo.h>
 #include <pthread.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +33,7 @@
 #define TALOS_PROBE_GLIBC 1
 #endif
 
+#if !defined(_WIN32)
 namespace {
 
 // Hook state, read inside malloc: plain atomics and a fixed buffer, since the
@@ -67,6 +70,7 @@ bool g_in_hook = false;
 }
 
 }  // namespace
+#endif
 
 #if defined(TALOS_PROBE_MALLOC_LOGGER)
 // libsystem_malloc calls malloc_logger, when set, on every allocation and
@@ -168,6 +172,7 @@ void AllocationProbe::start() {
   if (const std::string_view why = Unsupported(); !why.empty()) {
     throw std::logic_error(std::string{why});
   }
+#if !defined(_WIN32)
   if (counting_ || g_counting.load(std::memory_order_acquire)) {
     throw std::logic_error("another AllocationProbe is counting");
   }
@@ -186,20 +191,27 @@ void AllocationProbe::start() {
 #if defined(TALOS_PROBE_MALLOC_LOGGER)
   malloc_logger = LogAllocation;
 #endif
+#endif
 }
 
 std::uint64_t AllocationProbe::stop() {
   if (!counting_) throw std::logic_error("AllocationProbe is not counting");
+#if !defined(_WIN32)
 #if defined(TALOS_PROBE_MALLOC_LOGGER)
   malloc_logger = nullptr;
 #endif
   g_counting.store(false, std::memory_order_release);
   counting_ = false;
   return g_count.load(std::memory_order_relaxed);
+#else
+  counting_ = false;
+  return 0;
+#endif
 }
 
 std::string AllocationProbe::sites() const {
   std::string out;
+#if !defined(_WIN32)
   const std::uint64_t recorded = std::min<std::uint64_t>(g_count, kMaxSites);
   for (std::uint64_t n = 0; n < recorded; ++n) {
     const Site& site = g_sites[n];
@@ -214,6 +226,7 @@ std::string AllocationProbe::sites() const {
     // operand of a static_cast to void*.
     std::free(reinterpret_cast<void*>(symbols));
   }
+#endif
   return out;
 }
 

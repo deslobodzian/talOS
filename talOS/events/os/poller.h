@@ -19,6 +19,13 @@ namespace talos::event {
 using Poller = EpollPoller;
 }  // namespace talos::event
 
+#elif defined(_WIN32)
+#include "talOS/events/os/win32_poller.h"
+
+namespace talos::event {
+using Poller = Win32Poller;
+}  // namespace talos::event
+
 #else
 #error "unsupported platform"
 #endif

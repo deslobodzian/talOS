@@ -15,7 +15,7 @@
 
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
-#else
+#elif !defined(_WIN32)
 #include <semaphore.h>
 #endif
 
@@ -43,6 +43,8 @@ class LogWriter::Wakeup {
  private:
 #if defined(__APPLE__)
   dispatch_semaphore_t semaphore_;
+#elif defined(_WIN32)
+  void* semaphore_{nullptr};
 #else
   sem_t semaphore_{};
 #endif

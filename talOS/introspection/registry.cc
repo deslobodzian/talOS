@@ -1,10 +1,23 @@
 #include "talOS/introspection/registry.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -20,6 +33,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -37,8 +51,10 @@ namespace {
 // kLivenessTimeout in the registry's heartbeat unit (monotonic_now_ns).
 constexpr std::int64_t kLivenessTimeoutNs =
     std::chrono::nanoseconds{kLivenessTimeout}.count();
-constexpr useconds_t kLockRetryPollUs = 1000;
+constexpr std::uint32_t kLockRetryPollUs = 1000;
+#if !defined(_WIN32)
 constexpr mode_t kPermissionBitsMask = 07777;
+#endif
 constexpr std::uint64_t kInitializing = 1;
 constexpr std::size_t kNodeRecordSizeBytes = 12672;
 constexpr std::size_t kRegistryHeaderSizeBytes = 405568;
@@ -115,12 +131,14 @@ void InitializeRegistry(RegistryHeader* header, const std::string& path,
   ValidateInitialized(header, path);
 }
 
+#if !defined(_WIN32)
 void ShareRegistrySegment(int fd, const struct stat& status) {
   if (status.st_uid == ::geteuid() &&
       (status.st_mode & kPermissionBitsMask) != kRegistryMode) {
     static_cast<void>(::fchmod(fd, kRegistryMode));
   }
 }
+#endif
 
 // Layout version history (kRegistryVersion):
 // - v1 -> v2: NodeRecord added SelectionRecord array (changed sizeof).
@@ -327,13 +345,17 @@ RegistryLock::RegistryLock(const std::string& mapped_path,
   const std::string file_path = LockFilePath(mapped_path);
   const auto waited = wait.value_or(std::chrono::milliseconds::zero());
   const auto deadline = std::chrono::steady_clock::now() + waited;
-  const int operation = wait ? (LOCK_EX | LOCK_NB) : LOCK_EX;
+  const bool non_blocking = wait.has_value();
   // A lock on a file unlinked meanwhile (a /tmp cleaner) excludes nobody who
-  // opens the path anew, so verify LockFileIsCurrent after acquiring flock.
+  // opens the path anew, so verify LockFileIsCurrent after acquiring the lock.
   for (;;) {
-    // flock does not require write access, so open read-only: any process that
-    // may read it can lock it, whichever user created it.
+    // Locking does not require write access, so open read-only: any process
+    // that may read it can lock it, whichever user created it.
+#if defined(_WIN32)
+    fd_ = OpenLockFile(file_path, _O_RDONLY);
+#else
     fd_ = OpenLockFile(file_path, O_RDONLY);
+#endif
     if (fd_ < 0) {
       throw std::runtime_error("registry lock open failed for " + file_path +
                                ": " + std::strerror(errno));
@@ -342,14 +364,20 @@ RegistryLock::RegistryLock(const std::string& mapped_path,
       test_hooks->lock_file_opened();
       test_hooks = nullptr;
     }
-    while (::flock(fd_, operation) < 0) {
+    while (LockFileExclusive(fd_, non_blocking) < 0) {
       const int error = errno;
       if (error == EINTR) continue;
       if (error == EWOULDBLOCK && std::chrono::steady_clock::now() < deadline) {
-        ::usleep(kLockRetryPollUs);
+        std::this_thread::sleep_for(
+            std::chrono::microseconds{kLockRetryPollUs});
         continue;
       }
+#if defined(_WIN32)
+      ::_close(fd_);
+#else
       ::close(fd_);
+#endif
+      fd_ = -1;
       if (error == EWOULDBLOCK) {
         throw std::runtime_error("registry lock " + file_path +
                                  " has been held for " +
@@ -361,12 +389,23 @@ RegistryLock::RegistryLock(const std::string& mapped_path,
                                std::strerror(error));
     }
     if (LockFileIsCurrent(fd_, file_path)) return;
+#if defined(_WIN32)
+    ::_close(fd_);
+#else
     ::close(fd_);
+#endif
+    fd_ = -1;
   }
 }
 
 RegistryLock::~RegistryLock() {
-  if (fd_ >= 0) ::close(fd_);
+  if (fd_ >= 0) {
+#if defined(_WIN32)
+    ::_close(fd_);
+#else
+    ::close(fd_);
+#endif
+  }
 }
 
 RegistryMapping::RegistryMapping(std::string_view path, bool read_only,
@@ -389,31 +428,103 @@ RegistryMapping::RegistryMapping(std::string_view path,
 
 RegistryMapping::~RegistryMapping() {
   if (header_ != nullptr) {
+#if defined(_WIN32)
+    ::UnmapViewOfFile(header_);
+#else
     ::munmap(header_, sizeof(RegistryHeader));
+#endif
   }
+#if defined(_WIN32)
+  if (mapping_handle_ != nullptr) {
+    ::CloseHandle(mapping_handle_);
+  }
+#endif
 }
 
 RegistryMapping::RegistryMapping(RegistryMapping&& other) noexcept
     : path_{std::move(other.path_)},
-      header_{std::exchange(other.header_, nullptr)} {}
+      header_{std::exchange(other.header_, nullptr)}
+#if defined(_WIN32)
+      ,
+      mapping_handle_{std::exchange(other.mapping_handle_, nullptr)}
+#endif
+{
+}
 
 RegistryMapping& RegistryMapping::operator=(RegistryMapping&& other) noexcept {
   if (this != &other) {
     if (header_ != nullptr) {
+#if defined(_WIN32)
+      ::UnmapViewOfFile(header_);
+#else
       ::munmap(header_, sizeof(RegistryHeader));
+#endif
     }
+#if defined(_WIN32)
+    if (mapping_handle_ != nullptr) {
+      ::CloseHandle(mapping_handle_);
+    }
+#endif
     path_ = std::move(other.path_);
     header_ = std::exchange(other.header_, nullptr);
+#if defined(_WIN32)
+    mapping_handle_ = std::exchange(other.mapping_handle_, nullptr);
+#endif
   }
   return *this;
 }
 
 void RegistryMapping::unlink(std::string_view path) {
+#if !defined(_WIN32)
   ::shm_unlink(ShmObjectName(path).c_str());
+#else
+  static_cast<void>(path);
+#endif
 }
 
 void RegistryMapping::map(bool read_only, const RegistryTestHooks* test_hooks) {
   const std::size_t size = sizeof(RegistryHeader);
+#if defined(_WIN32)
+  const std::string win_name = talos::memory::Win32ShmObjectName(path_);
+  HANDLE handle = nullptr;
+  if (read_only) {
+    handle = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
+    if (handle == nullptr) {
+      throw std::runtime_error("registry OpenFileMappingA failed for " + path_);
+    }
+  } else {
+    const std::uint64_t size64 = static_cast<std::uint64_t>(size);
+    handle = ::CreateFileMappingA(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+        static_cast<DWORD>(size64 >> 32U),
+        static_cast<DWORD>(size64 & 0xFFFFFFFFULL), win_name.c_str());
+    if (handle == nullptr) {
+      throw std::runtime_error("registry CreateFileMappingA failed for " +
+                               path_);
+    }
+  }
+  void* address = ::MapViewOfFile(
+      handle, read_only ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS, 0, 0, size);
+  if (address == nullptr) {
+    ::CloseHandle(handle);
+    throw std::runtime_error("registry MapViewOfFile failed for " + path_);
+  }
+  header_ = static_cast<RegistryHeader*>(address);
+  mapping_handle_ = handle;
+  try {
+    if (read_only) {
+      ValidateInitialized(header_, path_);
+    } else {
+      InitializeRegistry(header_, path_, test_hooks);
+    }
+  } catch (...) {
+    ::UnmapViewOfFile(header_);
+    ::CloseHandle(mapping_handle_);
+    header_ = nullptr;
+    mapping_handle_ = nullptr;
+    throw;
+  }
+#else
   const int flags = read_only ? O_RDONLY : (O_CREAT | O_RDWR);
 
   const int fd = ::shm_open(path_.c_str(), flags, kRegistryMode);
@@ -461,12 +572,28 @@ void RegistryMapping::map(bool read_only, const RegistryTestHooks* test_hooks) {
     header_ = nullptr;
     throw;
   }
+#endif
 }
 
 void PrepareRegistry(std::string_view path,
                      std::chrono::milliseconds lock_wait) {
   const std::string mapped = ShmObjectName(path);
   const std::string lock_path = LockFilePath(mapped);
+#if defined(_WIN32)
+  const int lock_fd = OpenLockFile(lock_path, _O_RDONLY);
+  if (lock_fd < 0) {
+    throw std::runtime_error("the node registry's lock file " + lock_path +
+                             " cannot be opened: " + std::strerror(errno));
+  }
+  ::_close(lock_fd);
+  try {
+    const RegistryMapping ready{path, /*read_only=*/true};
+    return;
+  } catch (const std::runtime_error&) {  // NOLINT(bugprone-empty-catch)
+  }
+  const RegistryLock held{mapped, lock_wait};
+  const RegistryMapping initialized{path, held};
+#else
   const auto refuse = [&mapped](std::string_view what, const std::string& name,
                                 int error, const std::string& owner) {
     std::string message = "the node registry's " + std::string{what} + " " +
@@ -529,6 +656,7 @@ void PrepareRegistry(std::string_view path,
   }
   const RegistryLock& held = lock ? *lock : lock.emplace(mapped, lock_wait);
   const RegistryMapping initialized{path, held};
+#endif
 }
 
 bool RemoveRegistryUnlessHeld(std::uint64_t session_id, std::string_view path) {
@@ -554,7 +682,11 @@ bool RemoveRegistryUnlessHeld(std::uint64_t session_id, std::string_view path) {
     RegistryMapping::unlink(path);
     // Under the lock: a writer waiting on this file finds it no longer current
     // once it locks it, and takes the one the path names anew (RegistryLock).
+#if defined(_WIN32)
+    ::_unlink(LockFilePath(mapped).c_str());
+#else
     ::unlink(LockFilePath(mapped).c_str());
+#endif
     return true;
   } catch (const std::runtime_error&) {
     return false;

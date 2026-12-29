@@ -6,16 +6,20 @@
 // GoogleTest and the standard library, so any test target can link it.
 
 #include <gtest/gtest.h>
+#if !defined(_WIN32)
 #include <stdlib.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <concepts>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -61,6 +65,30 @@ inline void WriteTextFile(const std::filesystem::path& path,
 class ScopedTempDir {
  public:
   ScopedTempDir() {
+#if defined(_WIN32)
+    const std::filesystem::path base{::testing::TempDir()};
+    std::random_device rng;
+    constexpr int kMaxAttempts = 128;
+    constexpr char kHex[] = "0123456789abcdef";
+    std::error_code last_error;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+      const std::uint64_t value =
+          (static_cast<std::uint64_t>(rng()) << 32U) ^ rng();
+      std::string name = "talos_";
+      for (int i = 0; i < 12; ++i) {
+        name.push_back(kHex[(value >> (4U * i)) & 0xFU]);
+      }
+      const std::filesystem::path candidate = base / name;
+      std::error_code ec;
+      if (std::filesystem::create_directory(candidate, ec)) {
+        path_ = candidate;
+        return;
+      }
+      last_error = ec;
+    }
+    throw std::runtime_error("ScopedTempDir under " + base.string() + ": " +
+                             last_error.message());
+#else
     std::string pattern =
         (std::filesystem::path{::testing::TempDir()} / "talos_XXXXXX").string();
     if (::mkdtemp(pattern.data()) == nullptr) {
@@ -69,6 +97,7 @@ class ScopedTempDir {
                                std::generic_category().message(error));
     }
     path_ = std::move(pattern);
+#endif
   }
   ~ScopedTempDir() { Remove(); }
 

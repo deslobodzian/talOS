@@ -1,7 +1,11 @@
 #pragma once
 
+#if defined(_WIN32)
+#include <io.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 
@@ -38,10 +42,13 @@ inline int DurableSyncWithFallback(FullSyncFn&& full_sync,
 // Syncs an open file or directory so that it survives a power loss: on macOS
 // fcntl(F_FULLFSYNC), because fsync() there leaves the data in the drive's
 // write cache, falling back to fsync() only when the filesystem reports that
-// F_FULLFSYNC is unsupported (ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY); fsync()
-// elsewhere. Retries EINTR. 0, or -1 with errno set by F_FULLFSYNC / fsync().
+// F_FULLFSYNC is unsupported (ENOTSUP, EOPNOTSUPP, EINVAL, ENOTTY); _commit()
+// (FlushFileBuffers) on Windows; fsync() elsewhere. Retries EINTR. 0, or -1
+// with errno set.
 inline int DurableSync(int fd) noexcept {
-#ifdef __APPLE__
+#if defined(_WIN32)
+  return ::_commit(fd);
+#elif defined(__APPLE__)
   return detail::DurableSyncWithFallback(
       [fd]() noexcept { return ::fcntl(fd, F_FULLFSYNC); },
       [fd]() noexcept { return ::fsync(fd); });

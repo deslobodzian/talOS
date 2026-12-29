@@ -7,7 +7,11 @@
 // (0 while there is none or it names no mode). Never use it on a robot at a
 // match.
 
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -92,7 +96,13 @@ int main(int argc, char** argv) {
     (void)talos::introspect::naming::TargetLaneTopic("drivetrain",
                                                      g_options.source);
 
-    const std::string stem = "talos_send_target_" + std::to_string(::getpid());
+    const auto pid =
+#if defined(_WIN32)
+        ::_getpid();
+#else
+        ::getpid();
+#endif
+    const std::string stem = "talos_send_target_" + std::to_string(pid);
     const TempFile cfg{std::filesystem::temp_directory_path() /
                        (stem + ".toml")};
     const TempFile log{std::filesystem::temp_directory_path() /

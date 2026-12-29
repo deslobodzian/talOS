@@ -8,7 +8,11 @@
 // publishes nothing and holds no hardware, so it is safe to start and stop at
 // any time.
 
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <chrono>
@@ -189,9 +193,15 @@ int main(int argc, char** argv) {
       g_options.module_names[i] = geometry.modules[i].name;
     }
 
+    const auto pid =
+#if defined(_WIN32)
+        ::_getpid();
+#else
+        ::getpid();
+#endif
     const TempFile log{
         std::filesystem::temp_directory_path() /
-        ("talos_monitor_" + std::to_string(::getpid()) + ".tlog")};
+        ("talos_monitor_" + std::to_string(pid) + ".tlog")};
     std::string prog = argc > 0 ? argv[0] : "monitor";
     std::string sim_flag = "--sim";
     std::string cfg_flag = "--config";

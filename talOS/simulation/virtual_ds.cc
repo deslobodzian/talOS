@@ -1,10 +1,25 @@
 #include "talOS/simulation/virtual_ds.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -32,7 +47,23 @@ constexpr uint32_t kAnyModeFlags = ds::kAutonomous | ds::kTeleop | ds::kTest;
 
 constexpr uint8_t kMaxAllianceStation = 3;
 constexpr int16_t kMaxPovDeg = 359;
+#if !defined(_WIN32)
 constexpr mode_t kPortFileMode = 0644;
+#endif
+
+#if defined(_WIN32)
+bool EnsureWinsock() noexcept {
+  static const bool initialized = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  return initialized;
+}
+
+SOCKET ToSocket(int fd) noexcept {
+  return static_cast<SOCKET>(static_cast<std::uintptr_t>(fd));
+}
+#endif
 
 bool IsValidAlliance(ds::Alliance alliance) noexcept {
   return alliance == ds::Alliance::kUnknown || alliance == ds::Alliance::kRed ||
@@ -78,6 +109,46 @@ bool ValidateAndNormalizePacket(ds::VirtualDsPacket& packet) noexcept {
 bool WritePortFileAtomically(const std::string& path, uint16_t port,
                              std::string& error) {
   const std::string tmp_path = path + ".tmp";
+  const std::string payload = std::to_string(port) + "\n";
+#if defined(_WIN32)
+  const int fd =
+      ::_open(tmp_path.c_str(),
+              _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT,
+              _S_IREAD | _S_IWRITE);
+  if (fd < 0) {
+    error = "open " + tmp_path + ": " + std::strerror(errno);
+    return false;
+  }
+  std::size_t written = 0;
+  while (written < payload.size()) {
+    const int n = ::_write(fd, payload.data() + written,
+                           static_cast<unsigned int>(payload.size() - written));
+    if (n > 0) {
+      written += static_cast<std::size_t>(n);
+      continue;
+    }
+    const int err = errno;
+    ::_close(fd);
+    ::_unlink(tmp_path.c_str());
+    error = "write " + tmp_path + ": " + std::strerror(err);
+    return false;
+  }
+  if (::_close(fd) != 0) {
+    const int err = errno;
+    ::_unlink(tmp_path.c_str());
+    error = "close " + tmp_path + ": " + std::strerror(err);
+    return false;
+  }
+  if (::MoveFileExA(tmp_path.c_str(), path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING) == 0) {
+    const DWORD err = ::GetLastError();
+    ::_unlink(tmp_path.c_str());
+    error = "MoveFileExA " + tmp_path + " -> " + path +
+            ": error " + std::to_string(err);
+    return false;
+  }
+  return true;
+#else
   int fd = -1;
   do {
     fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
@@ -88,7 +159,6 @@ bool WritePortFileAtomically(const std::string& path, uint16_t port,
     return false;
   }
 
-  const std::string payload = std::to_string(port) + "\n";
   std::size_t written = 0;
   while (written < payload.size()) {
     const ssize_t n =
@@ -119,6 +189,7 @@ bool WritePortFileAtomically(const std::string& path, uint16_t port,
     return false;
   }
   return true;
+#endif
 }
 
 }  // namespace
@@ -133,6 +204,66 @@ bool VirtualDsReceiver::Open(uint16_t port, std::string_view port_file,
     return false;
   }
 
+#if defined(_WIN32)
+  if (!EnsureWinsock()) {
+    error = "WSAStartup failed";
+    return false;
+  }
+  const SOCKET sock =
+      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                   WSA_FLAG_NO_HANDLE_INHERIT);
+  if (sock == INVALID_SOCKET) {
+    error = "socket: WSA error " + std::to_string(::WSAGetLastError());
+    return false;
+  }
+  u_long non_blocking = 1;
+  if (::ioctlsocket(sock, FIONBIO, &non_blocking) != 0) {
+    error = "ioctlsocket(FIONBIO): WSA error " +
+            std::to_string(::WSAGetLastError());
+    ::closesocket(sock);
+    return false;
+  }
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(port);
+  if (::bind(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) !=
+      0) {
+    error = "bind 127.0.0.1:" + std::to_string(port) + ": WSA error " +
+            std::to_string(::WSAGetLastError());
+    ::closesocket(sock);
+    return false;
+  }
+  sockaddr_in bound{};
+  int bound_len = sizeof(bound);
+  if (::getsockname(sock, reinterpret_cast<sockaddr*>(&bound), &bound_len) !=
+          0 ||
+      bound_len < static_cast<int>(sizeof(sockaddr_in)) ||
+      bound.sin_family != AF_INET ||
+      bound.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+    error = "getsockname did not return IPv4 loopback address";
+    ::closesocket(sock);
+    return false;
+  }
+  const uint16_t actual_port = ntohs(bound.sin_port);
+  if (actual_port == 0) {
+    error = "getsockname returned port 0";
+    ::closesocket(sock);
+    return false;
+  }
+  if (!port_file.empty()) {
+    const std::string path{port_file};
+    if (!WritePortFileAtomically(path, actual_port, error)) {
+      ::closesocket(sock);
+      return false;
+    }
+    port_file_ = path;
+    wrote_port_file_ = true;
+  }
+  fd_ = static_cast<int>(sock);
+  bound_port_ = actual_port;
+  return true;
+#else
   const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) {
     error = std::string{"socket: "} + std::strerror(errno);
@@ -191,16 +322,25 @@ bool VirtualDsReceiver::Open(uint16_t port, std::string_view port_file,
   fd_ = fd;
   bound_port_ = actual_port;
   return true;
+#endif
 }
 
 void VirtualDsReceiver::Close() noexcept {
   if (fd_ >= 0) {
+#if defined(_WIN32)
+    ::closesocket(ToSocket(fd_));
+#else
     ::close(fd_);
+#endif
     fd_ = -1;
   }
   bound_port_ = 0;
   if (wrote_port_file_) {
+#if defined(_WIN32)
+    ::_unlink(port_file_.c_str());
+#else
     ::unlink(port_file_.c_str());
+#endif
     wrote_port_file_ = false;
   }
   port_file_.clear();
@@ -216,6 +356,21 @@ std::size_t VirtualDsReceiver::Poll(uint64_t now_us) noexcept {
 
   for (std::size_t i = 0; i < kMaxVirtualDsPacketsPerTick; ++i) {
     sockaddr_in sender{};
+#if defined(_WIN32)
+    int sender_len = sizeof(sender);
+    const int got =
+        ::recvfrom(ToSocket(fd_), reinterpret_cast<char*>(buf.data()),
+                   static_cast<int>(buf.size()), 0,
+                   reinterpret_cast<sockaddr*>(&sender), &sender_len);
+    if (got < 0) {
+      break;
+    }
+    if (sender_len < static_cast<int>(sizeof(sockaddr_in)) ||
+        sender.sin_family != AF_INET ||
+        sender.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+      continue;
+    }
+#else
     socklen_t sender_len = sizeof(sender);
     const ssize_t got =
         ::recvfrom(fd_, buf.data(), buf.size(), 0,
@@ -229,6 +384,7 @@ std::size_t VirtualDsReceiver::Poll(uint64_t now_us) noexcept {
         sender.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
       continue;
     }
+#endif
     if (IngestDatagram(
             std::span<const uint8_t>{buf.data(), static_cast<std::size_t>(got)},
             now_us)) {

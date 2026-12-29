@@ -1,4 +1,8 @@
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -60,8 +64,15 @@ std::vector<introspect::naming::SourceShape> RegistrySourcesForTest(
   if (!reader) return {};
   std::uint64_t best_gen = 0;
   std::vector<introspect::naming::SourceShape> out;
+  const auto self_pid = static_cast<std::uint64_t>(
+#if defined(_WIN32)
+      ::_getpid()
+#else
+      ::getpid()
+#endif
+  );
   for (const auto& row : reader->nodes()) {
-    if (row.name != name || row.pid != static_cast<std::uint64_t>(::getpid()) ||
+    if (row.name != name || row.pid != self_pid ||
         !row.alive || row.generation < best_gen) {
       continue;
     }
@@ -109,7 +120,13 @@ Flags ParseFlags(int argc, char** argv, const char* node_name) {
     }
   }
   Flags flags;
+#if defined(_WIN32)
+  flags.log_path = (std::filesystem::temp_directory_path() /
+                    (std::string{node_name} + ".tlog"))
+                       .string();
+#else
   flags.log_path = std::string{"/tmp/"} + node_name + ".tlog";
+#endif
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--sim") {

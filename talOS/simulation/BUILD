@@ -146,6 +146,10 @@ cc_library(
     name = "virtual_ds",
     srcs = ["virtual_ds.cc"],
     hdrs = ["virtual_ds.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     deps = [
         "//talOS/driver_station",
         "//talOS/driver_station:virtual_ds_wire",

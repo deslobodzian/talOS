@@ -1,9 +1,11 @@
 #pragma once
 
+#if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <cstdio>
@@ -20,34 +22,26 @@
 #include "talOS/memory/residency.h"
 #include "talOS/memory/shm_name.h"
 
+#if defined(_WIN32)
+namespace talos::memory {
+// Maps a ShmObjectName() result to a Windows kernel pagefile-backed section
+// name in the current session namespace.
+inline std::string Win32ShmObjectName(std::string_view mapped) {
+  while (mapped.starts_with('/')) mapped.remove_prefix(1);
+  return "Local\\talos_shm_" + std::string{mapped};
+}
+}  // namespace talos::memory
+#endif
+
 enum class SharedMemoryMode { CREATE, ATTACH };
 
 // A mapping of one named segment: attached when the name exists, created
-// otherwise (mode() says which).
-//
-// Every create runs under the name's creation lock (ShmNameLock,
-// talOS/memory/lock_file.h): a mapping that finds the name absent takes the
-// lock, creates the object exclusively, and keeps the lock until its caller
-// has published the contents (finish_creation()) or given them up
-// (abandon_creation(), which unlinks the object before it releases the lock);
-// a create that fails here unlinks its object before it releases the lock
-// too. Any process that creates the name, or unlinks an object that has
-// published nothing, holds that lock (RTMSQueue's session owner holds it from
-// its look at the name to its own create), so a creator's unlink removes only
-// the object it created. An attach takes no lock. Beyond a failed or
-// abandoned creation a mapping never unlinks the name: who removes a published
-// segment is a lifetime policy of its contents (RTMSQueue's session and
-// attach-count rules in talOS/rtms/rtms.h), not of one mapping. A mapping
-// destroyed still holding the lock releases it as finish_creation() does.
+// otherwise (mode() says which). Every create runs under ShmNameLock until
+// finish_creation() or abandon_creation().
 class SharedMemoryPtr {
  public:
-  SharedMemoryPtr() = default;  // maps nothing; ptr() is null
+  SharedMemoryPtr() = default;
 
-  // Attaches when `name` exists; when absent, takes its name lock and
-  // creates it (mode() CREATE), keeping the lock until finish_creation() or
-  // abandon_creation(). A failed create unlinks the name before the lock is
-  // released. `on_lock_wait` (tests) runs before each wait for a lock another
-  // holder has; a lock held past kNameLockWaitAttempts throws.
   SharedMemoryPtr(std::string_view name, std::size_t size,
                   void (*on_lock_wait)() = nullptr)
       : shm_name_(ShmObjectName(name)), size_(size) {
@@ -56,8 +50,6 @@ class SharedMemoryPtr {
     }
   }
 
-  // Creates `name` under `held`, a lock on it the caller holds (a session
-  // owner); mode() ATTACH only if a process that takes no lock created it.
   SharedMemoryPtr(std::string_view name, std::size_t size,
                   const talos::memory::ShmNameLock& held)
       : shm_name_(ShmObjectName(name)), size_(size) {
@@ -79,8 +71,12 @@ class SharedMemoryPtr {
         size_(std::exchange(other.size_, 0)),
         mode_(std::exchange(other.mode_, SharedMemoryMode::ATTACH)),
         ptr_(std::exchange(other.ptr_, nullptr)),
+#if defined(_WIN32)
+        mapping_handle_(std::exchange(other.mapping_handle_, nullptr)),
+#endif
         creating_(std::exchange(other.creating_, false)),
-        creation_lock_(std::exchange(other.creation_lock_, std::nullopt)) {}
+        creation_lock_(std::exchange(other.creation_lock_, std::nullopt)) {
+  }
 
   SharedMemoryPtr& operator=(SharedMemoryPtr&& other) noexcept {
     if (this != &other) {
@@ -90,34 +86,25 @@ class SharedMemoryPtr {
       size_ = std::exchange(other.size_, 0);
       mode_ = std::exchange(other.mode_, SharedMemoryMode::ATTACH);
       ptr_ = std::exchange(other.ptr_, nullptr);
+#if defined(_WIN32)
+      mapping_handle_ = std::exchange(other.mapping_handle_, nullptr);
+#endif
       creating_ = std::exchange(other.creating_, false);
       creation_lock_ = std::exchange(other.creation_lock_, std::nullopt);
     }
     return *this;
   }
 
-  // The segment's name in the shared-memory namespace (ShmObjectName).
   const std::string& name() const { return shm_name_; }
-
   void* ptr() { return ptr_; }
-
   const void* ptr() const { return ptr_; }
-
   SharedMemoryMode mode() const { return mode_; }
 
-  // CREATE: the contents are published; releases the creation lock this
-  // mapping took (removing its file first in a shared-memory namespace, a
-  // "/~" name, so a namespace leaves none behind). No-op otherwise.
   void finish_creation() noexcept {
     creating_ = false;
     release_creation_lock();
   }
 
-  // CREATE, before finish_creation(): unmaps, unlinks the object under the
-  // creation lock, then releases the lock this mapping took (as
-  // finish_creation() does). No-op otherwise. `unlink`, when given, makes
-  // the unlink instead of shm_unlink (RTMSQueue routes every outright unlink
-  // of its open() through one function).
   void abandon_creation(
       void (*unlink)(const char*) noexcept = nullptr) noexcept {
     if (!creating_) return;
@@ -127,10 +114,30 @@ class SharedMemoryPtr {
   }
 
  private:
-  // Bounded so a real mismatch is still reported promptly: 200 x 250us.
   static constexpr int kAttachAttempts = 200;
   static constexpr long kAttachRetryNs = 250L * 1000L;
 
+  void release_creation_lock() noexcept {
+    if (!creation_lock_) return;
+    if (shm_name_.starts_with("/~")) creation_lock_->RemoveFile();
+    creation_lock_.reset();
+  }
+
+  void unlink_created(void (*unlink)(const char*) noexcept = nullptr) noexcept {
+    if (unlink != nullptr) {
+      unlink(shm_name_.c_str());
+    } else {
+#if !defined(_WIN32)
+      shm_unlink(shm_name_.c_str());
+#endif
+    }
+    release_creation_lock();
+  }
+
+#if defined(_WIN32)
+  int map_ptr(const talos::memory::ShmNameLock* held, void (*on_lock_wait)());
+  void reset() noexcept;
+#else
   static void sleep_attach_retry() noexcept {
     timespec req{0, kAttachRetryNs};
     timespec rem{};
@@ -151,31 +158,6 @@ class SharedMemoryPtr {
     return static_cast<off_t>(size);
   }
 
-  void release_creation_lock() noexcept {
-    if (!creation_lock_) return;
-    if (shm_name_.starts_with("/~")) creation_lock_->RemoveFile();
-    creation_lock_.reset();
-  }
-
-  // A create that failed or was abandoned: unlinks the object this mapping
-  // created, still under the creation lock (this mapping's, or the one the
-  // caller holds), then releases this mapping's lock.
-  void unlink_created(void (*unlink)(const char*) noexcept = nullptr) noexcept {
-    if (unlink != nullptr) {
-      unlink(shm_name_.c_str());
-    } else {
-      shm_unlink(shm_name_.c_str());
-    }
-    release_creation_lock();
-  }
-
-  // Opens the name, attaching when it exists; when absent, takes the name's
-  // creation lock (creation_lock_) and creates it exclusively. A name the
-  // create finds (EEXIST), made meanwhile by another creator, can be gone by
-  // the next attach (ENOENT), unlinked by its last holder or its failed
-  // creator, and is then free to create, so the two are retried; the lock is
-  // released between them. mode_ says which succeeded; -1 with errno set when
-  // neither does. Throws when the lock stays held (ShmNameLock::Acquire).
   int attach_or_create(void (*on_lock_wait)()) {
     for (int attempt = 0; attempt < kAttachAttempts; ++attempt) {
       mode_ = SharedMemoryMode::ATTACH;
@@ -198,9 +180,6 @@ class SharedMemoryPtr {
     return -1;
   }
 
-  // The same under a lock the caller holds, create first: an object the
-  // create finds was made by a process that takes no lock, and is attached
-  // (mode_ ATTACH) for the caller to refuse.
   int create_or_attach() {
     for (int attempt = 0; attempt < kAttachAttempts; ++attempt) {
       mode_ = SharedMemoryMode::CREATE;
@@ -219,8 +198,6 @@ class SharedMemoryPtr {
     return -1;
   }
 
-  // `held`: the name's lock, held by the caller; null to take it here when
-  // the mapping creates.
   int map_ptr(const talos::memory::ShmNameLock* held, void (*on_lock_wait)()) {
     const off_t file_size = to_off_t(size_);
     int shm_fd = -1;
@@ -237,7 +214,6 @@ class SharedMemoryPtr {
           release_creation_lock();
           return -1;
         }
-
         while (ftruncate(shm_fd, file_size) == -1) {
           if (errno == EINTR) continue;
           const int err = errno;
@@ -250,9 +226,7 @@ class SharedMemoryPtr {
         break;
       }
 
-      if (mode_ != SharedMemoryMode::ATTACH) {
-        return -1;
-      }
+      if (mode_ != SharedMemoryMode::ATTACH) return -1;
       if (shm_fd == -1) {
         const int err = errno;
         std::fprintf(stderr, "shm_open failed on attach for %s: %s\n",
@@ -260,17 +234,6 @@ class SharedMemoryPtr {
         return -1;
       }
 
-      // Mapping more than the creator allocated faults on access,
-      // so refuse instead of handing back a landmine.
-      //
-      // shm_open publishes the name before the creator can call
-      // ftruncate, so a peer starting at the same moment can arrive
-      // between the two and measure a segment that is still empty.
-      // That window is microseconds wide; a genuinely wrong segment
-      // stays wrong, so waiting briefly separates the two without
-      // masking either. If the creator fails ftruncate and unlinks
-      // the 0-byte segment, drop the dead inode and re-open so we
-      // can create a fresh segment or attach to a replacement creator.
       struct stat st {};
       bool sized = false;
       bool reopen = false;
@@ -294,9 +257,7 @@ class SharedMemoryPtr {
           reopen = true;
           break;
         }
-        if (attempts_remaining > 0) {
-          sleep_attach_retry();
-        }
+        if (attempts_remaining > 0) sleep_attach_retry();
 #else
         if (attempts_remaining > 0) {
           sleep_attach_retry();
@@ -308,9 +269,7 @@ class SharedMemoryPtr {
 #endif
       }
 
-      if (sized) {
-        break;
-      }
+      if (sized) break;
       if (reopen && attempts_remaining > 0) {
         close(shm_fd);
         continue;
@@ -335,18 +294,12 @@ class SharedMemoryPtr {
       if (created) unlink_created();
       return -1;
     }
-
-    // The Linux Programming Interface — Michael Kerrisk
-    // Says we can close mmap after mapping.
     if (close(shm_fd) == -1) {
       std::perror("failed to close shm_fd");
       munmap(shm_addr, size_);
       if (created) unlink_created();
       return -1;
     }
-
-    // Registered so a realtime loop keeps it resident (residency.h): made
-    // resident here when the process already asked, or when it asks later.
     try {
       talos::memory::TrackMapping(shm_addr, size_);
     } catch (...) {
@@ -368,12 +321,15 @@ class SharedMemoryPtr {
       ptr_ = nullptr;
     }
   }
+#endif
+
   std::string shm_name_{"error"};
   std::size_t size_{0};
   SharedMemoryMode mode_{SharedMemoryMode::CREATE};
   void* ptr_ = nullptr;
-  // CREATE, until finish_creation() or abandon_creation().
+#if defined(_WIN32)
+  void* mapping_handle_ = nullptr;
+#endif
   bool creating_{false};
-  // The name's creation lock, when this mapping took it to create.
   std::optional<talos::memory::ShmNameLock> creation_lock_;
 };

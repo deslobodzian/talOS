@@ -5,7 +5,10 @@ load("@rules_python//python:defs.bzl", "py_library", "py_test")
 
 cc_library(
     name = "shared_memory",
-    srcs = ["shm_name.cc"],
+    srcs = [
+        "shared_memory_ptr.cc",
+        "shm_name.cc",
+    ],
     hdrs = [
         "shared_memory_ptr.h",
         "shm_name.h",
@@ -26,6 +29,7 @@ cc_library(
 # lock use (through //talOS/introspection:lock_file).
 cc_library(
     name = "lock_file",
+    srcs = ["lock_file.cc"],
     hdrs = ["lock_file.h"],
     visibility = ["//talOS:__subpackages__"],
 )

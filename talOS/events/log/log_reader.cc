@@ -1,13 +1,27 @@
 #include "talOS/events/log/log_reader.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -106,7 +120,12 @@ class DescriptorCache {
   // -1 with errno preserved if no descriptor can be opened or evicted.
   int open(const std::string& path) {
     while (true) {
+#if defined(_WIN32)
+      const int fd =
+          ::_open(path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+#else
       const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+#endif
       if (fd >= 0 || (errno != EMFILE && errno != ENFILE)) {
         return fd;
       }
@@ -134,6 +153,21 @@ class FileSource {
   // Adopts `fd`, an open descriptor of `path` (opened by
   // DescriptorCache::open).
   FileSource(std::string path, int fd) : path_{std::move(path)} {
+#if defined(_WIN32)
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (handle == INVALID_HANDLE_VALUE ||
+        ::GetFileInformationByHandle(handle, &info) == 0) {
+      ::_close(fd);
+      throw std::system_error(EIO, std::generic_category(),
+                              "LogReader: GetFileInformationByHandle failed");
+    }
+    size_ = (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32U) |
+            static_cast<std::uint64_t>(info.nFileSizeLow);
+    device_ = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
+    inode_ = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32U) |
+             static_cast<std::uint64_t>(info.nFileIndexLow);
+#else
     struct stat st {};
     if (::fstat(fd, &st) != 0) {
       const int error = errno;
@@ -142,8 +176,9 @@ class FileSource {
                               "LogReader: fstat failed");
     }
     size_ = st.st_size > 0 ? static_cast<std::uint64_t>(st.st_size) : 0;
-    device_ = st.st_dev;
-    inode_ = st.st_ino;
+    device_ = static_cast<std::uint64_t>(st.st_dev);
+    inode_ = static_cast<std::uint64_t>(st.st_ino);
+#endif
     DescriptorCache& cache = DescriptorCache::instance();
     const std::lock_guard lock{cache.mutex()};
     fd_ = fd;
@@ -154,7 +189,11 @@ class FileSource {
     const std::lock_guard lock{cache.mutex()};
     if (fd_ >= 0) {
       cache.held_.erase(held_at_);
+#if defined(_WIN32)
+      ::_close(fd_);
+#else
       ::close(fd_);
+#endif
       fd_ = -1;
     }
   }
@@ -247,13 +286,31 @@ class FileSource {
       throw std::system_error(errno, std::generic_category(),
                               "LogReader: open failed for " + path_);
     }
+#if defined(_WIN32)
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool same =
+        handle != INVALID_HANDLE_VALUE &&
+        ::GetFileInformationByHandle(handle, &info) != 0 &&
+        static_cast<std::uint64_t>(info.dwVolumeSerialNumber) == device_ &&
+        ((static_cast<std::uint64_t>(info.nFileIndexHigh) << 32U) |
+         static_cast<std::uint64_t>(info.nFileIndexLow)) == inode_;
+    if (!same) {
+      ::_close(fd);
+      throw std::runtime_error("LogReader: " + path_ +
+                               " was replaced while it was read (a rotated "
+                               "or rewritten log); read it again");
+    }
+#else
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || st.st_dev != device_ || st.st_ino != inode_) {
+    if (::fstat(fd, &st) != 0 || static_cast<std::uint64_t>(st.st_dev) != device_ ||
+        static_cast<std::uint64_t>(st.st_ino) != inode_) {
       ::close(fd);
       throw std::runtime_error("LogReader: " + path_ +
                                " was replaced while it was read (a rotated "
                                "or rewritten log); read it again");
     }
+#endif
     const std::lock_guard lock{cache.mutex()};
     fd_ = fd;
     hold(cache);
@@ -268,6 +325,32 @@ class FileSource {
     window_.resize(static_cast<std::size_t>(
         std::min<std::uint64_t>(kChunk, size_ - std::min(offset, size_))));
     std::size_t got = 0;
+#if defined(_WIN32)
+    const auto handle = reinterpret_cast<HANDLE>(::_get_osfhandle(fd));
+    if (handle == INVALID_HANDLE_VALUE) {
+      window_.clear();
+      throw std::system_error(EBADF, std::generic_category(),
+                              "LogReader: read failed");
+    }
+    while (got < window_.size()) {
+      OVERLAPPED ov{};
+      const std::uint64_t pos = offset + got;
+      ov.Offset = static_cast<DWORD>(pos & 0xFFFFFFFFULL);
+      ov.OffsetHigh = static_cast<DWORD>(pos >> 32U);
+      DWORD bytes_read = 0;
+      const DWORD want = static_cast<DWORD>(
+          std::min<std::size_t>(window_.size() - got, INT_MAX));
+      if (::ReadFile(handle, window_.data() + got, want, &bytes_read, &ov) ==
+          0) {
+        if (::GetLastError() == ERROR_HANDLE_EOF) break;
+        window_.resize(got);
+        throw std::system_error(EIO, std::generic_category(),
+                                "LogReader: read failed");
+      }
+      if (bytes_read == 0) break;
+      got += static_cast<std::size_t>(bytes_read);
+    }
+#else
     while (got < window_.size()) {
       const ssize_t n = ::pread(fd, window_.data() + got, window_.size() - got,
                                 static_cast<off_t>(offset + got));
@@ -281,6 +364,7 @@ class FileSource {
       if (n == 0) break;  // Shrank under us: what is there is the file.
       got += static_cast<std::size_t>(n);
     }
+#endif
     window_.resize(got);
   }
 
@@ -290,8 +374,8 @@ class FileSource {
   std::size_t pin_count_{0};  // guarded by DescriptorCache::mutex_
   std::list<FileSource*>::iterator held_at_;  // valid while fd_ >= 0
   std::uint64_t size_{0};
-  dev_t device_{};
-  ino_t inode_{};
+  std::uint64_t device_{0};
+  std::uint64_t inode_{0};
   std::uint64_t window_offset_{0};
   std::vector<std::byte> window_;
 };
@@ -304,7 +388,11 @@ bool DescriptorCache::evict_oldest() {
     const int fd = candidate->fd_;
     candidate->fd_ = -1;
     held_.erase(it);
+#if defined(_WIN32)
+    ::_close(fd);
+#else
     ::close(fd);
+#endif
     return true;
   }
   return false;
@@ -459,7 +547,13 @@ class LogStream {
     }
   }
   ~LogStream() {
-    if (fd_ >= 0) ::close(fd_);
+    if (fd_ >= 0) {
+#if defined(_WIN32)
+      ::_close(fd_);
+#else
+      ::close(fd_);
+#endif
+    }
   }
   LogStream(const LogStream&) = delete;
   LogStream& operator=(const LogStream&) = delete;
@@ -471,7 +565,13 @@ class LogStream {
   std::size_t read(std::span<std::byte> out) {
     std::size_t got = 0;
     while (got < out.size()) {
+#if defined(_WIN32)
+      const unsigned int want = static_cast<unsigned int>(
+          std::min<std::size_t>(out.size() - got, INT_MAX));
+      const int n = ::_read(fd_, out.data() + got, want);
+#else
       const ssize_t n = ::read(fd_, out.data() + got, out.size() - got);
+#endif
       if (n < 0) {
         if (errno == EINTR) continue;
         throw std::system_error(errno, std::generic_category(),

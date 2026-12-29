@@ -1,9 +1,12 @@
 #include "talOS/node/testing.h"
 
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -11,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -30,6 +34,32 @@ namespace {
 // in a test as under talos::Run. Removed with the Sim.
 std::string WriteTempConfig(std::string_view toml) {
   const char* dir = std::getenv("TEST_TMPDIR");
+#if defined(_WIN32)
+  const std::filesystem::path base =
+      (dir != nullptr && *dir != '\0') ? std::filesystem::path{dir}
+                                       : std::filesystem::temp_directory_path();
+  std::random_device rng;
+  constexpr int kMaxAttempts = 128;
+  constexpr char kHex[] = "0123456789abcdef";
+  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+    const std::uint64_t val =
+        (static_cast<std::uint64_t>(rng()) << 32U) ^ rng();
+    std::string name = "talos_sim_";
+    for (int i = 0; i < 12; ++i) {
+      name.push_back(kHex[(val >> (4U * i)) & 0xFU]);
+    }
+    name += ".toml";
+    const std::filesystem::path candidate = base / name;
+    if (std::filesystem::exists(candidate)) continue;
+    std::ofstream out{candidate, std::ios::binary | std::ios::trunc};
+    if (!out) continue;
+    out.write(toml.data(), static_cast<std::streamsize>(toml.size()));
+    out.close();
+    if (out) return candidate.string();
+  }
+  throw std::runtime_error("Sim: cannot create temp config in " +
+                           base.string());
+#else
   std::string pattern = (std::filesystem::path{dir != nullptr ? dir : "/tmp"} /
                          "talos_sim_XXXXXX.toml")
                             .string();
@@ -38,6 +68,7 @@ std::string WriteTempConfig(std::string_view toml) {
   ::close(fd);
   std::ofstream{pattern} << toml;
   return pattern;
+#endif
 }
 
 // Byte topics by name: the newest message on each, once there is one.

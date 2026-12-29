@@ -8,6 +8,7 @@ Held to the C++ header by //talOS/introspection:lock_file_test.
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 from talOS.memory.shm_name import shm_name
 
@@ -27,6 +28,8 @@ def lock_directory(env=None, *, namespace=None):
             test_tmpdir = source.get("TEST_TMPDIR")
             if test_tmpdir:
                 return Path(test_tmpdir)
+    if sys.platform == "win32":
+        return Path(tempfile.gettempdir())
     if sys.platform.startswith("linux") and os.path.isdir("/dev/shm"):
         return Path("/dev/shm")
     return Path("/tmp")

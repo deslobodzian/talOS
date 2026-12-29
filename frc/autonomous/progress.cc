@@ -1,9 +1,19 @@
 #include "frc/autonomous/progress.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -15,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <span>
@@ -29,10 +40,30 @@ constexpr std::uint64_t kFnv1a64Prime = 1099511628211ULL;
 constexpr int kTopNibbleShiftBits = 60;
 constexpr int kNibbleBits = 4;
 constexpr std::uint64_t kNibbleMask = 0xfu;
+#if !defined(_WIN32)
 constexpr mode_t kProgressShmMode = S_IRUSR | S_IWUSR;
+#endif
 
 #if defined(__APPLE__)
 constexpr std::size_t kBootUuidBufferBytes = 64;
+#endif
+
+#if defined(_WIN32)
+std::filesystem::path ProgressBackingFile(std::string_view mapped_name) {
+  std::string_view stripped = mapped_name;
+  while (stripped.starts_with('/')) stripped.remove_prefix(1);
+  std::filesystem::path dir;
+  if (std::getenv("TALOS_SHM_NAMESPACE") == nullptr) {
+    if (const char* test = std::getenv("TEST_TMPDIR");
+        test != nullptr && *test != '\0') {
+      dir = test;
+    }
+  }
+  if (dir.empty()) {
+    dir = std::filesystem::temp_directory_path();
+  }
+  return dir / ("talos-progress-" + std::string{stripped} + ".shm");
+}
 #endif
 
 }  // namespace
@@ -88,6 +119,33 @@ std::string ProgressShmName(std::string_view object) {
 }
 
 std::uint64_t BootId() {
+#if defined(_WIN32)
+  // NtQuerySystemInformation(SystemTimeOfDayInformation = 3) starts with
+  // LARGE_INTEGER BootTime (100 ns ticks), fixed at OS boot for the session.
+  struct SystemTimeOfDayInfo {
+    LARGE_INTEGER boot_time;
+    std::uint8_t rest[40];
+  };
+  constexpr ULONG kSystemTimeOfDayInformation = 3;
+  using NtQuerySystemInformationFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+  if (HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll"); ntdll != nullptr) {
+    const auto query = reinterpret_cast<NtQuerySystemInformationFn>(
+        ::GetProcAddress(ntdll, "NtQuerySystemInformation"));
+    if (query != nullptr) {
+      SystemTimeOfDayInfo info{};
+      if (query(kSystemTimeOfDayInformation, &info, sizeof(info), nullptr) >=
+              0 &&
+          info.boot_time.QuadPart != 0) {
+        const auto boot = static_cast<std::uint64_t>(info.boot_time.QuadPart);
+        const std::uint64_t hash = Fnv1a64(
+            std::as_bytes(std::span<const std::uint64_t, 1>{&boot, 1}),
+            kFnv1a64OffsetBasis);
+        return hash | 1ULL;
+      }
+    }
+  }
+  throw std::runtime_error("autonomous: no boot id");
+#else
   std::string id;
 #if defined(__APPLE__)
   // Per-boot UUID rather than kern.boottime, which moves on NTP clock steps.
@@ -106,17 +164,74 @@ std::uint64_t BootId() {
   const std::uint64_t hash =
       Fnv1a64(std::as_bytes(std::span<const char>{id}), kFnv1a64OffsetBasis);
   return hash | 1ULL;
+#endif
 }
 
 bool UnlinkProgressShm(std::string_view object_name) {
   const std::string name = ProgressShmName(object_name);
+#if defined(_WIN32)
+  const auto path = ProgressBackingFile(name);
+  return ::DeleteFileW(path.c_str()) != 0;
+#else
   return ::shm_unlink(name.c_str()) == 0;
+#endif
 }
 
 namespace detail {
 
 MappedProgressShm OpenProgressShm(std::string_view object_name,
                                   std::size_t size_bytes) {
+#if defined(_WIN32)
+  if (size_bytes == 0 ||
+      size_bytes > static_cast<std::size_t>(std::numeric_limits<LONGLONG>::max())) {
+    throw std::invalid_argument("autonomous: invalid progress shm size");
+  }
+  const std::string name = ProgressShmName(object_name);
+  const auto path = ProgressBackingFile(name);
+  const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, share,
+                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("autonomous: open progress failed");
+  }
+  LARGE_INTEGER current_size{};
+  if (::GetFileSizeEx(file, &current_size) == 0) {
+    ::CloseHandle(file);
+    throw std::runtime_error("autonomous: stat progress failed");
+  }
+  bool damaged = false;
+  if (current_size.QuadPart != 0 &&
+      static_cast<std::uint64_t>(current_size.QuadPart) < size_bytes) {
+    damaged = true;
+    current_size.QuadPart = 0;
+  }
+  if (current_size.QuadPart == 0) {
+    LARGE_INTEGER target{};
+    target.QuadPart = static_cast<LONGLONG>(size_bytes);
+    if (::SetFilePointerEx(file, target, nullptr, FILE_BEGIN) == 0 ||
+        ::SetEndOfFile(file) == 0) {
+      ::CloseHandle(file);
+      throw std::runtime_error("autonomous: size progress failed");
+    }
+  }
+  HANDLE mapping =
+      ::CreateFileMappingW(file, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+  ::CloseHandle(file);
+  if (mapping == nullptr) {
+    throw std::runtime_error("autonomous: map progress failed");
+  }
+  void* memory = ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_bytes);
+  ::CloseHandle(mapping);
+  if (memory == nullptr) {
+    throw std::runtime_error("autonomous: map progress failed");
+  }
+  return MappedProgressShm{
+      .memory = memory,
+      .size_bytes = size_bytes,
+      .size_damaged = damaged,
+  };
+#else
   if (size_bytes == 0 || size_bytes > static_cast<std::size_t>(
                                           std::numeric_limits<off_t>::max())) {
     throw std::invalid_argument("autonomous: invalid progress shm size");
@@ -161,11 +276,16 @@ MappedProgressShm OpenProgressShm(std::string_view object_name,
       .size_bytes = size_bytes,
       .size_damaged = damaged,
   };
+#endif
 }
 
 void CloseProgressShm(void* memory, std::size_t size_bytes) noexcept {
   if (memory != nullptr && size_bytes > 0) {
+#if defined(_WIN32)
+    ::UnmapViewOfFile(memory);
+#else
     ::munmap(memory, size_bytes);
+#endif
   }
 }
 

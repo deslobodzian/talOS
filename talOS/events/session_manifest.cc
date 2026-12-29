@@ -1,8 +1,14 @@
 #include "talOS/events/session_manifest.h"
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <array>
 #include <cerrno>
@@ -164,12 +170,45 @@ std::optional<std::string> ReadText(const std::filesystem::path& directory) {
     explicit ScopedFd(int descriptor) : fd{descriptor} {}
     int fd{-1};
     ~ScopedFd() {
-      if (fd >= 0) ::close(fd);
+      if (fd >= 0) {
+#if defined(_WIN32)
+        ::_close(fd);
+#else
+        ::close(fd);
+#endif
+      }
     }
     ScopedFd(const ScopedFd&) = delete;
     ScopedFd& operator=(const ScopedFd&) = delete;
   };
   const std::filesystem::path path = directory / kFileName;
+#if defined(_WIN32)
+  const ScopedFd file{
+      ::_open(path.string().c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT)};
+  if (file.fd < 0) return std::nullopt;
+  struct _stat64 sb {};
+  if (::_fstat64(file.fd, &sb) != 0 || (sb.st_mode & _S_IFREG) == 0 ||
+      sb.st_size < 0 ||
+      static_cast<std::uintmax_t>(sb.st_size) > kMaxManifestBytes) {
+    return std::nullopt;
+  }
+  std::string text;
+  text.reserve(static_cast<std::size_t>(sb.st_size));
+  std::array<char, kReadChunkBytes> chunk{};
+  for (;;) {
+    const int got = ::_read(file.fd, chunk.data(),
+                            static_cast<unsigned int>(chunk.size()));
+    if (got == 0) break;
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return std::nullopt;
+    }
+    const auto got_size = static_cast<std::size_t>(got);
+    if (got_size > kMaxManifestBytes - text.size()) return std::nullopt;
+    text.append(chunk.data(), got_size);
+  }
+  return text;
+#else
   const ScopedFd file{::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC)};
   if (file.fd < 0) return std::nullopt;
   struct stat sb {};
@@ -192,6 +231,7 @@ std::optional<std::string> ReadText(const std::filesystem::path& directory) {
     text.append(chunk.data(), got_size);
   }
   return text;
+#endif
 }
 
 }  // namespace talos::event::session_manifest

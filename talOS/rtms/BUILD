@@ -41,6 +41,10 @@ cc_library(
     name = "wake",
     srcs = ["wake.cc"],
     hdrs = ["wake.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     visibility = _TRANSPORT_VISIBILITY,
 )
 

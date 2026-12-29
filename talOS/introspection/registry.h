@@ -5,7 +5,9 @@
 // Target selections, wake loss, and flags. Readers map read-only without locks,
 // using generation + sample_seq seqlocks. Layout version is in kRegistryPath.
 
+#if !defined(_WIN32)
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -28,7 +30,7 @@ namespace talos::introspect {
 // Bumped on any shared-memory layout change; encoded in kRegistryPath.
 inline constexpr std::uint32_t kRegistryVersion = 7;
 inline constexpr const char* kRegistryPath = "/talos_registry.7";
-inline constexpr mode_t kRegistryMode = 0666;
+inline constexpr unsigned int kRegistryMode = 0666;
 inline constexpr std::uint64_t kMagic = 0x74616c4f53726567ull;  // "talOSreg"
 
 inline constexpr std::size_t kMaxNodes = 32;
@@ -178,6 +180,9 @@ class RegistryMapping {
   void map(bool read_only, const RegistryTestHooks* test_hooks);
   std::string path_;
   RegistryHeader* header_{nullptr};
+#if defined(_WIN32)
+  void* mapping_handle_{nullptr};
+#endif
 };
 
 void PrepareRegistry(std::string_view path = kRegistryPath,

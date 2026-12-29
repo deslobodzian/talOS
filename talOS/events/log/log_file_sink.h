@@ -14,6 +14,14 @@
 
 namespace talos::event::log {
 
+#if defined(_WIN32)
+using FileMode = int;
+using SignedSize = std::ptrdiff_t;
+#else
+using FileMode = mode_t;
+using SignedSize = ssize_t;
+#endif
+
 // The marker a byte-capped writer leaves next to its log (see
 // LogWriterOptions::max_bytes).
 inline std::string CappedMarkerPath(std::string_view log_path) {
@@ -25,14 +33,14 @@ inline std::string CappedMarkerPath(std::string_view log_path) {
 // corresponding POSIX / process::DurableSync functions directly, and
 // std::chrono::steady_clock::now for `now`, the time last_sync() records.
 struct LogFileSinkOps {
-  std::function<int(const char* path, int flags, mode_t mode)> open;
+  std::function<int(const char* path, int flags, FileMode mode)> open;
   std::function<int(int fd)> close;
   std::function<int(int fd)> durable_sync;
   std::function<int(int fd)> periodic_sync;
   std::function<int(const char* from, const char* to)> rename;
   std::function<int(const char* path)> unlink;
   std::function<std::chrono::steady_clock::time_point()> now;
-  std::function<ssize_t(int fd, const void* data, std::size_t size)> write;
+  std::function<SignedSize(int fd, const void* data, std::size_t size)> write;
 };
 
 // Owns the on-disk log file descriptor, segment rotation, durable/periodic
@@ -104,8 +112,9 @@ class LogFileSink {
   bool head_dropped() const noexcept { return head_dropped_.load(); }
 
  private:
-  int sys_open(const char* path, int flags, mode_t mode) const noexcept;
-  ssize_t sys_write(int fd, const void* data, std::size_t size) const noexcept;
+  int sys_open(const char* path, int flags, FileMode mode) const noexcept;
+  SignedSize sys_write(int fd, const void* data,
+                       std::size_t size) const noexcept;
   int sys_close(int fd) const noexcept;
   int sys_durable_sync(int fd) const noexcept;
   int sys_periodic_sync(int fd) const noexcept;

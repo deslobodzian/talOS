@@ -1,7 +1,17 @@
 #include "talOS/memory/residency.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -37,8 +47,15 @@ std::atomic<bool> reported_late_failure{false};
 
 std::size_t PageSize() {
   static const std::size_t page = [] {
+#if defined(_WIN32)
+    SYSTEM_INFO info{};
+    ::GetSystemInfo(&info);
+    return info.dwPageSize > 0 ? static_cast<std::size_t>(info.dwPageSize)
+                               : std::size_t{4096};
+#else
     const long size = ::sysconf(_SC_PAGESIZE);
     return size > 0 ? static_cast<std::size_t>(size) : std::size_t{4096};
+#endif
   }();
   return page;
 }
@@ -53,14 +70,19 @@ int MakeResident(void* address, std::size_t size) noexcept {
   auto* bytes = static_cast<unsigned char*>(address);
   const std::size_t page = PageSize();
   for (std::size_t offset = 0;;) {
-    __atomic_fetch_or(bytes + offset, static_cast<unsigned char>(0),
-                      __ATOMIC_RELAXED);
+    std::atomic_ref<unsigned char>{*(bytes + offset)}.fetch_or(
+        static_cast<unsigned char>(0), std::memory_order_relaxed);
     if (size - offset <= page) break;
     offset += page;
   }
-  __atomic_fetch_or(bytes + size - 1, static_cast<unsigned char>(0),
-                    __ATOMIC_RELAXED);
+  std::atomic_ref<unsigned char>{*(bytes + size - 1)}.fetch_or(
+      static_cast<unsigned char>(0), std::memory_order_relaxed);
+#if defined(_WIN32)
+  if (::VirtualLock(address, size) != 0) return 0;
+  return ::GetLastError() == ERROR_WORKING_SET_QUOTA ? ENOMEM : EPERM;
+#else
   return ::mlock(address, size) == 0 ? 0 : errno;
+#endif
 }
 
 Residency KeepMappingsResident() noexcept {

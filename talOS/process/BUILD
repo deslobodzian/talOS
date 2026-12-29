@@ -9,6 +9,10 @@ cc_library(
         ":stop_drain_hook",
         "//talOS/memory:residency",
     ],
+    linkopts = select({
+        "@platforms//os:windows": ["ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
     deps = [":realtime_outcome"],
 )

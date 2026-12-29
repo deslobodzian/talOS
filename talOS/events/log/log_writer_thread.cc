@@ -1,18 +1,70 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <mutex>
 #include <thread>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "talOS/events/log/log_writer_internal.h"
 #include "talOS/process/process.h"
 
 namespace talos::event::log {
 
-#if defined(__APPLE__)
+#if defined(_WIN32)
+
+LogWriter::Wakeup::Wakeup() noexcept
+    : semaphore_{::CreateSemaphoreW(nullptr, 0, LONG_MAX, nullptr)} {}
+
+LogWriter::Wakeup::~Wakeup() {
+  if (semaphore_ != nullptr) ::CloseHandle(semaphore_);
+}
+
+void LogWriter::Wakeup::post() noexcept {
+  if (semaphore_ != nullptr) ::ReleaseSemaphore(semaphore_, 1, nullptr);
+}
+
+void LogWriter::Wakeup::wait_until(
+    std::chrono::steady_clock::time_point deadline) noexcept {
+  if (semaphore_ == nullptr) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (deadline <= now) {
+    static_cast<void>(try_wait());
+    return;
+  }
+  const auto remaining_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+          .count();
+  const DWORD timeout_ms =
+      remaining_ms <= 0
+          ? DWORD{1}
+          : static_cast<DWORD>(std::min<std::int64_t>(
+                remaining_ms, static_cast<std::int64_t>(INFINITE - 1)));
+  ::WaitForSingleObject(semaphore_, timeout_ms);
+}
+
+bool LogWriter::Wakeup::try_wait() noexcept {
+  return semaphore_ != nullptr &&
+         ::WaitForSingleObject(semaphore_, 0) == WAIT_OBJECT_0;
+}
+
+void LogWriter::Wakeup::wait() noexcept {
+  if (semaphore_ != nullptr) ::WaitForSingleObject(semaphore_, INFINITE);
+}
+
+#elif defined(__APPLE__)
 
 LogWriter::Wakeup::Wakeup() noexcept
     : semaphore_{::dispatch_semaphore_create(0)} {}

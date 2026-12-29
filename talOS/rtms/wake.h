@@ -14,8 +14,10 @@
 // (ReclaimDeadWakeFiles), and a receiver that finds its own file gone right
 // after its bind binds afresh.
 
+#if !defined(_WIN32)
 #include <sys/socket.h>
 #include <sys/un.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -48,6 +50,11 @@ class WakeReceiver {
 
   int fd_{-1};
   std::uint64_t id_{0};
+#if defined(_WIN32)
+  // Named kernel event held open while this receiver is alive so senders can
+  // detect RECEIVER_GONE without stale files on crash.
+  void* event_handle_{nullptr};
+#endif
 };
 
 // How old (inode change time, wall-clock seconds) a socket file must be
@@ -98,8 +105,13 @@ struct WakeStatus {
 // Precomputed destination for an unconnected WakeSender::send().
 struct WakeTarget {
   std::uint64_t id{0};
+#if defined(_WIN32)
+  std::uint16_t port{0};
+  wchar_t event_name[40]{};
+#else
   sockaddr_un address{};
   socklen_t length{0};
+#endif
 };
 
 // The notifying side: one shared unconnected non-blocking AF_UNIX SOCK_DGRAM

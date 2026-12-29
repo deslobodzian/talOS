@@ -1,4 +1,14 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#else
 #include <sys/select.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -314,6 +324,27 @@ int HardwareNode::Run(int duration_s) {
           const uint64_t cur_us = clock_us();
           if (cur_us >= until_us) break;
           const uint64_t rem_us = until_us - cur_us;
+#if defined(_WIN32)
+          const int timeout_ms = static_cast<int>(
+              std::min<uint64_t>(std::max<uint64_t>(1, (rem_us + 999) / 1000),
+                                 static_cast<uint64_t>(
+                                     std::numeric_limits<int>::max())));
+          if (stop_fd >= 0) {
+            WSAPOLLFD pfd{};
+            pfd.fd = static_cast<SOCKET>(static_cast<std::uintptr_t>(stop_fd));
+            pfd.events = POLLRDNORM;
+            const int rc = ::WSAPoll(&pfd, 1, timeout_ms);
+            if (rc > 0 &&
+                (pfd.revents & (POLLRDNORM | POLLHUP | POLLERR)) != 0) {
+              static_cast<void>(talos::process::ConsumeStopWake());
+              stop_woke = true;
+              break;
+            }
+            if (rc == 0 || rc < 0) break;
+          } else {
+            break;
+          }
+#else
           timespec ts{
               .tv_sec = static_cast<time_t>(rem_us / kUsPerS),
               .tv_nsec = static_cast<long>((rem_us % kUsPerS) * kNsPerUs),
@@ -333,6 +364,7 @@ int HardwareNode::Run(int duration_s) {
             break;
           }
           if (rc == 0 || (rc < 0 && errno != EINTR)) break;
+#endif
         }
         if (!stop_woke && !wait.ignore_input) ++s.wakeups_.deadline;
       }

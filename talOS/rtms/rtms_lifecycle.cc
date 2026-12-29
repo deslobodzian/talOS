@@ -1,12 +1,24 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <sys/types.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +30,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "talOS/memory/lock_file.h"
@@ -39,19 +52,30 @@ static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
               "bumped in a forked child, where only lock-free operations are "
               "safe");
 
+#if !defined(_WIN32)
 void BumpForkGeneration() {
   fork_generation.fetch_add(1, std::memory_order_relaxed);
 }
+#endif
 
 }  // namespace
 
-std::uint64_t OwnPid() { return static_cast<std::uint64_t>(::getpid()); }
+std::uint64_t OwnPid() {
+#if defined(_WIN32)
+  return static_cast<std::uint64_t>(::GetCurrentProcessId());
+#else
+  return static_cast<std::uint64_t>(::getpid());
+#endif
+}
 
 std::uint64_t ForkGeneration() {
   return fork_generation.load(std::memory_order_relaxed);
 }
 
 std::uint64_t RegisterForkGeneration() {
+#if defined(_WIN32)
+  return ForkGeneration();
+#else
   static const bool registered =
       ::pthread_atfork(nullptr, nullptr, &BumpForkGeneration) == 0;
   if (!registered) {
@@ -60,6 +84,7 @@ std::uint64_t RegisterForkGeneration() {
         "off its parent's queues");
   }
   return ForkGeneration();
+#endif
 }
 
 std::uint64_t OwnProcess() { return talos::OwnProcessWord(); }
@@ -102,7 +127,9 @@ using talos::rtms_detail::OwnProcess;
 using talos::rtms_detail::ProcessAlive;
 using talos::rtms_detail::RegisterForkGeneration;
 
+#if !defined(_WIN32)
 constexpr mode_t kShmOpenMode = 0666;
+#endif
 constexpr std::size_t kMaxTopicNameBytes = 30;
 constexpr unsigned kSegmentIdHighShift = 32;
 constexpr unsigned kSegmentIdPidShift = 16;
@@ -159,13 +186,30 @@ static_assert(sizeof(HeaderPrefix) ==
 // segment still being created: if it is absent, too small for the prefix, or
 // has not published magic yet, open() proceeds to SharedMemoryPtr.
 void ThrowIfVersionMismatch(const std::string& path) {
+  std::optional<std::uint64_t> version;
+#if defined(_WIN32)
+  const std::string win_name =
+      talos::memory::Win32ShmObjectName(ShmObjectName(path));
+  if (HANDLE handle = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
+      handle != nullptr) {
+    if (void* mapped =
+            ::MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(HeaderPrefix));
+        mapped != nullptr) {
+      const auto* prefix = static_cast<const HeaderPrefix*>(mapped);
+      if (prefix->magic.load(std::memory_order_acquire) == kRtmsMagic) {
+        version = prefix->version;
+      }
+      ::UnmapViewOfFile(mapped);
+    }
+    ::CloseHandle(handle);
+  }
+#else
   int fd = -1;
   do {
     fd = ::shm_open(ShmObjectName(path).c_str(), O_RDONLY, kShmOpenMode);
   } while (fd == -1 && errno == EINTR);
   if (fd == -1) return;
   struct stat info {};
-  std::optional<std::uint64_t> version;
   int fstat_rc = -1;
   do {
     fstat_rc = ::fstat(fd, &info);
@@ -183,15 +227,19 @@ void ThrowIfVersionMismatch(const std::string& path) {
     }
   }
   ::close(fd);
-  const std::uint64_t found_version = version.value_or(kRtmsVersion);
-  if (found_version != kRtmsVersion) {
-    throw VersionMismatchError(path, found_version);
+#endif
+  if (const std::uint64_t found = version.value_or(kRtmsVersion);
+      found != kRtmsVersion) {
+    throw VersionMismatchError(path, found);
   }
 }
 
 // Sleeps one retry interval against an absolute monotonic deadline so signal
 // delivery (EINTR) neither collapses the wait nor livelocks relative restarts.
 void SleepInitRetry() noexcept {
+#if defined(_WIN32)
+  std::this_thread::sleep_for(std::chrono::nanoseconds{kInitRetryNs});
+#else
   const auto now_ns = [] {
     timespec now{};
     ::clock_gettime(CLOCK_MONOTONIC, &now);
@@ -206,6 +254,7 @@ void SleepInitRetry() noexcept {
                  static_cast<long>(remaining % kNanosPerSecond)};
     if (::nanosleep(&req, nullptr) == 0 || errno != EINTR) return;
   }
+#endif
 }
 
 std::string ValidatePath(std::string_view path) {
@@ -247,6 +296,25 @@ class HeaderView {
 
   explicit HeaderView(const std::string& path, Access access = Access::kRead) {
     const bool write = access == Access::kWrite;
+#if defined(_WIN32)
+    const std::string win_name =
+        talos::memory::Win32ShmObjectName(ShmObjectName(path));
+    const DWORD map_access = write ? FILE_MAP_ALL_ACCESS : FILE_MAP_READ;
+    HANDLE handle = ::OpenFileMappingA(map_access, FALSE, win_name.c_str());
+    if (handle == nullptr) {
+      const DWORD err = ::GetLastError();
+      failed_ = err != ERROR_FILE_NOT_FOUND;
+      error_ = err == ERROR_ACCESS_DENIED ? EACCES : EIO;
+      return;
+    }
+    present_ = true;
+    void* mapped = ::MapViewOfFile(handle, map_access, 0, 0, sizeof(RTMSHeader));
+    ::CloseHandle(handle);
+    if (mapped != nullptr) {
+      header_ = static_cast<RTMSHeader*>(mapped);
+      writable_ = write;
+    }
+#else
     int fd = -1;
     do {
       fd = ::shm_open(ShmObjectName(path).c_str(), write ? O_RDWR : O_RDONLY,
@@ -290,10 +358,15 @@ class HeaderView {
       }
     }
     ::close(fd);
+#endif
   }
   ~HeaderView() {
     if (header_ != nullptr) {
+#if defined(_WIN32)
+      ::UnmapViewOfFile(header_);
+#else
       ::munmap(header_, sizeof(RTMSHeader));
+#endif
     }
   }
   HeaderView(const HeaderView&) = delete;
@@ -375,7 +448,13 @@ bool UnlinkIfSame(const std::string& path, std::uint64_t segment_id,
     if (!same) return true;
   }
   if (on_verified != nullptr) on_verified(segment_id);
+#if defined(_WIN32)
+  // Pagefile-backed Windows sections disappear automatically once the last
+  // mapping handle closes; there is no separate unlink syscall.
+  return true;
+#else
   return ::shm_unlink(ShmObjectName(path).c_str()) == 0 || errno == ENOENT;
+#endif
 }
 
 // Run by a claimant whose UnlinkIfSame() returned false, while it still maps
@@ -440,7 +519,9 @@ void (*RTMSQueue::on_outright_unlink_)(const char*) = nullptr;
 
 void RTMSQueue::UnlinkOutright(const char* name) noexcept {
   if (on_outright_unlink_ != nullptr) on_outright_unlink_(name);
+#if !defined(_WIN32)
   (void)::shm_unlink(name);
+#endif
 }
 int RTMSQueue::name_lock_wait_attempts_ = kNameLockWaitAttempts;
 int RTMSQueue::claimant_wait_attempts_ = kClaimantWaitAttempts;

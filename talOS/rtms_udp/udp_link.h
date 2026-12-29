@@ -4,7 +4,9 @@
 // (REQ-CONTRACT-03, REQ-RT-06). Enforces MTU bounds and peer address checks
 // without heap allocations on Send/Receive.
 
+#if !defined(_WIN32)
 #include <netinet/in.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -82,7 +84,12 @@ class UdpLink {
   std::uint32_t bind_addr_be_{0};
   std::uint16_t requested_bind_port_{0};
   std::uint16_t bound_port_{0};
+#if defined(_WIN32)
+  std::uint32_t peer_addr_be_{0};
+  std::uint16_t peer_port_be_{0};
+#else
   sockaddr_in peer_addr_{};
+#endif
   int last_send_error_{0};
   int last_recv_error_{0};
   std::uint64_t oversized_drops_count_{0};

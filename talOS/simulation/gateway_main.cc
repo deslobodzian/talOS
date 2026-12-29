@@ -1,7 +1,12 @@
 #include "talOS/simulation/gateway_main.h"
 
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -88,9 +93,13 @@ static_assert(talos::simulation::NextTickDeadline(
 // instead of hanging or allocating without bound.
 std::optional<int64_t> ReadScheduleStartFile(const std::string& path) {
   int fd = -1;
+#if defined(_WIN32)
+  fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+#else
   do {
     fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
   } while (fd < 0 && errno == EINTR);
+#endif
   if (fd < 0) {
     const int err = errno;
     if (err == ENOENT) return std::nullopt;
@@ -99,7 +108,12 @@ std::optional<int64_t> ReadScheduleStartFile(const std::string& path) {
   std::array<char, kScheduleStartBufferBytes> buf{};
   std::size_t total = 0;
   while (total < buf.size()) {
+#if defined(_WIN32)
+    const int got = ::_read(fd, buf.data() + total,
+                            static_cast<unsigned int>(buf.size() - total));
+#else
     const ssize_t got = ::read(fd, buf.data() + total, buf.size() - total);
+#endif
     if (got > 0) {
       total += static_cast<std::size_t>(got);
       continue;
@@ -107,13 +121,21 @@ std::optional<int64_t> ReadScheduleStartFile(const std::string& path) {
     if (got == 0) break;
     const int err = errno;
     if (err == EINTR) continue;
+#if defined(_WIN32)
+    ::_close(fd);
+#else
     ::close(fd);
+#endif
     if (err == EAGAIN || err == EWOULDBLOCK) {
       throw std::runtime_error(path + ": schedule start file is not readable");
     }
     throw std::runtime_error(path + ": " + std::strerror(err));
   }
+#if defined(_WIN32)
+  ::_close(fd);
+#else
   ::close(fd);
+#endif
   try {
     return talos::simulation::ParseScheduleStart(
         std::string{buf.data(), total});

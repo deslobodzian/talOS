@@ -5,6 +5,7 @@
 // logging/replay, --sim enforcement, status, protocol logging, clock-probe
 // bounds, configuration retry, and NextDutyUs cross the socket.
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 #include <unistd.h>

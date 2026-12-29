@@ -218,21 +218,28 @@ cc_test(
     ],
 )
 
-# Platform readiness backend. kqueue on macOS, epoll_pwait2 on Linux; the
-# concrete type is picked at compile time so there is no virtual dispatch.
+# Platform readiness backend. kqueue on macOS, epoll_pwait2 on Linux, Win32
+# WaitForMultipleObjects + WSAPoll on Windows; the concrete type is picked at
+# compile time so there is no virtual dispatch.
 cc_library(
     name = "events_os",
     srcs = select({
         "@platforms//os:macos": ["os/kqueue_poller.cc"],
         "@platforms//os:linux": ["os/epoll_poller.cc"],
+        "@platforms//os:windows": ["os/win32_poller.cc"],
     }),
     hdrs = select({
         "@platforms//os:macos": ["os/kqueue_poller.h"],
         "@platforms//os:linux": ["os/epoll_poller.h"],
+        "@platforms//os:windows": ["os/win32_poller.h"],
     }) + [
         "os/poller.h",
         "wake_channel_wait.h",
     ],
+    linkopts = select({
+        "@platforms//os:windows": ["ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     visibility = _FRAMEWORK_VISIBILITY,
     deps = [
         ":events_core",
