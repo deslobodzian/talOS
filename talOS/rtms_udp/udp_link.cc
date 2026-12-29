@@ -105,7 +105,8 @@ UdpLink::UdpLink(UdpLink&& other) noexcept
       last_recv_error_{other.last_recv_error_},
       oversized_drops_count_{other.oversized_drops_count_},
       peer_mismatch_drops_count_{other.peer_mismatch_drops_count_},
-      rx_buffer_{other.rx_buffer_} {}
+      rx_buffer_{other.rx_buffer_} {
+}
 
 UdpLink& UdpLink::operator=(UdpLink&& other) noexcept {
   if (this != &other) {
@@ -229,9 +230,8 @@ bool UdpLink::OpenSocket() noexcept {
     last_recv_error_ = ::WSAGetLastError();
     return false;
   }
-  const SOCKET sock =
-      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
-                   WSA_FLAG_NO_HANDLE_INHERIT);
+  const SOCKET sock = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                                   WSA_FLAG_NO_HANDLE_INHERIT);
   if (sock == INVALID_SOCKET) {
     last_recv_error_ = ::WSAGetLastError();
     return false;
@@ -377,10 +377,10 @@ UdpSendStatus UdpLink::Send(std::span<const std::uint8_t> datagram) noexcept {
   peer_addr.sin_family = AF_INET;
   peer_addr.sin_addr.s_addr = peer_addr_be_;
   peer_addr.sin_port = peer_port_be_;
-  const int sent =
-      ::sendto(ToSocket(fd_), reinterpret_cast<const char*>(datagram.data()),
-               static_cast<int>(datagram.size()), kSendFlags,
-               reinterpret_cast<const sockaddr*>(&peer_addr), sizeof(peer_addr));
+  const int sent = ::sendto(
+      ToSocket(fd_), reinterpret_cast<const char*>(datagram.data()),
+      static_cast<int>(datagram.size()), kSendFlags,
+      reinterpret_cast<const sockaddr*>(&peer_addr), sizeof(peer_addr));
   if (sent < 0) {
     const int err = ::WSAGetLastError();
     if (IsWouldBlock(err)) return UdpSendStatus::kWouldBlock;

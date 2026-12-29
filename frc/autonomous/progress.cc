@@ -137,9 +137,9 @@ std::uint64_t BootId() {
               0 &&
           info.boot_time.QuadPart != 0) {
         const auto boot = static_cast<std::uint64_t>(info.boot_time.QuadPart);
-        const std::uint64_t hash = Fnv1a64(
-            std::as_bytes(std::span<const std::uint64_t, 1>{&boot, 1}),
-            kFnv1a64OffsetBasis);
+        const std::uint64_t hash =
+            Fnv1a64(std::as_bytes(std::span<const std::uint64_t, 1>{&boot, 1}),
+                    kFnv1a64OffsetBasis);
         return hash | 1ULL;
       }
     }
@@ -183,15 +183,16 @@ MappedProgressShm OpenProgressShm(std::string_view object_name,
                                   std::size_t size_bytes) {
 #if defined(_WIN32)
   if (size_bytes == 0 ||
-      size_bytes > static_cast<std::size_t>(std::numeric_limits<LONGLONG>::max())) {
+      size_bytes >
+          static_cast<std::size_t>(std::numeric_limits<LONGLONG>::max())) {
     throw std::invalid_argument("autonomous: invalid progress shm size");
   }
   const std::string name = ProgressShmName(object_name);
   const auto path = ProgressBackingFile(name);
   const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-  HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, share,
-                              nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                              nullptr);
+  HANDLE file =
+      ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr,
+                    OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     throw std::runtime_error("autonomous: open progress failed");
   }
@@ -221,7 +222,8 @@ MappedProgressShm OpenProgressShm(std::string_view object_name,
   if (mapping == nullptr) {
     throw std::runtime_error("autonomous: map progress failed");
   }
-  void* memory = ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_bytes);
+  void* memory =
+      ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_bytes);
   ::CloseHandle(mapping);
   if (memory == nullptr) {
     throw std::runtime_error("autonomous: map progress failed");

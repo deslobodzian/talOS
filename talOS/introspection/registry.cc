@@ -479,9 +479,8 @@ void RegistryMapping::map(bool read_only, const RegistryTestHooks* test_hooks) {
       read_only ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
   const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
   const DWORD disposition = read_only ? OPEN_EXISTING : OPEN_ALWAYS;
-  HANDLE file =
-      ::CreateFileA(backing_path.c_str(), access, share, nullptr, disposition,
-                    FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE file = ::CreateFileA(backing_path.c_str(), access, share, nullptr,
+                              disposition, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE) {
     throw std::runtime_error("registry open failed for " + path_);
   }

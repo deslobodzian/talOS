@@ -196,8 +196,8 @@ std::optional<std::string> ReadText(const std::filesystem::path& directory) {
   text.reserve(static_cast<std::size_t>(sb.st_size));
   std::array<char, kReadChunkBytes> chunk{};
   for (;;) {
-    const int got = ::_read(file.fd, chunk.data(),
-                            static_cast<unsigned int>(chunk.size()));
+    const int got =
+        ::_read(file.fd, chunk.data(), static_cast<unsigned int>(chunk.size()));
     if (got == 0) break;
     if (got < 0) {
       if (errno == EINTR) continue;

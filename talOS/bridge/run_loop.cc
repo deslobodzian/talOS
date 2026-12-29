@@ -331,10 +331,9 @@ int HardwareNode::Run(int duration_s) {
           if (cur_us >= until_us) break;
           const uint64_t rem_us = until_us - cur_us;
 #if defined(_WIN32)
-          const int timeout_ms = static_cast<int>(
-              std::min<uint64_t>(std::max<uint64_t>(1, (rem_us + 999) / 1000),
-                                 static_cast<uint64_t>(
-                                     std::numeric_limits<int>::max())));
+          const int timeout_ms = static_cast<int>(std::min<uint64_t>(
+              std::max<uint64_t>(1, (rem_us + 999) / 1000),
+              static_cast<uint64_t>(std::numeric_limits<int>::max())));
           if (stop_fd >= 0) {
             WSAPOLLFD pfd{};
             pfd.fd = static_cast<SOCKET>(static_cast<std::uintptr_t>(stop_fd));

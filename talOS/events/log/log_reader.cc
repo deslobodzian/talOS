@@ -303,7 +303,8 @@ class FileSource {
     }
 #else
     struct stat st {};
-    if (::fstat(fd, &st) != 0 || static_cast<std::uint64_t>(st.st_dev) != device_ ||
+    if (::fstat(fd, &st) != 0 ||
+        static_cast<std::uint64_t>(st.st_dev) != device_ ||
         static_cast<std::uint64_t>(st.st_ino) != inode_) {
       ::close(fd);
       throw std::runtime_error("LogReader: " + path_ +

@@ -7,9 +7,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// clang-format on
 #else
 #include <fcntl.h>
 #include <pthread.h>
@@ -89,13 +91,11 @@ void WriteStopByte() noexcept {
 
 int CreateStopPipe() noexcept {
   if (!EnsureWinsock()) return -1;
-  const SOCKET reader =
-      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
-                   WSA_FLAG_NO_HANDLE_INHERIT);
+  const SOCKET reader = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr,
+                                     0, WSA_FLAG_NO_HANDLE_INHERIT);
   if (reader == INVALID_SOCKET) return -1;
-  const SOCKET writer =
-      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
-                   WSA_FLAG_NO_HANDLE_INHERIT);
+  const SOCKET writer = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr,
+                                     0, WSA_FLAG_NO_HANDLE_INHERIT);
   if (writer == INVALID_SOCKET) {
     ::closesocket(reader);
     return -1;
@@ -108,15 +108,14 @@ int CreateStopPipe() noexcept {
   sockaddr_in bound{};
   int bound_len = sizeof(bound);
   u_long non_blocking = 1;
-  const bool ok =
-      ::bind(reader, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) ==
-          0 &&
-      ::getsockname(reader, reinterpret_cast<sockaddr*>(&bound), &bound_len) ==
-          0 &&
-      ::connect(writer, reinterpret_cast<const sockaddr*>(&bound),
-                sizeof(bound)) == 0 &&
-      ::ioctlsocket(reader, FIONBIO, &non_blocking) == 0 &&
-      ::ioctlsocket(writer, FIONBIO, &non_blocking) == 0;
+  const bool ok = ::bind(reader, reinterpret_cast<const sockaddr*>(&addr),
+                         sizeof(addr)) == 0 &&
+                  ::getsockname(reader, reinterpret_cast<sockaddr*>(&bound),
+                                &bound_len) == 0 &&
+                  ::connect(writer, reinterpret_cast<const sockaddr*>(&bound),
+                            sizeof(bound)) == 0 &&
+                  ::ioctlsocket(reader, FIONBIO, &non_blocking) == 0 &&
+                  ::ioctlsocket(writer, FIONBIO, &non_blocking) == 0;
   if (!ok) {
     ::closesocket(reader);
     ::closesocket(writer);
@@ -157,9 +156,8 @@ void EnsureNamedStopEvent() noexcept {
       RequestStop(SIGTERM);
     }
     HANDLE wait_handle = nullptr;
-    (void)::RegisterWaitForSingleObject(
-        &wait_handle, ev, &OnNamedStopEvent, nullptr, INFINITE,
-        WT_EXECUTEONLYONCE);
+    (void)::RegisterWaitForSingleObject(&wait_handle, ev, &OnNamedStopEvent,
+                                        nullptr, INFINITE, WT_EXECUTEONLYONCE);
     return true;
   }();
   (void)initialized;

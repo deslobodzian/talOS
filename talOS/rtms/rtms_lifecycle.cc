@@ -190,15 +190,14 @@ void ThrowIfVersionMismatch(const std::string& path) {
 #if defined(_WIN32)
   const std::string win_name =
       talos::memory::Win32ShmObjectName(ShmObjectName(path));
-  if (HANDLE handle = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
-      handle != nullptr) {
-    if (void* mapped =
-            ::MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(HeaderPrefix));
-        mapped != nullptr) {
+  HANDLE handle = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
+  if (handle != nullptr) {
+    void* mapped =
+        ::MapViewOfFile(handle, FILE_MAP_READ, 0, 0, sizeof(HeaderPrefix));
+    if (mapped != nullptr) {
       const auto* prefix = static_cast<const HeaderPrefix*>(mapped);
-      if (prefix->magic.load(std::memory_order_acquire) == kRtmsMagic) {
+      if (prefix->magic.load(std::memory_order_acquire) == kRtmsMagic)
         version = prefix->version;
-      }
       ::UnmapViewOfFile(mapped);
     }
     ::CloseHandle(handle);
@@ -308,7 +307,8 @@ class HeaderView {
       return;
     }
     present_ = true;
-    void* mapped = ::MapViewOfFile(handle, map_access, 0, 0, sizeof(RTMSHeader));
+    void* mapped =
+        ::MapViewOfFile(handle, map_access, 0, 0, sizeof(RTMSHeader));
     ::CloseHandle(handle);
     if (mapped != nullptr) {
       header_ = static_cast<RTMSHeader*>(mapped);

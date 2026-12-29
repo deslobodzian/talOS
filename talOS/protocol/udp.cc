@@ -204,9 +204,9 @@ UdpStatus RuntimeUdpPeer::Reopen() {
 
 UdpStatus RuntimeUdpPeer::OpenSocket() {
 #if defined(_WIN32)
-  const uintptr_t new_socket = static_cast<uintptr_t>(::WSASocketW(
-      AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
-      WSA_FLAG_NO_HANDLE_INHERIT));
+  const uintptr_t new_socket = static_cast<uintptr_t>(
+      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                   WSA_FLAG_NO_HANDLE_INHERIT));
 #elif defined(SOCK_CLOEXEC)
   const uintptr_t new_socket = static_cast<uintptr_t>(
       socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, IPPROTO_UDP));

@@ -30,9 +30,9 @@ int SharedMemoryPtr::map_ptr(const talos::memory::ShmNameLock* held,
   for (int attempt = 0; attempt < kAttachAttempts; ++attempt) {
     if (held != nullptr) {
       mode_ = SharedMemoryMode::CREATE;
-      handle = ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr,
-                                    PAGE_READWRITE, size_high, size_low,
-                                    win_name.c_str());
+      handle =
+          ::CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                               size_high, size_low, win_name.c_str());
       if (handle != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
         ::CloseHandle(handle);
         handle = nullptr;

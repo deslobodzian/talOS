@@ -7,12 +7,14 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <fcntl.h>
-#include <io.h>
-#include <sys/stat.h>
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// clang-format on
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -143,8 +145,8 @@ bool WritePortFileAtomically(const std::string& path, uint16_t port,
                     MOVEFILE_REPLACE_EXISTING) == 0) {
     const DWORD err = ::GetLastError();
     ::_unlink(tmp_path.c_str());
-    error = "MoveFileExA " + tmp_path + " -> " + path +
-            ": error " + std::to_string(err);
+    error = "MoveFileExA " + tmp_path + " -> " + path + ": error " +
+            std::to_string(err);
     return false;
   }
   return true;
@@ -209,9 +211,8 @@ bool VirtualDsReceiver::Open(uint16_t port, std::string_view port_file,
     error = "WSAStartup failed";
     return false;
   }
-  const SOCKET sock =
-      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
-                   WSA_FLAG_NO_HANDLE_INHERIT);
+  const SOCKET sock = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                                   WSA_FLAG_NO_HANDLE_INHERIT);
   if (sock == INVALID_SOCKET) {
     error = "socket: WSA error " + std::to_string(::WSAGetLastError());
     return false;

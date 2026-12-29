@@ -98,9 +98,8 @@ int LockFileExclusive(int fd, bool non_blocking) noexcept {
     return 0;
   }
   const DWORD err = ::GetLastError();
-  errno = (err == ERROR_LOCK_VIOLATION || err == ERROR_IO_PENDING)
-              ? EWOULDBLOCK
-              : EACCES;
+  errno = (err == ERROR_LOCK_VIOLATION || err == ERROR_IO_PENDING) ? EWOULDBLOCK
+                                                                   : EACCES;
   return -1;
 #else
   return ::flock(fd, non_blocking ? (LOCK_EX | LOCK_NB) : LOCK_EX);

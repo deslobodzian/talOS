@@ -72,8 +72,8 @@ std::vector<introspect::naming::SourceShape> RegistrySourcesForTest(
 #endif
   );
   for (const auto& row : reader->nodes()) {
-    if (row.name != name || row.pid != self_pid ||
-        !row.alive || row.generation < best_gen) {
+    if (row.name != name || row.pid != self_pid || !row.alive ||
+        row.generation < best_gen) {
       continue;
     }
     best_gen = row.generation;

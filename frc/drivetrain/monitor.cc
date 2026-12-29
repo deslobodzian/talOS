@@ -199,9 +199,8 @@ int main(int argc, char** argv) {
 #else
         ::getpid();
 #endif
-    const TempFile log{
-        std::filesystem::temp_directory_path() /
-        ("talos_monitor_" + std::to_string(pid) + ".tlog")};
+    const TempFile log{std::filesystem::temp_directory_path() /
+                       ("talos_monitor_" + std::to_string(pid) + ".tlog")};
     std::string prog = argc > 0 ? argv[0] : "monitor";
     std::string sim_flag = "--sim";
     std::string cfg_flag = "--config";

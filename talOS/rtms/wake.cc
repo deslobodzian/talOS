@@ -7,9 +7,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// clang-format on
 #else
 #include <dirent.h>
 #include <fcntl.h>
@@ -58,9 +60,8 @@ SOCKET ToSocket(int fd) noexcept {
 
 int OpenUdpSocket() noexcept {
   if (!EnsureWinsock()) return -1;
-  const SOCKET sock =
-      ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
-                   WSA_FLAG_NO_HANDLE_INHERIT);
+  const SOCKET sock = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                                   WSA_FLAG_NO_HANDLE_INHERIT);
   if (sock == INVALID_SOCKET) return -1;
   u_long non_blocking = 1;
   if (::ioctlsocket(sock, FIONBIO, &non_blocking) != 0) {
