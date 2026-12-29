@@ -27,12 +27,76 @@ import os
 import subprocess
 import sys
 
+def _win_manifest_entries():
+    """Return {runfiles_key: real_source_path} from Bazel's runfiles manifest
+    on Windows (handles copy-runfiles where os.path.realpath stays in runfiles)."""
+    candidates = []
+    env_m = os.environ.get("RUNFILES_MANIFEST_FILE")
+    if env_m:
+        candidates.append(env_m)
+    rf_dir = os.environ.get("RUNFILES_DIR")
+    if rf_dir:
+        stripped = rf_dir.rstrip("/\\")
+        candidates.append(os.path.join(stripped, "MANIFEST"))
+        candidates.append(stripped + "_manifest")
+    if sys.argv and sys.argv[0]:
+        candidates.append(sys.argv[0] + ".runfiles_manifest")
+        candidates.append(os.path.join(sys.argv[0] + ".runfiles", "MANIFEST"))
+    for path in candidates:
+        if path and os.path.isfile(path):
+            mapping = {}
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.rstrip("\r\n")
+                        if " " not in line:
+                            continue
+                        key, val = line.split(" ", 1)
+                        if key and val:
+                            mapping[key] = val
+            except OSError:
+                continue
+            return mapping
+    return {}
+
+
+def _resolve_real_source(path, suffix=None):
+    """Resolve `path` to its source checkout file, falling back to Bazel's
+    Windows runfiles manifest when Bazel copies runfiles instead of symlinking."""
+    real = os.path.realpath(path)
+    if os.name != "nt":
+        return real
+    manifest = _win_manifest_entries()
+    if not manifest:
+        return real
+    rf_dir = os.environ.get("RUNFILES_DIR")
+    if rf_dir:
+        try:
+            rel = os.path.relpath(os.path.abspath(path), os.path.abspath(rf_dir))
+            key = rel.replace(os.sep, "/")
+            if not key.startswith("..") and key in manifest and os.path.exists(manifest[key]):
+                return os.path.realpath(manifest[key])
+        except ValueError:
+            pass
+    norm_path = path.replace("\\", "/").lstrip("./")
+    for key in (norm_path, f"_main/{norm_path}"):
+        if key in manifest and os.path.exists(manifest[key]):
+            return os.path.realpath(manifest[key])
+    if suffix:
+        for key, val in manifest.items():
+            if key.endswith(suffix) and os.path.exists(val):
+                return os.path.realpath(val)
+    return real
+
+
 if not __package__:
-    for _base in (os.path.abspath(__file__), os.path.realpath(__file__)):
+    _trace_real = _resolve_real_source(__file__, suffix="/tools/trace.py")
+    for _base in (os.path.abspath(__file__), os.path.realpath(__file__), _trace_real):
         _root = os.path.dirname(os.path.dirname(_base))
         if os.path.isdir(os.path.join(_root, "tools", "trace_lib")):
-            if _root not in sys.path:
-                sys.path.insert(0, _root)
+            if _root in sys.path:
+                sys.path.remove(_root)
+            sys.path.insert(0, _root)
             break
 
 from tools.trace_lib.catalogue import (
@@ -97,10 +161,11 @@ def main():
     args = parser.parse_args()
     frameworks = [os.path.abspath(p) for p in args.framework_catalogue]
     if args.talos_catalogue:
-        talos = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        talos = os.path.dirname(os.path.dirname(
+            _resolve_real_source(__file__, suffix="/tools/trace.py")))
         frameworks.append(os.path.join(talos, REQUIREMENTS))
     if args.root_of:
-        os.chdir(os.path.dirname(os.path.realpath(args.root_of)))
+        os.chdir(os.path.dirname(_resolve_real_source(args.root_of)))
     files, today = tracked_files(), datetime.date.today()
     if args.report:
         report(files, read_file, today, frameworks=frameworks)

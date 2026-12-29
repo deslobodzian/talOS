@@ -402,7 +402,7 @@ def check_local_path_overrides(
         actual_rel = overrides[module_name]
         if (
             os.path.isabs(actual_rel)
-            or os.path.normpath(actual_rel) != expected_rel
+            or os.path.normpath(actual_rel) != os.path.normpath(expected_rel)
         ):
             return (
                 f"{filename} local_path_override({module_name!r}) has path "
@@ -420,7 +420,7 @@ def check_local_path_overrides(
                 f"does not exist at {resolved_dir}; run "
                 "`git submodule update --init --recursive`"
             )
-        if resolved_dir != expected_dir:
+        if os.path.normcase(resolved_dir) != os.path.normcase(expected_dir):
             return (
                 f"local_path_override({module_name!r}) path {actual_rel!r} "
                 f"resolves to {resolved_dir}, expected submodule directory "
