@@ -219,6 +219,8 @@ pip.parse(
         "linux_x86_64",
         "osx_aarch64",
         "osx_x86_64",
+        "windows_aarch64",
+        "windows_x86_64",
     ],
 )
 use_repo(pip, "pypi")

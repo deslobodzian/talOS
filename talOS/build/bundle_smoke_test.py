@@ -34,7 +34,6 @@ Typical usage in a robot repository's `bundle_test.py`:
         unittest.main()
 """
 
-from _posixshmem import shm_unlink
 from collections.abc import Callable, Iterable, Mapping
 import filecmp
 import glob
@@ -52,6 +51,11 @@ import unittest
 import urllib.error
 import urllib.request
 import uuid
+
+if sys.platform != "win32":
+    from _posixshmem import shm_unlink
+else:
+    shm_unlink = None
 
 from python.runfiles import runfiles
 
@@ -145,12 +149,12 @@ def boot_command(
     script = deploy_sh or deploy_script()
     with tempfile.TemporaryDirectory() as fake:
         uname_path = os.path.join(fake, "uname")
-        with open(uname_path, "w", encoding="utf-8") as handle:
+        with open(uname_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write("#!/bin/sh\necho Linux\n")
         os.chmod(uname_path, 0o755)
         env = dict(os.environ, PATH=fake + os.pathsep + os.environ["PATH"])
         out = subprocess.run(
-            ["bash", script, "enable-boot", "--dry-run", "--prefix", prefix],
+            [_bash_exe(), script, "enable-boot", "--dry-run", "--prefix", prefix],
             check=True,
             capture_output=True,
             text=True,
@@ -305,8 +309,19 @@ def build_tree_paths(
     return sorted(paths)
 
 
+def _bash_exe() -> str:
+    """Locate bash (honoring BAZEL_SH on Windows under strict action env)."""
+    if os.name == "nt":
+        bazel_sh = os.environ.get("BAZEL_SH")
+        if bazel_sh and os.path.isfile(bazel_sh):
+            return bazel_sh
+    return shutil.which("bash") or "bash"
+
+
 def unlink_shm_objects(namespace: str, objects: Iterable[str]) -> None:
     """Unlink each named POSIX shared-memory object in `namespace` if present."""
+    if shm_unlink is None:
+        return
     for obj in objects:
         try:
             shm_unlink(shm_name(obj, namespace))
@@ -357,7 +372,7 @@ def install_bundle(
     script = deploy_sh or deploy_script()
     install_env = dict(clean_env() if env is None else env)
     proc = subprocess.run(
-        ["bash", script, "install", bundle, "--prefix", prefix],
+        [_bash_exe(), script, "install", bundle, "--prefix", prefix],
         capture_output=True,
         text=True,
         env=install_env,
