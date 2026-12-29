@@ -4,6 +4,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOGDI
+#define NOGDI
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -17,6 +20,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -147,6 +151,11 @@ bool HasActiveRtmsReader(const std::string& segment) {
 }  // namespace disabled_writes_internal
 
 std::int64_t RtmsMonotonicNowNs() noexcept {
+#if defined(_WIN32)
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+#else
   struct timespec now {};
 #if defined(__APPLE__)
   ::clock_gettime(CLOCK_MONOTONIC_RAW, &now);
@@ -154,6 +163,7 @@ std::int64_t RtmsMonotonicNowNs() noexcept {
   ::clock_gettime(CLOCK_MONOTONIC, &now);
 #endif
   return static_cast<std::int64_t>(now.tv_sec) * kNsPerSecond + now.tv_nsec;
+#endif
 }
 
 std::uint64_t TuningParamKeyId(std::string_view subsystem,

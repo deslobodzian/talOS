@@ -111,6 +111,35 @@ std::optional<fs::path> ConfinePathUnderDir(const fs::path& root,
     }
   }
 
+  // Walk the unnormalized suffix under `abs_root` / `canonical_root` before
+  // lexical normalization so a symlink followed by `..` (e.g.
+  // `escape_dir/../base.toml`) is rejected even on Windows where
+  // GetFullPathNameW collapses `..` before resolving reparse points.
+  const auto has_raw_symlink_component = [](const fs::path& base,
+                                            const fs::path& full) -> bool {
+    auto b_it = base.begin();
+    auto f_it = full.begin();
+    for (; b_it != base.end(); ++b_it, ++f_it) {
+      if (f_it == full.end() || *f_it != *b_it) return false;
+    }
+    fs::path cur = base;
+    for (; f_it != full.end(); ++f_it) {
+      const std::string s = f_it->string();
+      if (s.empty() || s == ".") continue;
+      if (s == "..") {
+        cur = cur.parent_path();
+        continue;
+      }
+      cur /= *f_it;
+      if (InspectNoFollow(cur) == LstatKind::kSymlink) return true;
+    }
+    return false;
+  };
+  if (has_raw_symlink_component(abs_root, path) ||
+      has_raw_symlink_component(canonical_root, path)) {
+    return std::nullopt;
+  }
+
   // Match the normalized candidate against either `abs_root` or
   // `canonical_root` so OS-level symlink ancestors above `root` (e.g. macOS
   // /var -> /private/var) are tolerated while every component *inside* `root`
