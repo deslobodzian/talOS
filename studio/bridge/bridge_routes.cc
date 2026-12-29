@@ -170,13 +170,24 @@ bool CheckWsOrigin(uWS::HttpResponse<false>* response,
 }
 
 void SetClientSendBuffer(Socket* ws, double share_bytes_per_second) {
+  const int send_buffer = ClientSendBuffer::Bytes(share_bytes_per_second);
+#ifdef _WIN32
+  const auto fd = reinterpret_cast<SOCKET>(ws->getNativeHandle());
+  if (fd != INVALID_SOCKET &&
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF,
+                   reinterpret_cast<const char*>(&send_buffer),
+                   sizeof send_buffer) != 0) {
+    std::cerr << "client send buffer not set: WSA error "
+              << ::WSAGetLastError() << '\n';
+  }
+#else
   const int fd =
       static_cast<int>(reinterpret_cast<std::uintptr_t>(ws->getNativeHandle()));
-  const int send_buffer = ClientSendBuffer::Bytes(share_bytes_per_second);
   if (fd >= 0 && ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &send_buffer,
                               sizeof send_buffer) != 0) {
     std::cerr << "client send buffer not set: " << std::strerror(errno) << '\n';
   }
+#endif
 }
 
 }  // namespace
