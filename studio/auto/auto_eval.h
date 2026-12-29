@@ -88,8 +88,7 @@ nlohmann::json RoutinesToJson(const std::vector<LoadedRoutine>& routines);
 Response EvaluatePathRequest(const WorkspaceState& state,
                              std::string_view body);
 
-Response EvaluateRoutineRequest(const WorkspaceState& state,
-                                std::string_view body);
+Response EvaluateRoutineRequest(WorkspaceState& state, std::string_view body);
 
 Response ImportChoreoRequest(const WorkspaceState& state,
                              std::string_view body);

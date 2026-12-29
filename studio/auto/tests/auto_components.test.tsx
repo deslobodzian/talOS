@@ -1079,6 +1079,8 @@ test('useAutoEvaluators forwards robot_footprint length/width overrides to path 
       seenRoutineReqs[seenRoutineReqs.length - 1].robot_footprint,
       {length_m: 1.15, width_m: 0.68},
     );
+    // The total is asked for with predicted drive times.
+    assert.ok(seenRoutineReqs[0].predict_drives);
   } finally {
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;

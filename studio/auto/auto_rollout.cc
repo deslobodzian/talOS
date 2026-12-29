@@ -167,6 +167,20 @@ bool ReadBoundedDouble(const json& obj, const char* key, double min_val,
   return true;
 }
 
+MpccRolloutResult RunRollout(const WorkspaceState& state,
+                             const SpatialPath& path,
+                             const SwerveDynamicModel& model,
+                             const RolloutRequestParams& params) {
+  const MpccConfig config = BuildMpccConfig(
+      BuildDriveParamsForRollout(state, model, params.cmd_dt_s));
+  MpccRolloutOptions opts{};
+  opts.cmd_dt_s = params.cmd_dt_s;
+  opts.max_ticks = params.max_ticks;
+  opts.delay_s = params.delay_s;
+  opts.velocity_lag_s = params.velocity_lag_s;
+  return RolloutMpcc(path, config, opts);
+}
+
 json AllianceCheckSummary(const FootprintClearanceEvaluation& eval) {
   return {
       {"min_clearance_m", eval.min_clearance_m},
@@ -399,16 +413,8 @@ json ExecuteRolloutToJson(const WorkspaceState& state,
                           const RobotFootprint& footprint,
                           double clearance_margin_m,
                           const RolloutRequestParams& params) {
-  const MpccDriveParams drive_params =
-      BuildDriveParamsForRollout(state, model, params.cmd_dt_s);
-  const MpccConfig mpcc_cfg = BuildMpccConfig(drive_params);
-  MpccRolloutOptions opts{};
-  opts.cmd_dt_s = params.cmd_dt_s;
-  opts.max_ticks = params.max_ticks;
-  opts.delay_s = params.delay_s;
-  opts.velocity_lag_s = params.velocity_lag_s;
-
-  const MpccRolloutResult rollout = RolloutMpcc(active_path, mpcc_cfg, opts);
+  const MpccRolloutResult rollout =
+      RunRollout(state, active_path, model, params);
 
   const std::size_t n = rollout.samples.size();
   std::vector<FootprintPose2d> active_poses;
@@ -519,6 +525,22 @@ json ExecuteRolloutToJson(const WorkspaceState& state,
       {"wall_clearance", WallClearanceToJson(dual, retained)},
       {"warnings", std::move(jwarnings)},
   };
+}
+
+DrivePrediction PredictDrive(const WorkspaceState& state,
+                             const SpatialPath& path,
+                             const SwerveDynamicModel& model,
+                             const RolloutRequestParams& params,
+                             const std::string& key,
+                             DrivePredictionCache& cache) {
+  if (const auto it = cache.find(key); it != cache.end()) return it->second;
+  const MpccRolloutResult rollout = RunRollout(state, path, model, params);
+  // Every edit adds an entry. Starting over costs one run per path in use.
+  if (cache.size() >= kMaxDrivePredictions) cache.clear();
+  const DrivePrediction prediction{.duration_s = rollout.duration_s,
+                                   .finished = rollout.finished};
+  cache.emplace(key, prediction);
+  return prediction;
 }
 
 Response RolloutPathRequest(const WorkspaceState& state,

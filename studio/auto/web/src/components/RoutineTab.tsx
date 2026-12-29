@@ -531,7 +531,10 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                           ? 'Runs until it is done; only known on the robot'
                           : timing.estimated
                             ? 'Estimated'
-                            : undefined
+                            : timing.predicted ||
+                                timing.branches?.some(b => b.predicted)
+                              ? 'Predicted with the MPC controller'
+                              : undefined
                       }
                     >
                       {isUntimedStep(timing)

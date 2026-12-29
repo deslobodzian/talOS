@@ -929,5 +929,93 @@ TEST(AutoRolloutTest, RoutineEvaluateIgnoresUnrelatedInvalidPathOverrides) {
   EXPECT_FALSE(json::parse(bad_res.body)["ok"].get<bool>());
 }
 
+// A routine's paths take as long as the controller is predicted to take, the
+// same time /api/rollout gives, rather than the plan's. REQ-CONTRACT-29
+TEST(AutoRolloutTest, RoutineEvaluateTimesDrivesByPrediction) {
+  const ScopedTempDir ws = CreateTempWorkspace(WorkspaceShape::kSwerve);
+  AutoApi api(Options{.robot_dir = ws.path()});
+  const json spec = MakeLineSpec(1.0, 1.0, 3.0, 1.0);
+  const auto evaluate = [&](const json& predict) {
+    json req{{"name", "r"},
+             {"alliance", "blue"},
+             {"steps", {"mpcc line_test", "wait 0.5", "mpcc line_test"}},
+             {"path_overrides", {{"line_test", spec}}}};
+    if (!predict.is_null()) req["predict_drives"] = predict;
+    const Response res = api.PostRoutineEvaluate(req.dump());
+    EXPECT_EQ(res.status, 200) << res.body;
+    return json::parse(res.body);
+  };
+  const auto rollout_s = [&](double lag_s) {
+    return json::parse(api.PostRollout(json{{"spec", spec},
+                                            {"alliance", "blue"},
+                                            {"velocity_lag_s", lag_s}}
+                                           .dump())
+                           .body)["duration_s"]
+        .get<double>();
+  };
+
+  const json planned = evaluate(nullptr);
+  ASSERT_TRUE(planned["ok"].get<bool>()) << planned.dump();
+  EXPECT_FALSE(planned["step_timings"][0]["predicted"].get<bool>());
+  const double planned_s = planned["step_timings"][0]["duration_s"];
+
+  constexpr double kShortLagS = 0.03;
+  constexpr double kLongLagS = 0.3;
+  for (const double lag_s : {kShortLagS, kLongLagS, kShortLagS}) {
+    const json predicted = evaluate({{"velocity_lag_s", lag_s}});
+    ASSERT_TRUE(predicted["ok"].get<bool>()) << predicted.dump();
+    const json& first = predicted["step_timings"][0];
+    EXPECT_TRUE(first["predicted"].get<bool>());
+    EXPECT_FALSE(first["estimated"].get<bool>());
+    EXPECT_NEAR(first["duration_s"].get<double>(), rollout_s(lag_s), 1e-9);
+    EXPECT_NE(first["duration_s"].get<double>(), planned_s);
+    // Later steps start after the predicted time, and the total adds it up.
+    EXPECT_NEAR(predicted["total_duration_s"].get<double>(),
+                2.0 * rollout_s(lag_s) + 0.5, 1e-9);
+  }
+  EXPECT_NE(rollout_s(kShortLagS), rollout_s(kLongLagS));
+
+  // A drive that does not finish keeps the plan's time and says so.
+  const json stuck = evaluate({{"max_ticks", 1}});
+  EXPECT_NEAR(stuck["step_timings"][0]["duration_s"].get<double>(), planned_s,
+              1e-9);
+  EXPECT_TRUE(stuck["step_timings"][0]["estimated"].get<bool>());
+  EXPECT_EQ(stuck["warnings"][0]["kind"], "drive_did_not_finish");
+
+  for (const json& bad : {json("yes"), json{{"velocity_lag_s", -1.0}}}) {
+    EXPECT_EQ(
+        api.PostRoutineEvaluate(
+               json{{"steps", json::array()}, {"predict_drives", bad}}.dump())
+            .status,
+        400);
+  }
+}
+
+// REQ-CONTRACT-29
+TEST(AutoRolloutTest, ReloadForgetsPredictionsMadeWithTheOldLimits) {
+  const ScopedTempDir ws = CreateTempWorkspace(WorkspaceShape::kSwerve);
+  AutoApi api(Options{.robot_dir = ws.path()});
+  const auto duration_s = [&api] {
+    return json::parse(
+               api
+                   .PostRoutineEvaluate(json{
+                       {"steps", {"mpcc line_test"}},
+                       {"path_overrides",
+                        {{"line_test", MakeLineSpec(1.0, 1.0, 3.0, 1.0)}}},
+                       {"predict_drives",
+                        json::object()}}.dump())
+                   .body)["total_duration_s"]
+        .get<double>();
+  };
+  const double before_s = duration_s();
+  WriteKeepoutsWorkspace(ws.path(), "",
+                         "max_linear_mps = 1.0\n"
+                         "max_linear_accel_mps2 = 4.5\n"
+                         "max_angular_radps = 5.0\n"
+                         "max_angular_accel_radps2 = 10.0\n");
+  ASSERT_EQ(api.HandleRequest("POST", "/api/reload", "", "{}").status, 200);
+  EXPECT_GT(duration_s(), before_s + 0.5);
+}
+
 }  // namespace
 }  // namespace studio::auto_builder

@@ -632,6 +632,8 @@ export interface RoutineEvaluateRequest {
   dynamics_override?: DynamicsOverride;
   robot_footprint?: RobotFootprintOverride;
   path_overrides?: Record<string, SpatialPathSpec>;
+  // Time each `mpcc` drive by running the controller instead of by the plan.
+  predict_drives?: {delay_s: number; velocity_lag_s: number};
 }
 
 export interface RoutineStepBranchTiming {
@@ -641,6 +643,7 @@ export interface RoutineStepBranchTiming {
   t_end_s: number;
   duration_s: number;
   estimated: boolean;
+  predicted?: boolean;
 }
 
 export interface RoutineStepTiming {
@@ -652,6 +655,7 @@ export interface RoutineStepTiming {
   t_end_s: number;
   duration_s: number;
   estimated: boolean;
+  predicted?: boolean;
   branches?: RoutineStepBranchTiming[];
 }
 

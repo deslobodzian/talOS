@@ -34,6 +34,7 @@ inline constexpr double kMinRolloutCmdDtS = 0.001;
 inline constexpr double kMaxRolloutCmdDtS = 0.5;
 inline constexpr double kMaxClearanceMarginM = 100.0;
 inline constexpr std::size_t kMaxRolloutSamples = 1200;
+inline constexpr std::size_t kMaxDrivePredictions = 256;
 
 struct RolloutRequestParams {
   double delay_s = kDefaultRolloutDelayS;
@@ -108,6 +109,15 @@ nlohmann::json ExecuteRolloutToJson(
     const frc::trajectory::SwerveDynamicModel& model,
     const RobotFootprint& footprint, double clearance_margin_m,
     const RolloutRequestParams& params);
+
+// Runs `path` closed-loop and returns only how long it takes, reusing `cache`
+// when `key` (every request input that changes the answer) was run before.
+DrivePrediction PredictDrive(const WorkspaceState& state,
+                             const frc::trajectory::SpatialPath& path,
+                             const frc::trajectory::SwerveDynamicModel& model,
+                             const RolloutRequestParams& params,
+                             const std::string& key,
+                             DrivePredictionCache& cache);
 
 // Handles `POST /api/rollout`.
 Response RolloutPathRequest(const WorkspaceState& state, std::string_view body);

@@ -81,7 +81,19 @@ struct AutoDriveLimits {
   }
 };
 
+// How long the MPCC controller is predicted to take to drive one path.
+struct DrivePrediction {
+  double duration_s = 0.0;
+  bool finished = false;
+};
+
+// Predictions by everything they depend on in a request. What they take from
+// the robot's config is not in the key: a reload builds a new state without
+// them.
+using DrivePredictionCache = std::map<std::string, DrivePrediction>;
+
 struct WorkspaceState {
+  DrivePredictionCache drive_predictions;
   Options options;
   bool demo = false;
   std::filesystem::path robot_dir;

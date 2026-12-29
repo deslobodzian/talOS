@@ -267,6 +267,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     hasUntimedActions
       ? 'Driving time only: how long an action takes is known when it runs'
       : null,
+    routineDurationS !== null
+      ? 'Paths timed by running the MPC controller; short drive_to moves by plan'
+      : null,
     routineDurationS !== null &&
     cycleDurationS !== null &&
     Number.isFinite(cycleDurationS)

@@ -23,6 +23,7 @@
 #include "studio/auto/auto_discovery.h"
 #include "studio/auto/auto_eval.h"
 #include "studio/auto/auto_http_util.h"
+#include "studio/auto/auto_rollout.h"
 #include "talOS/geometry/se2.h"
 
 namespace studio::auto_builder::internal {
@@ -148,6 +149,8 @@ void CollectReferencedPathNames(const RoutineStep& step,
 
 struct LeafEvalOutcome {
   double duration_s = 0.0;
+  // The duration came from running the MPCC controller, not from the plan.
+  bool predicted = false;
   bool estimated = false;
   bool is_motion = false;
   std::optional<SE2<double>> end_pose;
@@ -164,6 +167,10 @@ struct RoutineEvalContext {
   json& segments;
   json& discontinuities;
   json& warnings;
+  // Set to time each `mpcc` drive by prediction instead of by plan.
+  const RolloutRequestParams* prediction_params = nullptr;
+  std::string prediction_key_prefix;
+  DrivePredictionCache& predictions;
 };
 
 const SpatialPathSpec* FindSpatialSpec(const RoutineEvalContext& ctx,
@@ -321,6 +328,27 @@ LeafEvalOutcome EvaluateLeafStep(const RoutineEvalContext& ctx,
         });
         out.duration_s = eval.duration_s;
         out.end_pose = path.final_pose();
+        if (step.kind == RoutineStepKind::kMpcc &&
+            ctx.prediction_params != nullptr) {
+          const DrivePrediction drive = PredictDrive(
+              ctx.state, path, ctx.model, *ctx.prediction_params,
+              ctx.prediction_key_prefix + SpecToUiJson(*spec).dump(),
+              ctx.predictions);
+          if (drive.finished) {
+            out.duration_s = drive.duration_s;
+            out.predicted = true;
+          } else {
+            // Where the run gave up says nothing about the time, so the plan
+            // stands in for it.
+            out.estimated = true;
+            ctx.warnings.push_back({
+                {"step_index", step_index},
+                {"kind", "drive_did_not_finish"},
+                {"message", "The controller is predicted not to finish \"" +
+                                step.target + "\"; its planned time is used"},
+            });
+          }
+        }
         return out;
       }
       if (step.kind == RoutineStepKind::kFollow) {
@@ -450,8 +478,7 @@ LeafEvalOutcome EvaluateLeafStep(const RoutineEvalContext& ctx,
 
 }  // namespace
 
-Response EvaluateRoutineRequest(const WorkspaceState& state,
-                                std::string_view body) {
+Response EvaluateRoutineRequest(WorkspaceState& state, std::string_view body) {
   const json req = json::parse(body.begin(), body.end(), nullptr,
                                /*allow_exceptions=*/false);
   if (req.is_discarded() || !req.is_object() || !req.contains("steps") ||
@@ -526,6 +553,24 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
     return JsonResponse(kHttpStatusBadRequest, {{"ok", false}, {"error", err}});
   }
 
+  std::optional<RolloutRequestParams> prediction_params;
+  std::string prediction_key_prefix;
+  if (const auto it = req.find("predict_drives");
+      it != req.end() && !it->is_null()) {
+    if (!it->is_object()) {
+      return JsonResponse(
+          kHttpStatusBadRequest,
+          {{"ok", false}, {"error", "predict_drives must be an object"}});
+    }
+    if (!ParseRolloutParams(state, *it, prediction_params.emplace(), err)) {
+      return JsonResponse(kHttpStatusBadRequest,
+                          {{"ok", false}, {"error", err}});
+    }
+    prediction_key_prefix =
+        json{alliance, flip_str, *it, req.value("dynamics_override", json())}
+            .dump();
+  }
+
   const auto po_it = req.find("path_overrides");
   const bool has_path_overrides = po_it != req.end() && !po_it->is_null();
   if (has_path_overrides && !po_it->is_object()) {
@@ -573,9 +618,19 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
   json segments = json::array();
   json discontinuities = json::array();
   json warnings = json::array();
-  RoutineEvalContext ctx{
-      state,        model, footprint, straight_limits, path_overrides,
-      alliance_red, flip,  segments,  discontinuities, warnings};
+  RoutineEvalContext ctx{state,
+                         model,
+                         footprint,
+                         straight_limits,
+                         path_overrides,
+                         alliance_red,
+                         flip,
+                         segments,
+                         discontinuities,
+                         warnings,
+                         prediction_params ? &*prediction_params : nullptr,
+                         std::move(prediction_key_prefix),
+                         state.drive_predictions};
 
   double t_cursor_s = 0.0;
   try {
@@ -602,6 +657,7 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
               {"t_end_s", t_cursor_s + br_out.duration_s},
               {"duration_s", br_out.duration_s},
               {"estimated", br_out.estimated},
+              {"predicted", br_out.predicted},
           });
           branch_outcomes.push_back(br_out);
         }
@@ -661,6 +717,7 @@ Response EvaluateRoutineRequest(const WorkspaceState& state,
             {"t_end_s", t_cursor_s + outcome.duration_s},
             {"duration_s", outcome.duration_s},
             {"estimated", outcome.estimated},
+            {"predicted", outcome.predicted},
         });
         t_cursor_s += outcome.duration_s;
       }

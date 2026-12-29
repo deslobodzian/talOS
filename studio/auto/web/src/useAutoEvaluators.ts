@@ -424,6 +424,10 @@ export function useAutoEvaluators(
               ? {robot_footprint: footprintOverride}
               : {}),
             path_overrides: pathOverrides,
+            predict_drives: {
+              delay_s: rolloutSettings.delay_s,
+              velocity_lag_s: rolloutSettings.velocity_lag_s,
+            },
           },
           ac.signal,
         );
@@ -445,7 +449,7 @@ export function useAutoEvaluators(
           );
         }
       }
-    }, EVAL_DEBOUNCE_MS);
+    }, ROLLOUT_DEBOUNCE_MS);
 
     return () => {
       clearTimeout(timer);
@@ -460,6 +464,8 @@ export function useAutoEvaluators(
     footprintOverride,
     paths,
     reconnectEpoch,
+    rolloutSettings.delay_s,
+    rolloutSettings.velocity_lag_s,
   ]);
 
   // 4. Time-accurate playback loop in real seconds `scrubT` (naturally pausing
