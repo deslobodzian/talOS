@@ -441,6 +441,21 @@ bool MatchesExactPort(std::string_view text, std::uint16_t port) {
 }
 
 bool IsWritableShmVmmapLine(std::string_view line) {
+  // Newer macOS libmalloc maps its own allocator metadata as `MALLOC metadata`
+  // with `SM=SHM`; exclude only that kernel/allocator tag so every user
+  // `shared memory` or other writable `SM=SHM` mapping still fails closed.
+  std::size_t lead = 0;
+  while (lead < line.size() && (line[lead] == ' ' || line[lead] == '\t')) {
+    ++lead;
+  }
+  constexpr std::string_view kMallocMetadata = "MALLOC metadata";
+  if (line.substr(lead).starts_with(kMallocMetadata)) {
+    const std::size_t after_tag = lead + kMallocMetadata.size();
+    if (after_tag < line.size() &&
+        (line[after_tag] == ' ' || line[after_tag] == '\t')) {
+      return false;
+    }
+  }
   const std::size_t bracket = line.find(']');
   if (bracket == std::string_view::npos) return false;
   std::size_t i = bracket + 1;

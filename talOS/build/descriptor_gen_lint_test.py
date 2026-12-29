@@ -777,6 +777,7 @@ class TalosBundleManifestGateContractTest(unittest.TestCase):
                     nodes=[],
                     studio_bridge=None,
                     studio_webroot=None,
+                    assets={},
                     apparent_repos={},
                     testonly=False,
                     _manifest_sync={default_info: types.SimpleNamespace(

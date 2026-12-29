@@ -151,9 +151,15 @@ def darwin_writable_shm_regions(pid):
         raise AssertionError(f"vmmap failed ({proc.returncode}): {proc.stderr}")
     writable = []
     for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        # Newer macOS libmalloc maps its own allocator metadata with SM=SHM;
+        # exclude only that allocator tag so all user shared-memory maps are
+        # still caught fail-closed.
+        if stripped.startswith(("MALLOC metadata ", "MALLOC metadata\t")):
+            continue
         match = VMMAP_REGION_RE.search(line)
         if match and "w" in match.group(1) and match.group(3) == "SHM":
-            writable.append(line.strip())
+            writable.append(stripped)
     return writable
 
 
