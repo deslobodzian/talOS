@@ -22,4 +22,8 @@ SYSTEMCORE_HOSTS = {
         "url": "https://github.com/wpilibsuite/opensdk/releases/download/v2027-6/arm64-systemcore-2027-arm64-apple-darwin-Toolchain-14.3.0.tgz",
         "sha256": "ab97924c35d9df4be1d6a88e735b2d9ec63469d5b2d06122702d67684577edcf",
     },
+    "windows_x86_64": {
+        "url": "https://github.com/wpilibsuite/opensdk/releases/download/v2027-6/arm64-systemcore-2027-x86_64-w64-mingw32-Toolchain-14.3.0.tgz",
+        "sha256": "7b81ea5103a5c06619c0303fd8bd2947f8fa0f5b42274c58eb6d3b862db0a9da",
+    },
 }

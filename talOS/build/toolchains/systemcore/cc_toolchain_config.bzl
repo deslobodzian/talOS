@@ -50,18 +50,32 @@ def _impl(ctx):
     sysroot_rel = repo_root + "/aarch64-linux-gnu/sysroot"
     gcc_major = SYSTEMCORE_GCC_MAJOR
     prefix = SYSTEMCORE_TOOL_PREFIX
+    is_windows = ctx.attr.host_name.startswith("windows_")
 
-    tool_paths = [
-        tool_path(name = "gcc", path = "wrappers/gcc_wrapper.sh"),
-        tool_path(name = "cpp", path = "wrappers/cpp_wrapper.sh"),
-        tool_path(name = "ar", path = "bin/" + prefix + "ar"),
-        tool_path(name = "ld", path = "bin/" + prefix + "ld"),
-        tool_path(name = "nm", path = "bin/" + prefix + "nm"),
-        tool_path(name = "objcopy", path = "bin/" + prefix + "objcopy"),
-        tool_path(name = "objdump", path = "bin/" + prefix + "objdump"),
-        tool_path(name = "strip", path = "bin/" + prefix + "strip"),
-        tool_path(name = "gcov", path = "bin/" + prefix + "gcov"),
-    ]
+    if is_windows:
+        tool_paths = [
+            tool_path(name = "gcc", path = "wrappers/gcc_wrapper.cmd"),
+            tool_path(name = "cpp", path = "wrappers/cpp_wrapper.cmd"),
+            tool_path(name = "ar", path = "bin/" + prefix + "ar.exe"),
+            tool_path(name = "ld", path = "bin/" + prefix + "ld.exe"),
+            tool_path(name = "nm", path = "bin/" + prefix + "nm.exe"),
+            tool_path(name = "objcopy", path = "bin/" + prefix + "objcopy.exe"),
+            tool_path(name = "objdump", path = "bin/" + prefix + "objdump.exe"),
+            tool_path(name = "strip", path = "bin/" + prefix + "strip.exe"),
+            tool_path(name = "gcov", path = "bin/" + prefix + "gcov.exe"),
+        ]
+    else:
+        tool_paths = [
+            tool_path(name = "gcc", path = "wrappers/gcc_wrapper.sh"),
+            tool_path(name = "cpp", path = "wrappers/cpp_wrapper.sh"),
+            tool_path(name = "ar", path = "bin/" + prefix + "ar"),
+            tool_path(name = "ld", path = "bin/" + prefix + "ld"),
+            tool_path(name = "nm", path = "bin/" + prefix + "nm"),
+            tool_path(name = "objcopy", path = "bin/" + prefix + "objcopy"),
+            tool_path(name = "objdump", path = "bin/" + prefix + "objdump"),
+            tool_path(name = "strip", path = "bin/" + prefix + "strip"),
+            tool_path(name = "gcov", path = "bin/" + prefix + "gcov"),
+        ]
 
     default_compile_flags_feature = feature(
         name = "default_compile_flags",
@@ -189,6 +203,13 @@ def _impl(ctx):
         default_link_flags_feature,
         unfiltered_compile_flags_feature,
     ]
+    if is_windows:
+        # Keep compile and archive command lines under Windows cmd.exe's
+        # 8,191-character limit by passing flags through @params files.
+        features.extend([
+            feature(name = "compiler_param_file", enabled = True),
+            feature(name = "archive_param_file", enabled = True),
+        ])
 
     cxx_builtin_include_directories = [
         "%sysroot%/usr/include/c++/" + gcc_major,

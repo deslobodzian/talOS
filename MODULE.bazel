@@ -28,11 +28,11 @@ bazel_dep(name = "platforms", version = "1.1.0")
 # Message schemas, flatc compiler, and C++ runtime for topics and telemetry.
 bazel_dep(name = "flatbuffers", version = "25.9.23")
 
-# Hermetic prebuilt flatc 25.9.23 binaries for Linux x86_64 and macOS
+# Hermetic prebuilt flatc 25.9.23 binaries for Linux x86_64, macOS, and Windows
 # (fetched lazily per host OS/arch; falls back to @flatbuffers//:flatc on
 # other host architectures).
 flatc_ext = use_extension("//third_party:flatc.bzl", "flatc_ext")
-use_repo(flatc_ext, "flatc_linux_x86_64", "flatc_macos")
+use_repo(flatc_ext, "flatc_linux_x86_64", "flatc_macos", "flatc_windows_x86_64")
 
 # Build helpers (copy_to_bin and build stamping for bundles and Studio).
 bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
@@ -170,6 +170,8 @@ studio_npm.npm_translate_lock(
 use_repo(studio_npm, "studio_npm")
 
 # Studio network bridge: immutable uWebSockets v20.51.0 and its uSockets gitlink.
+# On Windows, uSockets uses libuv (IOCP) for its event loop.
+bazel_dep(name = "libuv", version = "1.48.0.bcr.2")
 # uws_security_and_ub.patch fixes three null-pointer UBs (Safari 15 upgrade
 # memset without Sec-WebSocket-Extensions, >=16 KiB formatMessage memcpy,
 # BackPressure::append on partial drain), trims only RFC 9110 OWS instead of
@@ -226,9 +228,16 @@ geometry_http_archive(
     urls = ["https://gitlab.com/libeigen/eigen/-/archive/3.4.0/eigen-3.4.0.tar.gz"],
 )
 
+# Expose rules_cc's autoconfigured @local_config_cc so our Windows-only
+# clang-cl toolchain wrapper can prioritize clang-cl ahead of MSVC cl.exe
+# without affecting macOS or Linux hosts.
+cc_configure = use_extension("@rules_cc//cc:extensions.bzl", "cc_configure_extension")
+use_repo(cc_configure, "local_config_cc")
+
 # Hermetic WPILib OpenSDK SystemCore (aarch64 Linux) cross-compilation
-# toolchains. Each host archive is fetched lazily only when --config=systemcore
-# selects the SystemCore target platform.
+# toolchains (plus Windows host clang-cl toolchain registration). Each host
+# archive is fetched lazily only when --config=systemcore selects the
+# SystemCore target platform.
 systemcore_toolchains = use_extension(
     "//talOS/build/toolchains/systemcore:extension.bzl",
     "systemcore_toolchain_ext",
@@ -238,9 +247,14 @@ use_repo(
     "systemcore_toolchain_linux_aarch64",
     "systemcore_toolchain_linux_x86_64",
     "systemcore_toolchain_macos_arm64",
+    "systemcore_toolchain_windows_x86_64",
+    "talos_windows_clang_cl_toolchains",
 )
 
-register_toolchains("//talOS/build/toolchains/systemcore:all")
+register_toolchains(
+    "@talos_windows_clang_cl_toolchains//:all",
+    "//talOS/build/toolchains/systemcore:all",
+)
 
 # Hermetic WPILib 2027, MrcLib, and CTRE Phoenix 6 SystemCore libraries
 # (REQ-DEV-34). Fetched lazily only when building --config=systemcore targets.

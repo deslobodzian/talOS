@@ -307,7 +307,7 @@ def _sync_workspace_for_remote_build(ssh: transport.SshSession, repo_dir: str) -
 
     studio_web = discover_studio_web_dir(repo_abs)
     if studio_web and os.path.isfile(os.path.join(studio_web, "index.html")):
-        rel_studio = os.path.relpath(studio_web, os.path.dirname(repo_abs))
+        rel_studio = os.path.relpath(studio_web, os.path.dirname(repo_abs)).replace(os.sep, "/")
         if not rel_studio.startswith("..") and config.SAFE_PATH_RE.match(rel_studio):
             r_studio = f"{remote_root}/{rel_studio}"
             ssh.run_const(["mkdir", "-p", r_studio], check=True)

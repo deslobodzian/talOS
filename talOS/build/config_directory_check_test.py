@@ -3,6 +3,7 @@ fixtures put in a sim's runfiles (REQ-DEV-33)."""
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -20,7 +21,7 @@ def _check(*pairs):
     with tempfile.TemporaryDirectory() as tmp:
         stamp = os.path.join(tmp, "stamp")
         result = subprocess.run(
-            ["/bin/sh", _path("CHECK"), stamp, "talos_sim //pkg:sim"] +
+            [sys.executable, _path("CHECK"), stamp, "talos_sim //pkg:sim"] +
             [arg for pair in pairs for arg in pair],
             capture_output=True, text=True, check=False)
         return result.returncode, result.stderr, os.path.exists(stamp)

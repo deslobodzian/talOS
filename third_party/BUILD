@@ -11,6 +11,7 @@ exports_files([
     "mujoco_mesh_transformed_init.patch",
     "mujoco_stack_bytes_available_atomic.patch",
     "mujoco_vector_copy_empty.patch",
+    "mujoco_win_mul_overflow.patch",
     "tomlplusplus_parser_ub.patch",
     "uws_security_and_ub.patch",
 ])
@@ -44,13 +45,21 @@ flatc_binary(
     visibility = ["//visibility:private"],
 )
 
-# Host FlatBuffers compiler (25.9.23): prebuilt binary on Linux x86_64 and
-# macOS (universal arm64/x86_64), source fallback on other hosts.
+flatc_binary(
+    name = "flatc_windows_x86_64",
+    src = "@flatc_windows_x86_64//:flatc.exe",
+    visibility = ["//visibility:private"],
+)
+
+# Host FlatBuffers compiler (25.9.23): prebuilt binary on Linux x86_64,
+# macOS (universal arm64/x86_64), and Windows (x86_64 and arm64), source
+# fallback on other hosts.
 alias(
     name = "flatc",
     actual = select({
         ":linux_x86_64": ":flatc_linux_x86_64",
         "@platforms//os:macos": ":flatc_macos",
+        "@platforms//os:windows": ":flatc_windows_x86_64",
         "//conditions:default": "@flatbuffers//:flatc",
     }),
 )

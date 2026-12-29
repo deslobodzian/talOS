@@ -39,42 +39,44 @@ build --test_env=PYTHONDONTWRITEBYTECODE=1
 # at all, about three times slower per step. -O2 is what `-c opt` gives them.
 # Matched by source path under the external repository, so no talOS source is
 # touched. Non-stepping model loaders, XML/URDF/mesh parsers, debug printers,
-# and unused UI/render code compile at -O0 for much faster cold builds with zero
-# effect on mj_step() physics speed. Matches both root-module
-# (`+mujoco_ext+mujoco`, `ccd+`, ...) and dependent-module
+# and unused UI/render code compile at -O0 (/Od on Windows) for much faster
+# cold builds with zero effect on mj_step() physics speed. Matches both
+# root-module (`+mujoco_ext+mujoco`, `ccd+`, ...) and dependent-module
 # (`talos++mujoco_ext+mujoco`, ...) canonical repo names.
-build --per_file_copt=external/(?:.*[+~])?(mujoco|ccd)[+]?/.*[.]c$@-O2
-build --per_file_copt=external/(?:.*[+~])?mujoco[+]?/(plugin|src/(batch|render|ui|user|xml))/.*$@-O0,-U_FORTIFY_SOURCE
-build --per_file_copt=external/(?:.*[+~])?mujoco[+]?/src/engine/engine_(io|print|vis_.*)[.]c$@-O0,-U_FORTIFY_SOURCE
-build --per_file_copt=external/(?:.*[+~])?(lodepng|miniz|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?(mujoco|ccd)[+]?/.*[.]c$@-O2
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?mujoco[+]?/(plugin|src/(batch|render|ui|user|xml))/.*$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?mujoco[+]?/src/engine/engine_(io|print|vis_.*)[.]c$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?(lodepng|miniz|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@-O0,-U_FORTIFY_SOURCE
 # Build tools (flatc compiles 25+ unused language generators; descriptor_gen,
 # schema_hash, and resolve run for milliseconds per build) and the unit-test
 # harness (GoogleTest) compile at -O0 to cut cold build CPU cost and critical
 # path with zero robot runtime impact. TOML config parsing runs once at boot
 # (<1 ms), so toml_impl.cc stays at -O1 even under --config=release/systemcore.
 # -U_FORTIFY_SOURCE avoids glibc's "#warning _FORTIFY_SOURCE requires -O".
-build --host_per_file_copt=external/(?:.*[+~])?flatbuffers[+]?/.*[.]cpp$@-O0,-U_FORTIFY_SOURCE
-build --host_per_file_copt=(?:external/(?:.*[+~])?talos[+]?/)?(talOS/build/descriptor_gen|talOS/schema/schema_hash|talOS/configuration/resolve)[.]cc$@-O0,-U_FORTIFY_SOURCE
-build --per_file_copt=external/(?:.*[+~])?(flatbuffers|googletest)[+]?/.*[.](cc|cpp)$@-O0,-U_FORTIFY_SOURCE
-build --per_file_copt=external/(?:.*[+~])?tomlplusplus[+]?/.*[.]cc$@-O1
+build:_posix_per_file_copts --host_per_file_copt=external/(?:.*[+~])?flatbuffers[+]?/.*[.]cpp$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --host_per_file_copt=(?:external/(?:.*[+~])?talos[+]?/)?(talOS/build/descriptor_gen|talOS/schema/schema_hash|talOS/configuration/resolve)[.]cc$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?(flatbuffers|googletest)[+]?/.*[.](cc|cpp)$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?tomlplusplus[+]?/.*[.]cc$@-O1
 # Unit test translation units (*_test.cc) expand heavy GoogleTest assertion
 # macros; compiling them at -O0 on default local/dev builds cuts full-repo test
 # build CPU by ~30% while production libraries stay optimized (-O1 default, -O3
 # on release/perf). Eigen-heavy math tests stay at -O1 (faster to compile and
 # run), and --config=perf / --config=opt / --config=asan / --config=tsan
 # override back to -O3 / -O1 below.
-build --per_file_copt=.*_test[.]cc$@-O0,-U_FORTIFY_SOURCE
-build --per_file_copt=(geometry|lie_property|mpcc_controller|se2_.*)_test[.]cc$@-O1
+build:_posix_per_file_copts --per_file_copt=.*_test[.]cc$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --per_file_copt=(geometry|lie_property|mpcc_controller|se2_.*)_test[.]cc$@-O1
 
 # Default local/student builds use -O1 for fast C++23 compilation while keeping
 # Eigen, MPCC, and simulation tests fast (MuJoCo C stays at -O2 above).
 # Deployment (--config=release, --config=systemcore) and benchmarks
 # (--config=perf, --config=opt) enable full -O3.
+build:linux --config=_posix_per_file_copts
 build:linux --cxxopt=-std=c++23 --cxxopt=-O1
 # Build tools (the config resolver and descriptor generator run inside
 # bundle/manifest/schema actions) compile in the exec configuration, which
 # ignores --cxxopt. -O1 builds them fast while keeping actions sub-10ms.
 build:linux --host_cxxopt=-std=c++23 --host_cxxopt=-O1
+build:macos --config=_posix_per_file_copts
 build:macos --cxxopt=-std=c++23 --cxxopt=-O1
 # Two things Apple's libc++ needs before talOS compiles on macOS at all.
 #
@@ -88,6 +90,26 @@ build:macos --cxxopt=-fexperimental-library --linkopt=-fexperimental-library
 build:macos --host_cxxopt=-std=c++23 --host_cxxopt=-O1
 build:macos --host_cxxopt=-fexperimental-library --host_linkopt=-fexperimental-library
 build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
+
+# Native Windows 11 builds (clang-cl registered automatically by
+# @talos_windows_clang_cl_toolchains). MSVC-style /std:c++latest, /EHsc, and
+# /O* flags are stripped automatically by SystemCore's Windows GCC wrapper when
+# cross-compiling with --config=systemcore.
+build:windows --enable_runfiles
+build:windows --cxxopt=/std:c++latest --cxxopt=/EHsc --cxxopt=/O1
+build:windows --host_cxxopt=/std:c++latest --host_cxxopt=/EHsc --host_cxxopt=/O1
+build:windows --copt=-DCCD_STATIC_DEFINE --copt=-DNOMINMAX --copt=-D_CRT_SECURE_NO_WARNINGS
+build:windows --host_copt=-DNOMINMAX --host_copt=-D_CRT_SECURE_NO_WARNINGS
+build:windows --per_file_copt=external/(?:.*[+~])?(mujoco|ccd)[+]?/.*[.]c$@/O2
+build:windows --per_file_copt=external/(?:.*[+~])?mujoco[+]?/(plugin|src/(batch|render|ui|user|xml))/.*$@/Od
+build:windows --per_file_copt=external/(?:.*[+~])?mujoco[+]?/src/engine/engine_(io|print|vis_.*)[.]c$@/Od
+build:windows --per_file_copt=external/(?:.*[+~])?(lodepng|miniz|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@/Od
+build:windows --host_per_file_copt=external/(?:.*[+~])?flatbuffers[+]?/.*[.]cpp$@/Od
+build:windows --host_per_file_copt=(?:external/(?:.*[+~])?talos[+]?/)?(talOS/build/descriptor_gen|talOS/schema/schema_hash|talOS/configuration/resolve)[.]cc$@/Od
+build:windows --per_file_copt=external/(?:.*[+~])?(flatbuffers|googletest)[+]?/.*[.](cc|cpp)$@/Od
+build:windows --per_file_copt=external/(?:.*[+~])?tomlplusplus[+]?/.*[.]cc$@/O1
+build:windows --per_file_copt=.*_test[.]cc$@/Od
+build:windows --per_file_copt=(geometry|lie_property|mpcc_controller|se2_.*)_test[.]cc$@/O1
 
 # Sanitizer builds instrument both C and C++ dependencies and link the
 # matching runtime. Keep stack traces useful and make UB fail the test.
@@ -149,7 +171,8 @@ test:dev --config=fast
 
 # Hermetic cross-compilation to WPILib SystemCore (aarch64 Linux, GCC 14.3.0).
 # Fetches the matching wpilibsuite/opensdk host tarball on demand (no manual
-# WPILib installation required) on Linux x86_64, Linux arm64, and macOS arm64.
+# WPILib installation required) on Linux x86_64, Linux arm64, macOS arm64,
+# and Windows (x86_64 and arm64).
 build:systemcore --platforms=@talos//talOS/build/toolchains/systemcore:linux_aarch64_systemcore
 build:systemcore --dynamic_mode=off
 build:systemcore --cxxopt=-std=c++23 --cxxopt=-O3

@@ -196,9 +196,22 @@ class SshSession:
         # Streaming tar-over-SSH fallback (works with Windows bsdtar + OpenSSH
         # and minimal Linux/SystemCore targets without rsync).
         self._opened = True
+        restore_exec = ""
+        if sys.platform == "win32":
+            # Windows NTFS carries no POSIX +x bit, so bsdtar may record 0644
+            # for bundle executables and scripts. Restore +x on the remote side.
+            restore_exec = (
+                ' && for f in "$1/run.sh" "$1/launcher" "$1/studio/studio_bridge"; do '
+                '[ -f "$f" ] && chmod a+rx -- "$f"; done'
+                ' && if [ -d "$1/bin" ]; then '
+                'find "$1/bin" -maxdepth 1 -type f ! -name "*.repo_mapping" -exec chmod a+rx {} +; fi'
+                ' && if [ -d "$1/python" ]; then '
+                'find "$1/python" -path "*/bin/*" -type f -exec chmod a+rx {} +; fi'
+            )
         extract_cmd = (
             'rm -rf -- "$1" && mkdir -p -- "$1" && tar -xf - -C "$1"'
             + (' && chmod -R u+w -- "$1"' if chmod_u_w else "")
+            + restore_exec
         )
         remote_argv = ["sh", "-c", extract_cmd, "_", remote_rel]
         ssh_cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
@@ -232,6 +245,74 @@ class SshSession:
             if tar_proc.poll() is None:
                 tar_proc.kill()
                 tar_proc.wait()
+
+    def download_dir(self, remote_dir: str, local_dir: str,
+                     rsync_extra_args: Optional[List[str]] = None,
+                     triage_only: bool = False,
+                     timeout: float = RSYNC_TIMEOUT_S) -> None:
+        """Download `remote_dir` into `local_dir` via rsync, falling back to tar-over-SSH.
+
+        Supports Windows workstations lacking `rsync` (uses Windows bsdtar + OpenSSH).
+        """
+        if self.dry_run:
+            config.say(f"[dry-run] download {self.target}:{remote_dir} -> {local_dir}")
+            return
+        os.makedirs(local_dir, exist_ok=True)
+        has_local_rsync = shutil.which("rsync") is not None
+        has_remote_rsync = (
+            has_local_rsync
+            and self.run_const(["sh", "-c", "command -v rsync >/dev/null 2>&1"]).returncode == 0
+        )
+        if has_remote_rsync:
+            args = ["-a"] + list(rsync_extra_args or []) + [
+                "--", f"{self.target}:{remote_dir.rstrip('/')}/", local_dir + "/",
+            ]
+            self.rsync_cmd(args, timeout=timeout)
+            return
+
+        self._opened = True
+        if triage_only:
+            tar_script = (
+                'cd "$1" && '
+                'files=""; '
+                'for f in manifest.json graph.json session_class *.log *.txt; do '
+                '[ -f "$f" ] && files="$files $f"; done; '
+                'if [ -n "$files" ]; then tar -cf - $files; else tar -cf - --files-from /dev/null; fi'
+            )
+            remote_argv = ["sh", "-c", tar_script, "_", remote_dir]
+        else:
+            remote_argv = ["tar", "-cf", "-", "-C", remote_dir, "."]
+        ssh_cmd = ["ssh"] + self.ssh_opts() + ["--", self.target, _quote_remote_argv(remote_argv)]
+        ssh_proc = subprocess.Popen(
+            ssh_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            tar_proc = subprocess.Popen(
+                ["tar", "-xf", "-", "-C", local_dir],
+                stdin=ssh_proc.stdout,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if ssh_proc.stdout is not None:
+                ssh_proc.stdout.close()
+            _, tar_err = tar_proc.communicate(timeout=timeout)
+            _, ssh_err = ssh_proc.communicate(timeout=timeout)
+            if ssh_proc.returncode != 0:
+                raise RuntimeError(
+                    f"remote tar stream over SSH failed (exit {ssh_proc.returncode}): "
+                    f"{(ssh_err or b'').decode('utf-8', 'replace').strip()}"
+                )
+            if tar_proc.returncode != 0:
+                raise RuntimeError(
+                    f"local tar extract failed (exit {tar_proc.returncode}): "
+                    f"{(tar_err or b'').decode('utf-8', 'replace').strip()}"
+                )
+        finally:
+            if ssh_proc.poll() is None:
+                ssh_proc.kill()
+                ssh_proc.wait()
 
     def stage0_probe(self) -> Dict[str, Any]:
         """Constant-command Stage 0 probe that runs BEFORE /usr/bin/python3 exists."""

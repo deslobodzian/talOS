@@ -17,6 +17,12 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["flatc"])
 """
 
+_WINDOWS_BUILD_FILE_CONTENT = """\
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["flatc.exe"])
+"""
+
 def _flatc_ext_impl(_module_ctx):
     http_archive(
         name = "flatc_linux_x86_64",
@@ -36,13 +42,22 @@ def _flatc_ext_impl(_module_ctx):
             "https://github.com/google/flatbuffers/releases/download/v{v}/Mac.flatc.binary.zip".format(v = _FLATC_VERSION),
         ],
     )
+    http_archive(
+        name = "flatc_windows_x86_64",
+        build_file_content = _WINDOWS_BUILD_FILE_CONTENT,
+        sha256 = "3d6383193ecd274f5de544a6e03464a87f581befb9fc1dda9cf508fa3cce3127",
+        urls = [
+            "https://github.com/google/flatbuffers/releases/download/v{v}/Windows.flatc.binary.zip".format(v = _FLATC_VERSION),
+        ],
+    )
 
 flatc_ext = module_extension(
     implementation = _flatc_ext_impl,
 )
 
 def _flatc_binary_impl(ctx):
-    out = ctx.actions.declare_file(ctx.label.name)
+    ext = ".exe" if ctx.file.src.extension == "exe" else ""
+    out = ctx.actions.declare_file(ctx.label.name + ext)
     ctx.actions.symlink(
         output = out,
         target_file = ctx.file.src,

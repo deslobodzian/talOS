@@ -31,7 +31,11 @@ REV_DISPLAY_LEN = 12
 ERROR_TAIL_LINES = 8
 MAX_FALLBACK_LOGS = 5
 NS_PER_S = 1e9
-DEFAULT_LOCAL_LOG_DIR = "/tmp/talos_logs"
+DEFAULT_LOCAL_LOG_DIR = (
+    os.path.join(tempfile.gettempdir(), "talos_logs")
+    if os.name == "nt"
+    else "/tmp/talos_logs"
+)
 
 # Default pit-Wi-Fi rsync filter: pull lightweight triage metadata and node
 # logs only, excluding heavy *.tlog recordings and frames/ unless --full.
@@ -53,6 +57,7 @@ def _is_executable_file(path: str) -> bool:
 
 def resolve_launcher_tool(tool_name: str, repo_abs: str, siblings: List[str]) -> Optional[str]:
     """Locate a built/bundled `talOS/launcher` tool (`session_report` or `log_dump`)."""
+    tool_names = [tool_name + ".exe", tool_name] if (os.name == "nt" and not tool_name.endswith(".exe")) else [tool_name]
     env_key = f"TALOS_{tool_name.upper()}"
     env_path = os.environ.get(env_key, "")
     if _is_executable_file(env_path):
@@ -68,18 +73,20 @@ def resolve_launcher_tool(tool_name: str, repo_abs: str, siblings: List[str]) ->
                 if repo and repo not in seen_repos:
                     seen_repos.append(repo)
             for repo in seen_repos:
-                rpath = f"{repo}/talOS/launcher/{tool_name}"
-                try:
-                    cand = rf.Rlocation(rpath, source_repo=cur_repo) if cur_repo else rf.Rlocation(rpath)
-                except TypeError:
-                    cand = rf.Rlocation(rpath)
-                if cand and _is_executable_file(cand):
-                    return cand
+                for tname in tool_names:
+                    rpath = f"{repo}/talOS/launcher/{tname}"
+                    try:
+                        cand = rf.Rlocation(rpath, source_repo=cur_repo) if cur_repo else rf.Rlocation(rpath)
+                    except TypeError:
+                        cand = rf.Rlocation(rpath)
+                    if cand and _is_executable_file(cand):
+                        return cand
     except Exception:
         pass
 
     candidates: List[str] = [
-        os.path.join(repo_abs, "bazel-bin", "talOS", "launcher", tool_name),
+        os.path.join(repo_abs, "bazel-bin", "talOS", "launcher", tname)
+        for tname in tool_names
     ]
     ext_root = os.path.join(repo_abs, "bazel-bin", "external")
     if os.path.isdir(ext_root):
@@ -91,19 +98,22 @@ def resolve_launcher_tool(tool_name: str, repo_abs: str, siblings: List[str]) ->
             d for d in ext_dirs if "talos" not in d.lower()
         ]
         for entry in talos_first:
-            candidates.append(os.path.join(ext_root, entry, "talOS", "launcher", tool_name))
+            for tname in tool_names:
+                candidates.append(os.path.join(ext_root, entry, "talOS", "launcher", tname))
 
     talos_dir = workspace._find_talos_dir(repo_abs, siblings)
     if talos_dir:
-        candidates.append(os.path.join(talos_dir, "bazel-bin", "talOS", "launcher", tool_name))
+        for tname in tool_names:
+            candidates.append(os.path.join(talos_dir, "bazel-bin", "talOS", "launcher", tname))
 
     for cand in candidates:
         if _is_executable_file(cand):
             return cand
 
-    on_path = shutil.which(tool_name)
-    if on_path and _is_executable_file(on_path):
-        return on_path
+    for tname in tool_names:
+        on_path = shutil.which(tname)
+        if on_path and _is_executable_file(on_path):
+            return on_path
     return None
 
 
@@ -582,11 +592,18 @@ def cmd_diagnose(args: argparse.Namespace, repo_dir: str) -> int:
             os.makedirs(session_dir, exist_ok=True)
             mode_note = "full session" if full_fetch else "triage files; pass --full for *.tlog and frames/"
             config.say(f"fetching latest session {sid} ({mode_note}) from {target}:{cfg['prefix']}/logs/{sid}/ -> {session_dir}")
-            rsync_args = ["-a"]
-            if not full_fetch:
-                rsync_args.extend(RSYNC_TRIAGE_FILTERS)
-            rsync_args.extend(["--", f"{target}:{cfg['prefix']}/logs/{sid}/", session_dir + "/"])
-            ssh.rsync_cmd(rsync_args)
+            if shutil.which("rsync") is None:
+                ssh.download_dir(
+                    f"{cfg['prefix']}/logs/{sid}",
+                    session_dir,
+                    triage_only=(not full_fetch),
+                )
+            else:
+                rsync_args = ["-a"]
+                if not full_fetch:
+                    rsync_args.extend(RSYNC_TRIAGE_FILTERS)
+                rsync_args.extend(["--", f"{target}:{cfg['prefix']}/logs/{sid}/", session_dir + "/"])
+                ssh.rsync_cmd(rsync_args)
         return _print_triage_report(session_dir, repo_abs, siblings, tail_lines)
     finally:
         if temp_holder is not None:

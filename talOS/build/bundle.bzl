@@ -115,16 +115,14 @@ def _talos_config_sources_impl(ctx):
     if not directories:
         return [DefaultInfo()]
     stamp = ctx.actions.declare_file(ctx.label.name + ".directories_hold_no_config")
-    check = ctx.file._directory_check
     pairs = []
     for directory, labels in directories.items():
         pairs += [directory.path, ", ".join(labels.keys())]
-    ctx.actions.run_shell(
+    ctx.actions.run(
+        executable = ctx.attr._directory_check[DefaultInfo].files_to_run,
         inputs = directories.keys(),
-        tools = [check],
         outputs = [stamp],
-        command = 'check="$1"; shift; exec /bin/sh "$check" "$@"',
-        arguments = [check.path, stamp.path, "%s %s" % (ctx.attr.macro, _bundle_label(owner))] + pairs,
+        arguments = [stamp.path, "%s %s" % (ctx.attr.macro, _bundle_label(owner))] + pairs,
         mnemonic = "TalosConfigDirectoryCheck",
         progress_message = "Looking for configs in the generated directories of %{label}",
     )
@@ -145,8 +143,9 @@ _talos_config_sources = rule(
             doc = "The launcher, the hardware node and the nodes the runner carries",
         ),
         "_directory_check": attr.label(
-            default = Label("//talOS/build:config_directory_check.sh"),
-            allow_single_file = True,
+            default = Label("//talOS/build:config_directory_check"),
+            executable = True,
+            cfg = "exec",
         ),
     },
 )
@@ -286,7 +285,7 @@ def _talos_bundle_impl(ctx):
                 # libraries it links go to lib/, which talos_cc_node's rpath
                 # names.
                 for f in n_rf.files.to_list():
-                    if f.extension in ("dylib", "so") or ".so." in f.basename:
+                    if f.extension in ("dll", "dylib", "so") or ".so." in f.basename:
                         lib_list.append({"src_path": f.path, "name": f.basename})
         node_spec = {
             "name": n_name,

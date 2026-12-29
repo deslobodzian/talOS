@@ -73,3 +73,19 @@ toolchain(
     toolchain = "@systemcore_toolchain_macos_arm64//:cc_toolchain",
     toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
 )
+
+# Runs on both Windows x86_64 and Windows ARM64 (via Windows Prism x64
+# emulation), so exec_compatible_with intentionally omits a CPU constraint.
+toolchain(
+    name = "cc_toolchain_windows",
+    exec_compatible_with = [
+        "@platforms//os:windows",
+    ],
+    target_compatible_with = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+        ":systemcore",
+    ],
+    toolchain = "@systemcore_toolchain_windows_x86_64//:cc_toolchain",
+    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",
+)

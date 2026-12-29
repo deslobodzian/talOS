@@ -23,6 +23,7 @@ exports_files([
     "sim.bzl",
     # The step talos_graph_test and talos_sim run on a generated directory
     # in their data.
+    "config_directory_check.py",
     "config_directory_check.sh",
     # The runner talos_graph_test and talos_sim run.
     "launcher_runner.py",
@@ -379,6 +380,14 @@ config_source_test(
     },
 )
 
+# Cross-platform build step run by _talos_config_sources to verify generated
+# directories in runfiles contain no uncommitted .toml config files (REQ-DEV-33).
+py_binary(
+    name = "config_directory_check",
+    srcs = ["config_directory_check.py"],
+    visibility = ["//visibility:public"],
+)
+
 # unit (REQ-DEV-33): the build step of a sim's or graph test's generated
 # directory fails, naming the file, on one holding a .toml and passes one of
 # pages; Bazel ran it on sim_tree_of_pages' data to build its stamp.
@@ -387,13 +396,13 @@ py_test(
     size = "small",
     srcs = ["config_directory_check_test.py"],
     data = [
-        "config_directory_check.sh",
+        "config_directory_check.py",
         "//talOS/build/testdata/config_source:sim_tree_of_pages_config_sources",
         "//talOS/build/testdata/config_source:tree_of_pages",
         "//talOS/build/testdata/config_source:tree_with_config",
     ],
     env = {
-        "CHECK": "$(rlocationpath config_directory_check.sh)",
+        "CHECK": "$(rlocationpath config_directory_check.py)",
         "PAGES_STAMP": "$(rlocationpath //talOS/build/testdata/config_source:sim_tree_of_pages_config_sources)",
         "TREE_OF_PAGES": "$(rlocationpath //talOS/build/testdata/config_source:tree_of_pages)",
         "TREE_WITH_CONFIG": "$(rlocationpath //talOS/build/testdata/config_source:tree_with_config)",

@@ -453,6 +453,18 @@ def _handle_gate_verdict(gate: Dict[str, Any], force: bool, allow_unknown: bool,
 
 def _local_ipv4_addresses() -> List[str]:
     ips: List[str] = []
+    if sys.platform == "win32":
+        try:
+            p = subprocess.run(["ipconfig"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                               timeout=LOCAL_IP_PROBE_TIMEOUT_S)
+            if p.returncode == 0:
+                for m in re.finditer(r"IPv4[^:]*:\s*(\d+\.\d+\.\d+\.\d+)", p.stdout):
+                    ip = m.group(1)
+                    if not ip.startswith("127.") and ip not in ips:
+                        ips.append(ip)
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+        return ips
     for cmd in (["ip", "-o", "-4", "addr", "show"], ["ifconfig"]):
         try:
             p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,

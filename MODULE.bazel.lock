@@ -149,6 +149,8 @@
     "https://bcr.bazel.build/modules/jsoncpp/1.9.5/source.json": "4108ee5085dd2885a341c7fab149429db457b3169b86eb081fa245eadf69169d",
     "https://bcr.bazel.build/modules/libpfm/4.11.0/MODULE.bazel": "45061ff025b301940f1e30d2c16bea596c25b176c8b6b3087e92615adbd52902",
     "https://bcr.bazel.build/modules/libpfm/4.11.0/source.json": "caaffb3ac2b59b8aac456917a4ecf3167d40478ee79f15ab7a877ec9273937c9",
+    "https://bcr.bazel.build/modules/libuv/1.48.0.bcr.2/MODULE.bazel": "f2f7f1a7306459cf5c443dc7f01fec603c50e1eee6313fcba43398541e6dc6a4",
+    "https://bcr.bazel.build/modules/libuv/1.48.0.bcr.2/source.json": "2fe37f7816b3441eb4f2251d1d05b27ec9b22df6c88d2d9fc68e37dabd054c66",
     "https://bcr.bazel.build/modules/lodepng/0.0.0-20250506-17d08dd/MODULE.bazel": "997acd4b073c2ca44331b4fe3537c5d40f9363fa4dec1d69e3cc76b932cd71fa",
     "https://bcr.bazel.build/modules/lodepng/0.0.0-20250506-17d08dd/source.json": "d2f6628edcfa7a4e4ec8f4a8d2f47dc3ccff584e0ea6cb2885476847b458a1b7",
     "https://bcr.bazel.build/modules/marchingcubecpp/0.0.0-20230911-f03a1b3/MODULE.bazel": "9c5b0c2edcbc3f47f184969bc98b3bbf47b0de9c2f90abaca31f8a7891d3d8af",
@@ -387,7 +389,7 @@
   "moduleExtensions": {
     "//talOS/build/toolchains/systemcore:extension.bzl%systemcore_toolchain_ext": {
       "general": {
-        "bzlTransitiveDigest": "GXkfTLYXWwhnmPHhxwrIYg7Cn0tIVmJg4IJbrPmwr1g=",
+        "bzlTransitiveDigest": "jj+uPGaVvtDbLsrtzY8zXGoM5McijU5n8GCd+etxMc8=",
         "usagesDigest": "0iKY4Px+jK0+/PsJgcwPfRiH2TOG0rt7g5zcWeIGFsA=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
@@ -419,6 +421,19 @@
               "sha256": "ab97924c35d9df4be1d6a88e735b2d9ec63469d5b2d06122702d67684577edcf",
               "url": "https://github.com/wpilibsuite/opensdk/releases/download/v2027-6/arm64-systemcore-2027-arm64-apple-darwin-Toolchain-14.3.0.tgz"
             }
+          },
+          "systemcore_toolchain_windows_x86_64": {
+            "repoRuleId": "@@//talOS/build/toolchains/systemcore:extension.bzl%_systemcore_toolchain_repo",
+            "attributes": {
+              "host_name": "windows_x86_64",
+              "host_system_name": "x86_64-w64-mingw32",
+              "sha256": "7b81ea5103a5c06619c0303fd8bd2947f8fa0f5b42274c58eb6d3b862db0a9da",
+              "url": "https://github.com/wpilibsuite/opensdk/releases/download/v2027-6/arm64-systemcore-2027-x86_64-w64-mingw32-Toolchain-14.3.0.tgz"
+            }
+          },
+          "talos_windows_clang_cl_toolchains": {
+            "repoRuleId": "@@//talOS/build/toolchains/systemcore:extension.bzl%_windows_clang_cl_toolchains",
+            "attributes": {}
           }
         },
         "recordedRepoMappingEntries": []
@@ -426,7 +441,7 @@
     },
     "//third_party:flatc.bzl%flatc_ext": {
       "general": {
-        "bzlTransitiveDigest": "P61E4ihDWgnHcfjZIQwoucriRWf8xJuvocjkXKsnYPA=",
+        "bzlTransitiveDigest": "szWPkDv0g+Mkz6HQaHsAYW2Xr4GdDtlBorvCIYTQuqg=",
         "usagesDigest": "xcD6jbnnOhc53SgY5Vt9mRFsXIOIadAfQ9Pq+HlXWBU=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
@@ -457,6 +472,16 @@
                 "https://github.com/google/flatbuffers/releases/download/v25.9.23/Mac.flatc.binary.zip"
               ]
             }
+          },
+          "flatc_windows_x86_64": {
+            "repoRuleId": "@@bazel_tools//tools/build_defs/repo:http.bzl%http_archive",
+            "attributes": {
+              "build_file_content": "package(default_visibility = [\"//visibility:public\"])\n\nexports_files([\"flatc.exe\"])\n",
+              "sha256": "3d6383193ecd274f5de544a6e03464a87f581befb9fc1dda9cf508fa3cce3127",
+              "urls": [
+                "https://github.com/google/flatbuffers/releases/download/v25.9.23/Windows.flatc.binary.zip"
+              ]
+            }
           }
         },
         "recordedRepoMappingEntries": [
@@ -470,7 +495,7 @@
     },
     "//third_party:mujoco.bzl%mujoco_ext": {
       "general": {
-        "bzlTransitiveDigest": "FH/R2azdQpvZ0t0XMhNXgRfEEk6VTF/j810vG0dw8YQ=",
+        "bzlTransitiveDigest": "TpcaFKTt5u8OUHnOPqJGGc6piV7cMFRvdi5Bq3afG0w=",
         "usagesDigest": "vk+zHyeVGkiNS9weKRGBbSy71HvJzNBRXXtToicc6kc=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},
@@ -488,7 +513,8 @@
                 "@@//third_party:mujoco_flex_interpolated_init.patch",
                 "@@//third_party:mujoco_vector_copy_empty.patch",
                 "@@//third_party:mujoco_stack_bytes_available_atomic.patch",
-                "@@//third_party:mujoco_compile_error_stack.patch"
+                "@@//third_party:mujoco_compile_error_stack.patch",
+                "@@//third_party:mujoco_win_mul_overflow.patch"
               ],
               "strip_prefix": "mujoco-3.17.0",
               "urls": [

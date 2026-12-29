@@ -187,6 +187,16 @@ def session_processes(sid):
     is a zombie, or is being reaped, has: it runs nothing; see
     running_in_session). macOS's ps(1) prints no state for a process being
     reaped but `Z`."""
+    if WINDOWS:
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, int(sid))
+        if not handle:
+            return set()
+        try:
+            res = k32.WaitForSingleObject(handle, 0)
+            return {int(sid)} if res == _WIN32_WAIT_TIMEOUT else set()
+        finally:
+            k32.CloseHandle(handle)
     found = set()
     if os.path.isdir("/proc/self"):
         for entry in os.listdir("/proc"):
@@ -218,6 +228,7 @@ def session_processes(sid):
 
 
 LINUX = sys.platform.startswith("linux")
+WINDOWS = (sys.platform == "win32")
 # pidfd_open(2)'s number on every Linux architecture. Python builds
 # against an older glibc (the hermetic interpreter's) lack os.pidfd_open.
 SYS_PIDFD_OPEN = 434
@@ -225,6 +236,30 @@ SYS_PIDFD_OPEN = 434
 IN_MODIFY = 0x2
 IN_MOVED_TO = 0x80
 IN_CREATE = 0x100
+
+# Win32 constants for process exit and directory-change waits.
+_WIN32_SYNCHRONIZE = 0x00100000
+_WIN32_EVENT_MODIFY_STATE = 0x0002
+_WIN32_FILE_NOTIFY_CHANGE_FILE_NAME = 0x00000001
+_WIN32_FILE_NOTIFY_CHANGE_DIR_NAME = 0x00000002
+_WIN32_FILE_NOTIFY_CHANGE_SIZE = 0x00000008
+_WIN32_FILE_NOTIFY_CHANGE_LAST_WRITE = 0x00000010
+_WIN32_INVALID_HANDLE = ctypes.c_void_p(-1).value
+_WIN32_WAIT_OBJECT_0 = 0x00000000
+_WIN32_WAIT_TIMEOUT = 0x00000102
+
+
+def _win32_signal_stop_event(pid):
+    """Signals `Local\\talos_stop_<pid>` (talOS/process/process.h) on Windows."""
+    k32 = ctypes.windll.kernel32
+    handle = k32.OpenEventW(_WIN32_EVENT_MODIFY_STATE, False,
+                            f"Local\\talos_stop_{pid}")
+    if not handle:
+        return False
+    try:
+        return bool(k32.SetEvent(handle))
+    finally:
+        k32.CloseHandle(handle)
 
 
 def libc():
@@ -248,8 +283,24 @@ def pidfd_open(pid):
 def wait_exited(pids, timeout_s):
     """Waits until every one of `pids` has exited, or `timeout_s`; returns
     those still running. Waits on the kernel's exit notification (a pidfd on
-    Linux, a kqueue process filter on macOS), not by polling."""
+    Linux, a kqueue process filter on macOS, WaitForSingleObject on Windows),
+    not by polling."""
     deadline = time.monotonic() + timeout_s
+    if WINDOWS:
+        k32 = ctypes.windll.kernel32
+        alive = set()
+        for pid in pids:
+            left = max(0.0, deadline - time.monotonic())
+            handle = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, int(pid))
+            if not handle:
+                continue
+            try:
+                res = k32.WaitForSingleObject(handle, int(left * 1000))
+                if res == _WIN32_WAIT_TIMEOUT:
+                    alive.add(pid)
+            finally:
+                k32.CloseHandle(handle)
+        return alive
     if LINUX:
         poller = select.poll()
         open_fds = {}
@@ -299,11 +350,21 @@ def wait_exited(pids, timeout_s):
 class Watch:
     """Wakes on a change to a watched directory's entries or a watched
     file's contents, or on process `pid`'s exit (inotify and a pidfd on
-    Linux, kqueue on macOS)."""
+    Linux, kqueue on macOS, FindFirstChangeNotificationW + process handle on
+    Windows)."""
 
     def __init__(self, pid):
         self._fds = []
-        if LINUX:
+        self._win_proc = None
+        self._win_dirs = {}
+        if WINDOWS:
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.FindFirstChangeNotificationW.restype = ctypes.c_void_p
+            proc = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, int(pid))
+            if proc:
+                self._win_proc = proc
+        elif LINUX:
             self._inotify = libc().inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
             if self._inotify < 0:
                 raise_errno()
@@ -327,6 +388,20 @@ class Watch:
                 pass
 
     def add(self, path, directory):
+        if WINDOWS:
+            watch_dir = path if directory else os.path.dirname(path)
+            norm = os.path.normcase(os.path.abspath(watch_dir))
+            if norm in self._win_dirs:
+                return
+            k32 = ctypes.windll.kernel32
+            mask = (_WIN32_FILE_NOTIFY_CHANGE_FILE_NAME
+                    | _WIN32_FILE_NOTIFY_CHANGE_DIR_NAME
+                    | _WIN32_FILE_NOTIFY_CHANGE_SIZE
+                    | _WIN32_FILE_NOTIFY_CHANGE_LAST_WRITE)
+            handle = k32.FindFirstChangeNotificationW(norm, False, mask)
+            if handle and handle != _WIN32_INVALID_HANDLE:
+                self._win_dirs[norm] = handle
+            return
         if LINUX:
             mask = IN_CREATE | IN_MOVED_TO if directory else IN_MODIFY
             if libc().inotify_add_watch(self._inotify, os.fsencode(path),
@@ -340,6 +415,27 @@ class Watch:
             select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0, 0)
 
     def wait(self, timeout_s):
+        if WINDOWS:
+            k32 = ctypes.windll.kernel32
+            handles = []
+            dir_handles = list(self._win_dirs.values())
+            if self._win_proc:
+                handles.append(self._win_proc)
+            handles.extend(dir_handles)
+            if not handles:
+                time.sleep(min(max(0.0, timeout_s), 0.1))
+                return
+            arr = (ctypes.c_void_p * len(handles))(*handles)
+            # Cap single wait at 200ms on Windows because NTFS may delay
+            # flushing file-size/mtime directory notifications for open logs.
+            ms = int(min(max(0.0, timeout_s), 0.2) * 1000)
+            res = k32.WaitForMultipleObjects(len(handles), arr, False, ms)
+            idx = res - _WIN32_WAIT_OBJECT_0
+            if 0 <= idx < len(handles):
+                triggered = handles[idx]
+                if triggered in dir_handles:
+                    k32.FindNextChangeNotification(triggered)
+            return
         if LINUX:
             for fd, _ in self._poll.poll(max(0, timeout_s) * 1000):
                 if fd == self._inotify:
@@ -352,6 +448,15 @@ class Watch:
         self._queue.control(None, 16, max(0, timeout_s))
 
     def close(self):
+        if WINDOWS:
+            k32 = ctypes.windll.kernel32
+            for handle in self._win_dirs.values():
+                k32.FindCloseChangeNotification(handle)
+            self._win_dirs.clear()
+            if self._win_proc:
+                k32.CloseHandle(self._win_proc)
+                self._win_proc = None
+            return
         for fd in self._fds:
             os.close(fd)
         if not LINUX:
@@ -475,10 +580,21 @@ class Launch:
     launch behind."""
 
     def __init__(self, args, output, pass_fds=(), cwd=None, env=None):
-        self.process = subprocess.Popen(
-            args, stdin=subprocess.DEVNULL, stdout=output,
-            stderr=subprocess.STDOUT, start_new_session=True,
-            pass_fds=pass_fds, cwd=cwd, env=env)
+        popen_kwargs = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": output,
+            "stderr": subprocess.STDOUT,
+            "cwd": cwd,
+            "env": env,
+        }
+        if WINDOWS:
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+            popen_kwargs["pass_fds"] = pass_fds
+        self.process = subprocess.Popen(args, **popen_kwargs)
         # setsid made the child its session's and process group's leader.
         self.sid = self.process.pid
         self.stopped = None
@@ -491,6 +607,12 @@ class Launch:
         return False
 
     def _signal_group(self, signum):
+        if WINDOWS:
+            try:
+                self.process.terminate()
+            except OSError:
+                pass
+            return
         try:
             os.killpg(self.sid, signum)
         except ProcessLookupError:
@@ -507,23 +629,42 @@ class Launch:
             return self.stopped
         in_order = True
         if self.process.poll() is None:
-            self.process.send_signal(signal.SIGINT)
+            if WINDOWS:
+                if not _win32_signal_stop_event(self.process.pid):
+                    try:
+                        self.process.send_signal(signal.CTRL_BREAK_EVENT)
+                    except (OSError, ValueError):
+                        self.process.terminate()
+            else:
+                self.process.send_signal(signal.SIGINT)
             try:
                 self.process.wait(timeout=stop_wait_s)
             except subprocess.TimeoutExpired:
                 in_order = False
-                self._signal_group(signal.SIGTERM)
-                try:
-                    self.process.wait(timeout=stop_wait_s)
-                except subprocess.TimeoutExpired:
-                    self._signal_group(signal.SIGKILL)
+                if WINDOWS:
+                    self.process.kill()
                     self.process.wait()
+                else:
+                    self._signal_group(signal.SIGTERM)
+                    try:
+                        self.process.wait(timeout=stop_wait_s)
+                    except subprocess.TimeoutExpired:
+                        self._signal_group(signal.SIGKILL)
+                        self.process.wait()
         left = wait_exited(session_processes(self.sid), exit_wait_s)
         left |= session_processes(self.sid)
         for pid in left:
             try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
+                if WINDOWS:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    os.kill(pid, signal.SIGKILL)
+            except (OSError, ProcessLookupError):
                 pass
         wait_exited(left, KILL_WAIT_S)
         self.stopped = (in_order, sorted(left))
@@ -814,7 +955,10 @@ def check(sim, settle_s, log_dump, session_report, registry_unlink,
 
 
 def rlocation(path):
-    found = runfiles.Create().Rlocation(path, source_repo="")
+    r = runfiles.Create()
+    found = r.Rlocation(path, source_repo="")
+    if (not found or not os.path.exists(found)) and WINDOWS and not path.endswith(".exe"):
+        found = r.Rlocation(path + ".exe", source_repo="")
     if not found or not os.path.exists(found):
         sys.exit(f"sim_check: missing runfile {path}")
     return found

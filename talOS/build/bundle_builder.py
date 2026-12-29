@@ -114,12 +114,12 @@ def write_exec_script(dest, target, note):
     by its path relative to `dest`, so the bundle runs wherever it is
     installed. The exec keeps the pid, and the target runs as its own file:
     an interpreter finds its library from where it is."""
-    rel = os.path.relpath(target, os.path.dirname(dest))
+    rel = os.path.relpath(target, os.path.dirname(dest)).replace(os.sep, "/")
     if os.path.lexists(dest):
         make_writable(dest)
         os.remove(dest)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with open(dest, "w", encoding="utf-8") as f:
+    with open(dest, "w", encoding="utf-8", newline="\n") as f:
         f.write("#!/bin/sh\n"
                 f"# {note}\n"
                 f'exec "$(dirname "$0")"/{shlex.quote(rel)} "$@"\n')
@@ -149,7 +149,7 @@ def stage_link(name, dest, rf_rel, link, target, bundle_root):
             and os.path.isfile(real_target)):
         sys.exit(f"bundle: node '{name}': runfile {rf_rel} links to {link}, "
                  "which the bundle does not hold")
-    if not os.access(real_target, os.X_OK):
+    if not is_executable_file(real_target):
         safe_copy(real_target, dest)
         return
     write_exec_script(dest, real_target,
@@ -158,7 +158,25 @@ def stage_link(name, dest, rf_rel, link, target, bundle_root):
 
 def is_executable_file(path):
     """A regular file (a directory's X bit means search) that may run."""
-    return os.path.isfile(path) and os.access(path, os.X_OK)
+    if not os.path.isfile(path):
+        return False
+    if os.name != "nt":
+        return os.access(path, os.X_OK)
+    # Windows NTFS has no POSIX +x bit (os.access(..., X_OK) returns True for
+    # every existing file). Inspect magic bytes so Linux ELF binaries/scripts
+    # in cross-compiled bundles are detected accurately without treating shared
+    # libraries or data files as executables.
+    base = os.path.basename(path)
+    if base.endswith((".so", ".dylib", ".dll", ".a", ".lib")) or ".so." in base:
+        return False
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(4)
+    except OSError:
+        return False
+    return (hdr.startswith(b"\x7fELF") or hdr.startswith(b"#!")
+            or hdr.startswith(b"MZ")
+            or hdr in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"))
 
 
 def runtime_repositories(files, links):
@@ -828,7 +846,8 @@ def main():
             f"binary_sha256 = {json.dumps(entry['binary_sha256'])}",
             f"language = {json.dumps(entry['language'])}",
         ]
-    with open(os.path.join(out_dir, "bundle_manifest.toml"), "w") as f:
+    with open(os.path.join(out_dir, "bundle_manifest.toml"), "w",
+              encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
 
     # 7. run.sh. A bundle that carries Studio starts its bridge by default,
@@ -837,7 +856,7 @@ def main():
     # consumes, declines it. A bridge that cannot run is one warning (REQ-OPS-30).
     start_studio = "true" if studio else "false"
     run_sh_path = os.path.join(out_dir, "run.sh")
-    with open(run_sh_path, "w") as f:
+    with open(run_sh_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(f"""#!/usr/bin/env bash
 set -e
 # Physical (pwd -P): started as <prefix>/current/run.sh, the launcher and

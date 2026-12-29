@@ -34,7 +34,27 @@ TALOS_PIN_FIXTURE_RELPATH = os.path.join(
 
 
 def rlocation(rel_path: str) -> str:
-    """Resolve `rel_path` through Bazel runfiles, raising if missing."""
+    """Resolve `rel_path` through Bazel runfiles, raising if missing.
+
+    On Windows, Bazel may populate `RUNFILES_DIR` with file copies rather than
+    symlinks to the source checkout while `RUNFILES_MANIFEST_FILE` still maps
+    each runfile directly to its real source path. Prefer the manifest on
+    Windows so `os.path.realpath(rlocation(...))` resolves into the workspace
+    and `@talos` checkout just as symlinked runfiles do on POSIX.
+    """
+    if os.name == "nt":
+        manifest = os.environ.get("RUNFILES_MANIFEST_FILE")
+        if manifest and os.path.isfile(manifest):
+            manifest_resolver = runfiles.Create(
+                env={"RUNFILES_MANIFEST_FILE": manifest}
+            )
+            found = (
+                manifest_resolver.Rlocation(rel_path)
+                if manifest_resolver is not None
+                else None
+            )
+            if found and os.path.exists(found):
+                return found
     resolver = runfiles.Create()
     found = resolver.Rlocation(rel_path) if resolver is not None else None
     if not found or not os.path.exists(found):
@@ -283,7 +303,10 @@ def check_workspace_status_commands(
                 i += 1
             if raw is not None:
                 command = resolve_rc_path(workspace, raw)
-                if not (os.path.isfile(command) and os.access(command, os.X_OK)):
+                is_exec = os.path.isfile(command) and (
+                    os.name == "nt" or os.access(command, os.X_OK)
+                )
+                if not is_exec:
                     return f"{arg}: {command} is not an executable file"
             i += 1
     return None

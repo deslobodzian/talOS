@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import config, deploy_ui, systemcore, transport, workspace
@@ -20,7 +21,11 @@ LOGS_TIMEOUT_S = 60.0
 BYTES_PER_MIB = 1024.0 * 1024.0
 REV_DISPLAY_LEN = 12
 SHA_DISPLAY_LEN = 16
-DEFAULT_LOCAL_LOG_DIR = "/tmp/talos_logs"
+DEFAULT_LOCAL_LOG_DIR = (
+    os.path.join(tempfile.gettempdir(), "talos_logs")
+    if os.name == "nt"
+    else "/tmp/talos_logs"
+)
 DEFAULT_REVIEW_PORT = 5805
 DEFAULT_THEIA_PORT = 5806
 TAILSCALE_IP_TIMEOUT_S = 1.0
@@ -383,7 +388,10 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
             os.makedirs(dest, exist_ok=True)
         with systemcore.open_host_ssh(cfg, target, dry_run=args.dry_run) as ssh:
             config.say(f"fetching sessions from {target}:{cfg['prefix']}/logs/ -> {dest}")
-            ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/", dest + "/"])
+            if not args.dry_run and shutil.which("rsync") is None:
+                ssh.download_dir(f"{cfg['prefix']}/logs", dest)
+            else:
+                ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/", dest + "/"])
         return 0
 
     if args.dry_run:
@@ -411,7 +419,10 @@ def cmd_fetch(args: argparse.Namespace, repo_dir: str) -> int:
             sub_dest = os.path.join(dest, sid)
             os.makedirs(sub_dest, exist_ok=True)
             config.say(f"fetching session {sid} from {target}:{cfg['prefix']}/logs/{sid}/ -> {sub_dest}")
-            ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/{sid}/", sub_dest + "/"])
+            if shutil.which("rsync") is None:
+                ssh.download_dir(f"{cfg['prefix']}/logs/{sid}", sub_dest)
+            else:
+                ssh.rsync_cmd(["-a", "--", f"{target}:{cfg['prefix']}/logs/{sid}/", sub_dest + "/"])
     return 0
 
 

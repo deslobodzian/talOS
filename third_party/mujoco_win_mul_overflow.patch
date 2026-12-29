@@ -1,0 +1,14 @@
+diff --git a/src/engine/engine_io.c b/src/engine/engine_io.c
+--- a/src/engine/engine_io.c
++++ b/src/engine/engine_io.c
+@@ -184,8 +184,8 @@ static mjtSize safeAddToBufferSize(intptr_t* offset, mjtSize* nbuffer,
+   if (type_size < 0 || nr < 0 || nc < 0) {
+     return 0;
+   }
+-#if (__has_builtin(__builtin_add_overflow) && __has_builtin(__builtin_mul_overflow)) \
+-  || (defined(__GNUC__) && __GNUC__ >= 5)
++#if !defined(_MSC_VER) && ((__has_builtin(__builtin_add_overflow) && __has_builtin(__builtin_mul_overflow)) \
++  || (defined(__GNUC__) && __GNUC__ >= 5))
+   // supported by GCC and Clang
+   size_t to_add = 0;
+   if (__builtin_mul_overflow(nc, nr, &to_add)) return 0;

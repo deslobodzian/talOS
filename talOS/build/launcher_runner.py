@@ -108,10 +108,14 @@ def workspace(tmp, launcher, config_rlocation):
         if entry == "bazel-bin":
             continue
         src = os.path.join(main_dir, entry)
-        os.symlink(src, os.path.join(work_dir, entry))
+        is_dir = os.path.isdir(src)
+        os.symlink(src, os.path.join(work_dir, entry),
+                   target_is_directory=is_dir)
         if entry != "external":
-            os.symlink(src, os.path.join(bazel_bin, entry))
-    os.symlink(root, os.path.join(bazel_bin, "external"))
+            os.symlink(src, os.path.join(bazel_bin, entry),
+                       target_is_directory=is_dir)
+    os.symlink(root, os.path.join(bazel_bin, "external"),
+               target_is_directory=True)
     env = dict(os.environ, **(r.EnvVars() if r else {}))
     env["RUNFILES_DIR"] = root
     env.pop("PYTHONPATH", None)
@@ -123,7 +127,10 @@ def workspace(tmp, launcher, config_rlocation):
 def rlocation(path, what):
     """`path` is a canonical runfiles path ($(rlocationpath)'s), so it is
     looked up without a caller's repository mapping."""
-    found = runfiles.Create().Rlocation(path, source_repo="")
+    r = runfiles.Create()
+    found = r.Rlocation(path, source_repo="")
+    if (not found or not os.path.exists(found)) and os.name == "nt" and not path.endswith(".exe"):
+        found = r.Rlocation(path + ".exe", source_repo="")
     if not found or not os.path.exists(found):
         sys.exit(f"launcher_runner: missing {what}: {path}")
     return found
@@ -205,6 +212,36 @@ def sim_workspace_dir(work_dir, config, workspace_dir=None):
     return ws_real
 
 
+def _signal_win32_stop_event(pid):
+    """Signals `Local\\talos_stop_<pid>` (talOS/process/process.h) on Windows.
+    Returns True if the event existed and was signaled."""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    EVENT_MODIFY_STATE = 0x0002
+    handle = k32.OpenEventW(EVENT_MODIFY_STATE, False, f"Local\\talos_stop_{pid}")
+    if not handle:
+        return False
+    try:
+        return bool(k32.SetEvent(handle))
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _send_child_stop(child, signum):
+    if os.name != "nt":
+        try:
+            child.send_signal(signum)
+        except ProcessLookupError:
+            pass
+        return
+    if _signal_win32_stop_event(child.pid):
+        return
+    try:
+        child.terminate()
+    except OSError:
+        pass
+
+
 def sim(launcher, config_rlocation, launcher_args):
     with tempfile.TemporaryDirectory() as tmp:
         work_dir, config, env = workspace(tmp, launcher, config_rlocation)
@@ -222,10 +259,7 @@ def sim(launcher, config_rlocation, launcher_args):
         # any signal that arrives during Popen.
         def forward(signum, _):
             if child is not None:
-                try:
-                    child.send_signal(signum)
-                except ProcessLookupError:
-                    pass
+                _send_child_stop(child, signum)
             else:
                 pending.append(signum)
 
@@ -240,10 +274,7 @@ def sim(launcher, config_rlocation, launcher_args):
             child = subprocess.Popen(command + from_invocation(launcher_args),
                                      cwd=work_dir, env=env)
             for sig in pending:
-                try:
-                    child.send_signal(sig)
-                except ProcessLookupError:
-                    pass
+                _send_child_stop(child, sig)
             pending.clear()
             rc = child.wait()
             return 128 + (-rc) if rc < 0 else rc

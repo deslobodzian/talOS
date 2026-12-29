@@ -20,6 +20,7 @@ _MUJOCO_PATCHES = [
     "//third_party:mujoco_vector_copy_empty.patch",
     "//third_party:mujoco_stack_bytes_available_atomic.patch",
     "//third_party:mujoco_compile_error_stack.patch",
+    "//third_party:mujoco_win_mul_overflow.patch",
 ]
 
 def _mujoco_ext_impl(_module_ctx):
