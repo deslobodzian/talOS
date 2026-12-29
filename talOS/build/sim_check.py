@@ -188,15 +188,16 @@ def session_processes(sid):
     running_in_session). macOS's ps(1) prints no state for a process being
     reaped but `Z`."""
     if WINDOWS:
-        k32 = ctypes.windll.kernel32
-        handle = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, int(sid))
-        if not handle:
-            return set()
-        try:
-            res = k32.WaitForSingleObject(handle, 0)
-            return {int(sid)} if res == _WIN32_WAIT_TIMEOUT else set()
-        finally:
-            k32.CloseHandle(handle)
+        k32, found = _win32_k32(), set()
+        for pid in [int(sid)] + _win32_descendant_pids(int(sid)):
+            h = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, pid)
+            if h:
+                try:
+                    if k32.WaitForSingleObject(h, 0) == _WIN32_WAIT_TIMEOUT:
+                        found.add(pid)
+                finally:
+                    k32.CloseHandle(h)
+        return found
     found = set()
     if os.path.isdir("/proc/self"):
         for entry in os.listdir("/proc"):
@@ -237,29 +238,67 @@ IN_MODIFY = 0x2
 IN_MOVED_TO = 0x80
 IN_CREATE = 0x100
 
-# Win32 constants for process exit and directory-change waits.
-_WIN32_SYNCHRONIZE = 0x00100000
-_WIN32_EVENT_MODIFY_STATE = 0x0002
-_WIN32_FILE_NOTIFY_CHANGE_FILE_NAME = 0x00000001
-_WIN32_FILE_NOTIFY_CHANGE_DIR_NAME = 0x00000002
-_WIN32_FILE_NOTIFY_CHANGE_SIZE = 0x00000008
-_WIN32_FILE_NOTIFY_CHANGE_LAST_WRITE = 0x00000010
+_WIN32_SYNCHRONIZE, _WIN32_EVENT_MODIFY_STATE = 0x00100000, 0x0002
+_WIN32_TH32CS_SNAPPROCESS, _WIN32_FILE_NOTIFY_MASK = 0x00000002, 0x0000001B
 _WIN32_INVALID_HANDLE = ctypes.c_void_p(-1).value
-_WIN32_WAIT_OBJECT_0 = 0x00000000
-_WIN32_WAIT_TIMEOUT = 0x00000102
+_WIN32_WAIT_OBJECT_0, _WIN32_WAIT_TIMEOUT = 0x00000000, 0x00000102
+_WIN32_K32 = None
+
+
+def _win32_k32():
+    global _WIN32_K32
+    if _WIN32_K32 is None:
+        k32, vp, u32 = ctypes.windll.kernel32, ctypes.c_void_p, ctypes.c_uint32
+        for name in ("OpenProcess", "OpenEventW", "FindFirstChangeNotificationW", "CreateToolhelp32Snapshot"):
+            getattr(k32, name).restype = vp
+        for name in ("CloseHandle", "SetEvent", "FindNextChangeNotification", "FindCloseChangeNotification"):
+            getattr(k32, name).argtypes = [vp]
+        k32.WaitForSingleObject.argtypes = [vp, u32]
+        _WIN32_K32 = k32
+    return _WIN32_K32
+
+
+def _win32_descendant_pids(root_pid):
+    """BFS descendant PIDs of `root_pid` (shallowest first) via Toolhelp32."""
+    u32 = ctypes.c_uint32
+    class _PE32W(ctypes.Structure):
+        _fields_ = [("dwSize", u32), ("cntUsage", u32), ("th32ProcessID", u32),
+                    ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", u32),
+                    ("cntThreads", u32), ("th32ParentProcessID", u32),
+                    ("pcPriClassBase", ctypes.c_int32), ("dwFlags", u32),
+                    ("szExeFile", ctypes.c_wchar * 260)]
+    k32 = _win32_k32()
+    snap = k32.CreateToolhelp32Snapshot(_WIN32_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _WIN32_INVALID_HANDLE:
+        return []
+    children = {}
+    try:
+        pe = _PE32W(dwSize=ctypes.sizeof(_PE32W))
+        ok = k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        while ok:
+            children.setdefault(pe.th32ParentProcessID, []).append(pe.th32ProcessID)
+            ok = k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+    finally:
+        k32.CloseHandle(snap)
+    out, queue, seen = [], [int(root_pid)], {int(root_pid)}
+    while queue:
+        for c in children.get(queue.pop(0), ()):
+            if c not in seen:
+                seen.add(c); out.append(c); queue.append(c)
+    return out
 
 
 def _win32_signal_stop_event(pid):
-    """Signals `Local\\talos_stop_<pid>` (talOS/process/process.h) on Windows."""
-    k32 = ctypes.windll.kernel32
-    handle = k32.OpenEventW(_WIN32_EVENT_MODIFY_STATE, False,
-                            f"Local\\talos_stop_{pid}")
-    if not handle:
-        return False
-    try:
-        return bool(k32.SetEvent(handle))
-    finally:
-        k32.CloseHandle(handle)
+    """Signals `Local\\talos_stop_<pid>` on `pid` or its shallowest descendant."""
+    k32 = _win32_k32()
+    for cand in [int(pid)] + _win32_descendant_pids(int(pid)):
+        h = k32.OpenEventW(_WIN32_EVENT_MODIFY_STATE, False, f"Local\\talos_stop_{cand}")
+        if h:
+            try:
+                return bool(k32.SetEvent(h))
+            finally:
+                k32.CloseHandle(h)
+    return False
 
 
 def libc():
@@ -287,19 +326,16 @@ def wait_exited(pids, timeout_s):
     not by polling."""
     deadline = time.monotonic() + timeout_s
     if WINDOWS:
-        k32 = ctypes.windll.kernel32
-        alive = set()
+        k32, alive = _win32_k32(), set()
         for pid in pids:
-            left = max(0.0, deadline - time.monotonic())
-            handle = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, int(pid))
-            if not handle:
-                continue
-            try:
-                res = k32.WaitForSingleObject(handle, int(left * 1000))
-                if res == _WIN32_WAIT_TIMEOUT:
-                    alive.add(pid)
-            finally:
-                k32.CloseHandle(handle)
+            h = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, int(pid))
+            if h:
+                try:
+                    ms = int(max(0.0, deadline - time.monotonic()) * 1000)
+                    if k32.WaitForSingleObject(h, ms) == _WIN32_WAIT_TIMEOUT:
+                        alive.add(pid)
+                finally:
+                    k32.CloseHandle(h)
         return alive
     if LINUX:
         poller = select.poll()
@@ -354,16 +390,9 @@ class Watch:
     Windows)."""
 
     def __init__(self, pid):
-        self._fds = []
-        self._win_proc = None
-        self._win_dirs = {}
+        self._fds, self._win_proc, self._win_dirs = [], None, {}
         if WINDOWS:
-            k32 = ctypes.windll.kernel32
-            k32.OpenProcess.restype = ctypes.c_void_p
-            k32.FindFirstChangeNotificationW.restype = ctypes.c_void_p
-            proc = k32.OpenProcess(_WIN32_SYNCHRONIZE, False, int(pid))
-            if proc:
-                self._win_proc = proc
+            self._win_proc = _win32_k32().OpenProcess(_WIN32_SYNCHRONIZE, False, int(pid)) or None
         elif LINUX:
             self._inotify = libc().inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
             if self._inotify < 0:
@@ -389,18 +418,13 @@ class Watch:
 
     def add(self, path, directory):
         if WINDOWS:
-            watch_dir = path if directory else os.path.dirname(path)
-            norm = os.path.normcase(os.path.abspath(watch_dir))
-            if norm in self._win_dirs:
-                return
-            k32 = ctypes.windll.kernel32
-            mask = (_WIN32_FILE_NOTIFY_CHANGE_FILE_NAME
-                    | _WIN32_FILE_NOTIFY_CHANGE_DIR_NAME
-                    | _WIN32_FILE_NOTIFY_CHANGE_SIZE
-                    | _WIN32_FILE_NOTIFY_CHANGE_LAST_WRITE)
-            handle = k32.FindFirstChangeNotificationW(norm, False, mask)
-            if handle and handle != _WIN32_INVALID_HANDLE:
-                self._win_dirs[norm] = handle
+            norm = os.path.normcase(os.path.abspath(
+                path if directory else os.path.dirname(path)))
+            if norm not in self._win_dirs:
+                h = _win32_k32().FindFirstChangeNotificationW(
+                    norm, False, _WIN32_FILE_NOTIFY_MASK)
+                if h and h != _WIN32_INVALID_HANDLE:
+                    self._win_dirs[norm] = h
             return
         if LINUX:
             mask = IN_CREATE | IN_MOVED_TO if directory else IN_MODIFY
@@ -416,25 +440,17 @@ class Watch:
 
     def wait(self, timeout_s):
         if WINDOWS:
-            k32 = ctypes.windll.kernel32
-            handles = []
+            k32 = _win32_k32()
             dir_handles = list(self._win_dirs.values())
-            if self._win_proc:
-                handles.append(self._win_proc)
-            handles.extend(dir_handles)
+            handles = ([self._win_proc] if self._win_proc else []) + dir_handles
             if not handles:
                 time.sleep(min(max(0.0, timeout_s), 0.1))
                 return
             arr = (ctypes.c_void_p * len(handles))(*handles)
-            # Cap single wait at 200ms on Windows because NTFS may delay
-            # flushing file-size/mtime directory notifications for open logs.
             ms = int(min(max(0.0, timeout_s), 0.2) * 1000)
-            res = k32.WaitForMultipleObjects(len(handles), arr, False, ms)
-            idx = res - _WIN32_WAIT_OBJECT_0
-            if 0 <= idx < len(handles):
-                triggered = handles[idx]
-                if triggered in dir_handles:
-                    k32.FindNextChangeNotification(triggered)
+            idx = k32.WaitForMultipleObjects(len(handles), arr, False, ms) - _WIN32_WAIT_OBJECT_0
+            if 0 <= idx < len(handles) and handles[idx] in dir_handles:
+                k32.FindNextChangeNotification(handles[idx])
             return
         if LINUX:
             for fd, _ in self._poll.poll(max(0, timeout_s) * 1000):
@@ -449,13 +465,12 @@ class Watch:
 
     def close(self):
         if WINDOWS:
-            k32 = ctypes.windll.kernel32
-            for handle in self._win_dirs.values():
-                k32.FindCloseChangeNotification(handle)
+            k32 = _win32_k32()
+            for h in self._win_dirs.values():
+                k32.FindCloseChangeNotification(h)
             self._win_dirs.clear()
             if self._win_proc:
-                k32.CloseHandle(self._win_proc)
-                self._win_proc = None
+                k32.CloseHandle(self._win_proc); self._win_proc = None
             return
         for fd in self._fds:
             os.close(fd)
@@ -580,21 +595,13 @@ class Launch:
     launch behind."""
 
     def __init__(self, args, output, pass_fds=(), cwd=None, env=None):
-        popen_kwargs = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": output,
-            "stderr": subprocess.STDOUT,
-            "cwd": cwd,
-            "env": env,
-        }
+        kw = {"stdin": subprocess.DEVNULL, "stdout": output,
+              "stderr": subprocess.STDOUT, "cwd": cwd, "env": env}
         if WINDOWS:
-            popen_kwargs["creationflags"] = getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            )
+            kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
-            popen_kwargs["start_new_session"] = True
-            popen_kwargs["pass_fds"] = pass_fds
-        self.process = subprocess.Popen(args, **popen_kwargs)
+            kw["start_new_session"], kw["pass_fds"] = True, pass_fds
+        self.process = subprocess.Popen(args, **kw)
         # setsid made the child its session's and process group's leader.
         self.sid = self.process.pid
         self.stopped = None
@@ -607,15 +614,12 @@ class Launch:
         return False
 
     def _signal_group(self, signum):
-        if WINDOWS:
-            try:
-                self.process.terminate()
-            except OSError:
-                pass
-            return
         try:
-            os.killpg(self.sid, signum)
-        except ProcessLookupError:
+            if WINDOWS:
+                self.process.terminate()
+            else:
+                os.killpg(self.sid, signum)
+        except (OSError, ProcessLookupError):
             pass
 
     def finish(self, stop_wait_s=STOP_WAIT_S, exit_wait_s=EXIT_WAIT_S):
@@ -631,10 +635,8 @@ class Launch:
         if self.process.poll() is None:
             if WINDOWS:
                 if not _win32_signal_stop_event(self.process.pid):
-                    try:
-                        self.process.send_signal(signal.CTRL_BREAK_EVENT)
-                    except (OSError, ValueError):
-                        self.process.terminate()
+                    try: self.process.send_signal(signal.CTRL_BREAK_EVENT)
+                    except (OSError, ValueError): self.process.terminate()
             else:
                 self.process.send_signal(signal.SIGINT)
             try:
@@ -642,8 +644,7 @@ class Launch:
             except subprocess.TimeoutExpired:
                 in_order = False
                 if WINDOWS:
-                    self.process.kill()
-                    self.process.wait()
+                    self.process.kill(); self.process.wait()
                 else:
                     self._signal_group(signal.SIGTERM)
                     try:
@@ -656,12 +657,8 @@ class Launch:
         for pid in left:
             try:
                 if WINDOWS:
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(pid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 else:
                     os.kill(pid, signal.SIGKILL)
             except (OSError, ProcessLookupError):

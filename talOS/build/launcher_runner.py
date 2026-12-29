@@ -217,6 +217,9 @@ def _signal_win32_stop_event(pid):
     Returns True if the event existed and was signaled."""
     import ctypes
     k32 = ctypes.windll.kernel32
+    k32.OpenEventW.restype = ctypes.c_void_p
+    k32.SetEvent.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
     EVENT_MODIFY_STATE = 0x0002
     handle = k32.OpenEventW(EVENT_MODIFY_STATE, False, f"Local\\talos_stop_{pid}")
     if not handle:
@@ -264,9 +267,10 @@ def sim(launcher, config_rlocation, launcher_args):
                 pending.append(signum)
 
         forwarded = [signal.SIGINT, signal.SIGTERM]
-        if (hasattr(signal, "SIGHUP")
-                and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN):
-            forwarded.append(signal.SIGHUP)
+        for extra_name in ("SIGHUP", "SIGBREAK"):
+            if (hasattr(signal, extra_name)
+                    and signal.getsignal(getattr(signal, extra_name)) != signal.SIG_IGN):
+                forwarded.append(getattr(signal, extra_name))
         previous = {sig: signal.signal(sig, forward) for sig in forwarded}
         try:
             if pending:
