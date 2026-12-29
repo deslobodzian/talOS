@@ -52,7 +52,7 @@ import {
 import {drawFieldScene, readCanvasPalette} from './canvas_draw';
 import {hitTestFieldCanvas, snapBluePoint} from './canvas_hit';
 import {FieldToolbar} from './FieldToolbar';
-import {IconClose, IconStamp} from './Icons';
+import {IconStamp} from './Icons';
 
 const CM_PER_M = 100;
 
@@ -173,7 +173,6 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
   const [dpr, setDpr] = useState(() =>
     typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
   );
-  const [hintDismissed, setHintDismissed] = useState(false);
   const [cursorField, setCursorField] = useState<{
     x_m: number;
     y_m: number;
@@ -739,12 +738,9 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
     ? 'Geometry editing is disabled below 768px.'
     : stampEligibility.reason;
 
-  const isStarterPath = spec.waypoints.length <= 2;
-  const showGuidanceStrip = !isViewerMode && !hintDismissed;
-  const guidanceCopy = isStarterPath
-    ? 'Starter path: pick Waypoint above to add points, drag grey tangent handles or the heading knob to shape curves, then press Play to preview.'
-    : 'Tip: Drag waypoints, grey tangent handles, or the heading knob to reshape · Shift+drag to pan · Scroll to zoom · Press Space to play.';
-
+  const clearance =
+    (showRollout ? rollout?.wall_clearance : undefined) ??
+    evaluation?.wall_clearance;
   const canvasCursor = isDragging
     ? 'grabbing'
     : !isViewerMode && tool !== 'select'
@@ -807,26 +803,6 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
         </div>
       )}
 
-      {showGuidanceStrip && (
-        <div
-          className="canvas-tip-bar"
-          data-testid="canvas-guidance-bar"
-        >
-          <span className="canvas-tip-text" title={guidanceCopy}>
-            {guidanceCopy}
-          </span>
-          <button
-            type="button"
-            className="canvas-tip-close"
-            onClick={() => setHintDismissed(true)}
-            aria-label="Dismiss tip"
-            title="Dismiss tip"
-          >
-            <IconClose size={13} />
-          </button>
-        </div>
-      )}
-
       <div className="field-wrap" ref={wrapRef}>
         <canvas
           ref={canvasRef}
@@ -844,7 +820,7 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
           }}
           data-testid="field-canvas"
         />
-        {!isViewerMode && (
+        {!isViewerMode && telemetry.status !== 'offline' && (
           <div className="field-overlay-controls">
             <button
               type="button"
@@ -859,73 +835,67 @@ export const FieldCanvas: React.FC<FieldCanvasProps> = ({
             </button>
           </div>
         )}
-        {(rollout || evaluation?.wall_clearance) && (
-          <div className="field-legend mono" data-testid="field-rollout-legend">
-            {evaluation && (
-              <span className="field-legend-item">
-                <span className="legend-line legend-line-dashed" aria-hidden="true" />
-                <span>Planned {evaluation.duration_s.toFixed(2)}s</span>
-              </span>
-            )}
-            {rollout && showRollout && (
-              <span className="field-legend-item">
-                <span className="legend-line legend-line-solid" aria-hidden="true" />
-                <span>
-                  Predicted {rollout.duration_s.toFixed(2)}s
-                  {!rollout.finished
-                    ? ' · Incomplete'
-                    : rollout.any_fallback
-                      ? ' · Fallback'
-                      : ''}
+        <div className="field-hud">
+          {(rollout || evaluation?.wall_clearance) && (
+            <div className="field-legend" data-testid="field-rollout-legend">
+              {evaluation && (
+                <span className="field-legend-item">
+                  <span
+                    className="legend-line legend-line-dashed"
+                    aria-hidden="true"
+                  />
+                  <span>Planned {evaluation.duration_s.toFixed(2)}s</span>
                 </span>
-              </span>
-            )}
-            {(() => {
-              const wc =
-                (showRollout ? rollout?.wall_clearance : undefined) ??
-                evaluation?.wall_clearance;
-              if (!wc) return null;
-              const tone = wc.collided
-                ? 'error'
-                : wc.below_margin
-                  ? 'warn'
-                  : 'ok';
-              return (
-                <span
-                  className="field-legend-item field-legend-clearance"
-                  data-tone={tone}
-                  data-testid="field-legend-clearance"
-                >
+              )}
+              {rollout && showRollout && (
+                <span className="field-legend-item">
+                  <span
+                    className="legend-line legend-line-solid"
+                    aria-hidden="true"
+                  />
                   <span>
-                    {wc.collided ? 'Hits by' : 'Tightest'}{' '}
-                    {Math.abs(wc.min_clearance_m * CM_PER_M).toFixed(1)} cm
+                    Predicted {rollout.duration_s.toFixed(2)}s
+                    {!rollout.finished
+                      ? ' (does not finish)'
+                      : rollout.any_fallback
+                        ? ' (fallback)'
+                        : ''}
                   </span>
                 </span>
-              );
-            })()}
-          </div>
-        )}
-        <div className="field-hud" aria-hidden="true">
-          <span>
-            {alliance === 'blue'
-              ? 'Blue path · origin at centre'
-              : `Red ${flip === 'mirror' ? 'mirror' : 'rotate 180°'} (stored Blue)`}
-          </span>
-          <span>
-            {cursorField
-              ? `${cursorField.x_m.toFixed(2)} m, ${cursorField.y_m.toFixed(2)} m`
-              : `${(evaluation?.total_length_m ?? 0).toFixed(2)} m · ${robotFootprint.length_m.toFixed(2)}×${robotFootprint.width_m.toFixed(2)} m`}
-          </span>
-          <span
-            className={isEvalStale ? 'field-hud-stale' : undefined}
-            data-testid="field-hud-solver"
-          >
-            {isEvalStale
-              ? 'Stale (backend offline)'
-              : evaluation?.solver_source === 'cpp'
-                ? 'C++ solver'
-                : 'Awaiting solver'}
-          </span>
+              )}
+              {clearance && (clearance.collided || clearance.below_margin) && (
+                <span
+                  className="field-legend-item field-legend-clearance"
+                  data-tone={
+                    clearance.collided ? 'error' : 'warn'
+                  }
+                  data-testid="field-legend-clearance"
+                >
+                  {clearance.collided ? 'Hits by' : 'Only'}{' '}
+                  {Math.abs(clearance.min_clearance_m * CM_PER_M).toFixed(1)} cm
+                </span>
+              )}
+            </div>
+          )}
+          {alliance === 'red' && (
+            <span>
+              Red, {flip === 'mirror' ? 'mirrored' : 'rotated 180°'} from the
+              saved Blue path
+            </span>
+          )}
+          {cursorField && (
+            <span aria-hidden="true">
+              {cursorField.x_m.toFixed(2)}, {cursorField.y_m.toFixed(2)} m
+            </span>
+          )}
+          {(isEvalStale || evaluation?.solver_source !== 'cpp') && (
+            <span
+              className={isEvalStale ? 'field-hud-stale' : undefined}
+              data-testid="field-hud-solver"
+            >
+              {isEvalStale ? 'Stale (backend offline)' : 'Awaiting solver'}
+            </span>
+          )}
         </div>
       </div>
     </>

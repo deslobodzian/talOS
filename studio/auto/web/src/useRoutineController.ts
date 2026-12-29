@@ -166,10 +166,14 @@ export function useRoutineController(params: UseRoutineControllerParams) {
     (loaded: ProjectResponse, preserveRoutineName?: string) => {
       setRoutines(loaded.routines);
       setSavedRoutineHashes(hashMapFor(loaded.routines));
-      const preservedIdx = preserveRoutineName
-        ? loaded.routines.findIndex(r => r.name === preserveRoutineName)
-        : -1;
-      setActiveRoutineIndex(preservedIdx >= 0 ? preservedIdx : 0);
+      const indexOf = (name?: string) =>
+        name ? loaded.routines.findIndex(r => r.name === name) : -1;
+      const preservedIdx = indexOf(preserveRoutineName);
+      setActiveRoutineIndex(
+        preservedIdx >= 0
+          ? preservedIdx
+          : Math.max(0, indexOf(loaded.default_routine)),
+      );
     },
     [],
   );

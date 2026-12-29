@@ -36,14 +36,17 @@ import {
   StepInspector,
 } from '../web/src/components/StepInspector';
 import {TomlTab} from '../web/src/components/TomlTab';
+import {WarningsPanel} from '../web/src/components/WarningsPanel';
 import {
   computeFiniteVMax,
   TractionStrip,
 } from '../web/src/components/TractionStrip';
 import {
   extractMotionPathName,
+  firstPathIndexOf,
   formatHumanStep,
   getVerbMetadata,
+  isUntimedStep,
 } from '../web/src/step_labels';
 import {
   evaluateStampEligibility,
@@ -944,7 +947,6 @@ test('PathSettingsInspector edits Robot Length and Width independently and reset
         dynamicsOverride={{}}
         baseRobotFootprint={baseFootprint}
         footprintOverride={fpOverride}
-        autonomousPeriodS={project.autonomous_period_s}
         isViewerMode={false}
         onMutateSpec={noop}
         onDynamicsOverrideChange={noop}
@@ -1179,7 +1181,6 @@ test('PathSettingsInspector #path-name-input supports clearing while focused and
         evaluation={createMockPathEvaluation(spec)}
         baseDynamics={project.dynamics}
         dynamicsOverride={dyn}
-        autonomousPeriodS={project.autonomous_period_s}
         isViewerMode={false}
         onMutateSpec={updater => setSpec(prev => updater(prev))}
         onDynamicsOverrideChange={next => setDyn(next as Record<string, number>)}
@@ -1405,4 +1406,87 @@ test('RightInspector falls back on dangling selection, StepInspector flags unkno
   } finally {
     mounted.unmount();
   }
+});
+
+// REQ-DEV-14
+test('the project opens on the path its default routine drives first', () => {
+  const base = createMockProject();
+  const second = structuredClone(base.paths[0]);
+  second.spec.name = 'second_path';
+  const project = {
+    ...base,
+    default_routine: 'uses_second',
+    paths: [base.paths[0], second],
+    routines: [
+      {...base.routines[0], name: 'none', steps: []},
+      {...base.routines[0], name: 'uses_second', steps: ['mpcc second_path']},
+    ],
+  };
+  assert.equal(firstPathIndexOf(project.routines[1].steps, project.paths), 1);
+  assert.equal(firstPathIndexOf([], project.paths), -1);
+
+  const mockClient = new MockAutoClient(project);
+  let api: ReturnType<typeof usePathController> | null = null;
+  const Harness: React.FC = () => {
+    const mountedRef = React.useRef(true);
+    api = usePathController({
+      activeClient: mockClient,
+      isDemo: false,
+      mountedRef,
+      dialogs: {openConfirm: noop, openPrompt: noop},
+      onSelect: noop,
+      onResetScrub: noop,
+      onBackendError: noop,
+      onConfigShaUpdate: noop,
+      onSaveError: noop,
+    });
+    return null;
+  };
+  const mounted = mountTest(() => <Harness />);
+  try {
+    act(() => {
+      api!.initFromProject(project);
+    });
+    assert.equal(api!.activeSpec?.name, 'second_path');
+  } finally {
+    mounted.unmount();
+  }
+});
+
+// REQ-DEV-14
+test('a step of unknown length is told apart from an estimated one', () => {
+  assert.equal(isUntimedStep({duration_s: 0, estimated: true}), true);
+  assert.equal(isUntimedStep({duration_s: 2, estimated: true}), false);
+  assert.equal(isUntimedStep({duration_s: 0, estimated: false}), false);
+});
+
+// REQ-DEV-14
+test('notices leave out normal slowing but keep real faults', () => {
+  const project = createMockProject();
+  const evaluation = createMockPathEvaluation(project.paths[0].spec);
+  const withWarnings = (kinds: string[]) => ({
+    ...evaluation,
+    warnings: kinds.map(kind => ({
+      ...evaluation.warnings[0],
+      kind,
+      message: `message for ${kind}`,
+    })),
+  });
+  const render = (kinds: string[]) =>
+    mountTest(() => (
+      <WarningsPanel
+        evaluation={withWarnings(kinds) as typeof evaluation}
+        routineEval={null}
+        loadWarnings={[]}
+        onScrubToS={noop}
+        onSelectStep={noop}
+      />
+    ));
+  const quiet = render(['speed_clamped']);
+  assert.equal(quiet.container.textContent, '');
+  quiet.unmount();
+  const loud = render(['speed_clamped', 'obstacle_clearance']);
+  assert.match(loud.container.textContent ?? '', /message for obstacle_clearance/);
+  assert.doesNotMatch(loud.container.textContent ?? '', /speed_clamped/);
+  loud.unmount();
 });

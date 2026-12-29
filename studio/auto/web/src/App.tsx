@@ -1,4 +1,4 @@
-// Root application shell for the talOS Autonomous & Spatial Path Builder.
+// Root application shell for the talOS Auto Builder.
 //
 // Coordinates:
 //   - Project load, disk reload, conflict resolution, and reconnect watchdog
@@ -21,6 +21,7 @@ import {AutoWorkspace} from './components/AutoWorkspace';
 import {OfflineBackendNotice} from './components/ConflictBanner';
 import {HeaderBar} from './components/HeaderBar';
 import {transformPoseForAlliance} from './field_math';
+import {isUntimedStep} from './step_labels';
 import {
   evaluateStampEligibility,
   PitTelemetryClient,
@@ -415,6 +416,11 @@ export const App: React.FC<AppProps> = ({
     [routineEval],
   );
 
+  const hasUntimedActions = useMemo(
+    () => Boolean(routineEval?.step_timings.some(isUntimedStep)),
+    [routineEval],
+  );
+
   const commitStampedWaypoint = useCallback(
     (bluePose: Pose2D, poseStdM: number, source: string) => {
       if (
@@ -506,6 +512,7 @@ export const App: React.FC<AppProps> = ({
         cycleDurationS={evaluation ? evaluation.duration_s : null}
         routineDurationS={routineEval ? routineEval.total_duration_s : null}
         routineEstimated={routineEstimated}
+        hasUntimedActions={hasUntimedActions}
         autonomousPeriodS={project?.autonomous_period_s}
         telemetry={telemetry}
         robotManifest={lifecycle.manifestResult}

@@ -177,6 +177,28 @@ export function extractMotionPathName(rawStep: string): string | null {
   return null;
 }
 
+// A step the evaluator could put no time on: an action that runs until it is
+// done and declares no timeout.
+export function isUntimedStep(timing: {
+  duration_s: number;
+  estimated: boolean;
+}): boolean {
+  return timing.estimated && timing.duration_s <= 0;
+}
+
+// The path a routine drives first, or -1 when it drives none of `paths`.
+export function firstPathIndexOf(
+  steps: readonly string[],
+  paths: ReadonlyArray<{spec: {name: string}}>,
+): number {
+  for (const step of steps) {
+    const name = extractMotionPathName(step);
+    const idx = name ? paths.findIndex(p => p.spec.name === name) : -1;
+    if (idx >= 0) return idx;
+  }
+  return -1;
+}
+
 export function formatHumanStep(rawStep: string): HumanStepSummary {
   const trimmed = rawStep.trim();
   const parsed = parseRoutineStep(trimmed);

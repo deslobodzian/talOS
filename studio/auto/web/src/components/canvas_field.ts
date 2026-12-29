@@ -73,7 +73,7 @@ export interface CanvasPalette {
   gateHeading: string;
   zoneFill: string;
   zoneHandle: string;
-  fontMono: string;
+  fontLabel: string;
 }
 
 export function readCanvasPalette(): CanvasPalette {
@@ -133,7 +133,7 @@ export function readCanvasPalette(): CanvasPalette {
     gateHeading: g('--canvas-gate-heading', '#0f6e3d'),
     zoneFill: g('--canvas-zone-fill', 'rgba(196, 116, 0, 0.12)'),
     zoneHandle: g('--canvas-zone-handle', '#8a4b00'),
-    fontMono: g('--font-mono'),
+    fontLabel: g('--font-sans'),
   };
 }
 
@@ -143,7 +143,9 @@ const LABEL_PAD_Y_PX = 2;
 const LABEL_TEXT_HEIGHT_PX = 11;
 const LABEL_RADIUS_PX = 3;
 const LABEL_OVERLAP_PAD_PX = 2;
-const LABEL_CANDIDATE_OFFSETS_PX = [0, -24, 18, -38, 34, -52, 50] as const;
+const LABEL_CANDIDATE_OFFSETS_PX = [
+  0, -24, 18, -38, 34, -52, 50, -66, 64, -80, 78,
+] as const;
 const FIELD_IMAGE_ALPHA_DARK = 0.78;
 const FIELD_IMAGE_ALPHA_LIGHT = 0.9;
 const GRID_OVERLAY_ALPHA = 0.38;
@@ -191,6 +193,30 @@ function boxesOverlap(a: LabelBox, b: LabelBox): boolean {
   );
 }
 
+// Space a label keeps clear of on each side of a point on the path.
+const PATH_CLEAR_RADIUS_PX = 7;
+
+// Boxes along a path, for `drawLabel` to keep its text off the line being
+// edited. The moving robot preview is left out: labels would jump as it plays.
+export function reservePathSpace(
+  points: ReadonlyArray<{x: number; y: number}>,
+  placed: LabelBox[],
+): void {
+  let last: {x: number; y: number} | null = null;
+  for (const p of points) {
+    if (last && Math.hypot(p.x - last.x, p.y - last.y) < PATH_CLEAR_RADIUS_PX) {
+      continue;
+    }
+    last = p;
+    placed.push({
+      x: p.x - PATH_CLEAR_RADIUS_PX,
+      y: p.y - PATH_CLEAR_RADIUS_PX,
+      w: PATH_CLEAR_RADIUS_PX * 2,
+      h: PATH_CLEAR_RADIUS_PX * 2,
+    });
+  }
+}
+
 export function drawLabel(
   ctx: CanvasRenderingContext2D,
   pal: CanvasPalette,
@@ -202,7 +228,7 @@ export function drawLabel(
   placed?: LabelBox[],
 ): void {
   ctx.save();
-  ctx.font = `11px ${pal.fontMono}`;
+  ctx.font = `11px ${pal.fontLabel}`;
   ctx.textAlign = align;
   const textW = ctx.measureText(text).width;
   const rx =
@@ -260,8 +286,6 @@ export function drawFieldBackground(params: {
   pal: CanvasPalette;
   field: FieldDimensions;
   gridSnapM: GridSnapM;
-  alliance: Alliance;
-  flip: AllianceFlip;
   fieldImage: HTMLImageElement | null;
   fieldImageMarginM: number;
   fieldImageIsCustom?: boolean;
@@ -276,8 +300,6 @@ export function drawFieldBackground(params: {
     pal,
     field,
     gridSnapM,
-    alliance,
-    flip,
     fieldImage,
     fieldImageMarginM,
     fieldImageIsCustom = false,
@@ -423,24 +445,12 @@ export function drawFieldBackground(params: {
   drawLabel(
     ctx,
     pal,
-    alliance === 'blue'
-      ? 'BLUE PATH · BLUE WALL +X'
-      : `RED PATH (${flip === 'mirror' ? 'mirror' : 'rotate 180°'}) · BLUE WALL +X`,
-    topLeft.x,
-    topLeft.y - AXIS_LABEL_OFFSET_PX,
-    pal.axisLabel,
-    'left',
-  );
-  drawLabel(
-    ctx,
-    pal,
-    `${field.length_m.toFixed(1)} m × ${field.width_m.toFixed(1)} m`,
+    'Blue wall, +X',
     topLeft.x + fieldW,
     topLeft.y - AXIS_LABEL_OFFSET_PX,
     pal.axisLabel,
     'right',
   );
-
   return {topLeftX: topLeft.x, topLeftY: topLeft.y, fieldW, fieldH};
 }
 

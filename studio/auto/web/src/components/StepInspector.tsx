@@ -18,7 +18,7 @@ import {
   type LeafRoutineVerb,
   type RoutineVerb,
 } from '../routine_grammar';
-import {getVerbMetadata} from '../step_labels';
+import {getVerbMetadata, isUntimedStep} from '../step_labels';
 import type {
   ActionSummary,
   NamedPose,
@@ -518,9 +518,9 @@ export const StepInspector: React.FC<StepInspectorProps> = ({
 
       {timing && (
         <div className="notice-box mono">
-          Runs {timing.t_start_s.toFixed(2)}–{timing.t_end_s.toFixed(2)} s ·{' '}
-          {timing.duration_s.toFixed(2)} s
-          {timing.estimated ? ' (est.)' : ''}
+          {isUntimedStep(timing)
+            ? `Starts at ${timing.t_start_s.toFixed(2)} s and runs until it is done`
+            : `Runs ${timing.t_start_s.toFixed(2)}–${timing.t_end_s.toFixed(2)} s · ${timing.duration_s.toFixed(2)} s${timing.estimated ? ' (est.)' : ''}`}
         </div>
       )}
 

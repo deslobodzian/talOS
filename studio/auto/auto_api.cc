@@ -242,6 +242,7 @@ Response AutoApi::GetProject() {
           {"autonomous_toml_text", state_->autonomous_toml_text},
           {"autonomous_toml_sha256", state_->autonomous_toml_sha256},
           {"autonomous_period_s", state_->autonomous_period_s},
+          {"default_routine", state_->default_routine},
       });
 }
 

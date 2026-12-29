@@ -358,14 +358,14 @@ export function drawVariableCorridorAndZones(params: {
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = isSel ? pal.waypoint : pal.zoneHandle;
-      ctx.font = `bold 8px ${pal.fontMono}`;
+      ctx.font = `bold 8px ${pal.fontLabel}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(tag, c.x, c.y + 0.5);
       ctx.restore();
     }
 
-    if (midSp) {
+    if (midSp && isSel) {
       const mc = fieldToCanvas(midSp.x_m, midSp.y_m, proj);
       const speedText =
         z.max_speed_mps !== undefined ? ` ${z.max_speed_mps.toFixed(1)}m/s` : '';
@@ -606,10 +606,10 @@ export function drawWorstWallClearanceMarker(params: {
   const cm = (Math.abs(wallClearance.min_clearance_m) * CM_PER_M).toFixed(1);
   const tag = wallClearance.collided
     ? `Hits by ${cm} cm`
-    : isClear
-      ? `Tightest ${cm} cm`
-      : `Only ${cm} cm`;
-  drawLabel(ctx, pal, tag, cc.x, top - 6, stroke, 'center', placedLabels);
+    : `Only ${cm} cm`;
+  if (!isClear) {
+    drawLabel(ctx, pal, tag, cc.x, top - 6, stroke, 'center', placedLabels);
+  }
 }
 
 // Draws field-anchored `SpatialGate` lanes: asymmetric left/right wall strokes,
@@ -755,7 +755,7 @@ export function drawSpatialGates(params: {
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = isSel ? pal.waypoint : wallColor;
-      ctx.font = `bold 8px ${pal.fontMono}`;
+      ctx.font = `bold 8px ${pal.fontLabel}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(glyph, pt.x, pt.y + 0.5);

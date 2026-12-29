@@ -255,6 +255,7 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
   state.auto_drive_limits.reset();
   state.auto_max_angular_radps = std::nullopt;
   state.autonomous_period_s = kDefaultAutonomousPeriodS;
+  state.default_routine.clear();
   if (const auto& ch = cfg.simulation.chassis) {
     if (ch->mass_kg > 0.0) state.dynamics.mass_kg = ch->mass_kg;
     if (ch->moment_of_inertia_kg_m2 && *ch->moment_of_inertia_kg_m2 > 0.0) {
@@ -439,6 +440,9 @@ void PopulateDynamicsFromConfig(const talos::config::RobotConfig& cfg,
     if (const auto w = (*auto_tbl)["max_angular_radps"].value<double>();
         w && std::isfinite(*w) && *w > 0.0) {
       state.auto_max_angular_radps = w;
+    }
+    if (const auto name = (*auto_tbl)["default_routine"].value<std::string>()) {
+      state.default_routine = *name;
     }
     if (const auto period_node = (*auto_tbl)["autonomous_period_us"]) {
       std::optional<double> period_us;

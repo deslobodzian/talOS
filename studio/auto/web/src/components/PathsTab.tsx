@@ -14,11 +14,8 @@ import type {
 } from '../types';
 import {
   IconChevronDown,
-  IconCopy,
   IconDownload,
-  IconEdit,
   IconPlus,
-  IconTrash,
   IconUpload,
 } from './Icons';
 
@@ -183,7 +180,6 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             }
             data-testid="duplicate-path-button"
           >
-            <IconCopy size={13} />
             <span>Duplicate</span>
           </button>
           <button
@@ -194,7 +190,6 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             title={renameTitle}
             data-testid="rename-path-button"
           >
-            <IconEdit size={13} />
             <span>Rename</span>
           </button>
           <button
@@ -206,7 +201,6 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             title={deleteTitle}
             data-testid="delete-path-button"
           >
-            <IconTrash size={13} />
             <span>Delete</span>
           </button>
         </div>
@@ -295,9 +289,15 @@ export const PathsTab: React.FC<PathsTabProps> = ({
         )}
       </section>
 
-      <section className="rail-section">
-        <div className="section-head">
+      <details className="rail-fold">
+        <summary>
           <h2 className="section-title">Speed zones</h2>
+          <span className="item-meta">{zones.length}</span>
+          <span className="dyn-chevron" aria-hidden="true">
+            <IconChevronDown size={14} />
+          </span>
+        </summary>
+        <div className="section-head">
           <button
             type="button"
             className="btn btn-compact"
@@ -335,11 +335,17 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             ))}
           </ul>
         )}
-      </section>
+      </details>
 
-      <section className="rail-section">
-        <div className="section-head">
+      <details className="rail-fold">
+        <summary>
           <h2 className="section-title">Gates</h2>
+          <span className="item-meta">{gates.length}</span>
+          <span className="dyn-chevron" aria-hidden="true">
+            <IconChevronDown size={14} />
+          </span>
+        </summary>
+        <div className="section-head">
           {onAddGate && (
             <button
               type="button"
@@ -384,13 +390,16 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             })}
           </ul>
         )}
-      </section>
+      </details>
 
-      <section className="rail-section">
-        <div className="section-head">
+      <details className="rail-fold">
+        <summary>
           <h2 className="section-title">Named poses</h2>
           <span className="item-meta">{poses.length}</span>
-        </div>
+          <span className="dyn-chevron" aria-hidden="true">
+            <IconChevronDown size={14} />
+          </span>
+        </summary>
         {poses.length === 0 ? (
           <p className="inspector-empty">No named poses in autonomous.toml.</p>
         ) : (
@@ -419,7 +428,7 @@ export const PathsTab: React.FC<PathsTabProps> = ({
             ))}
           </ul>
         )}
-      </section>
+      </details>
     </>
   );
 };

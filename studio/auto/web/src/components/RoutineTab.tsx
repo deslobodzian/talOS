@@ -4,7 +4,7 @@
 //   - Scannable plain-English step cards with semantic verb pills & durations
 //   - Plain-English step builder keeping canonical `autonomous.toml` verb tokens
 
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {DEG_TO_RAD, RAD_TO_DEG, wrapAngleRad} from '../field_math';
 import {
   isCompoundVerb,
@@ -13,7 +13,11 @@ import {
   type LeafRoutineVerb,
   type RoutineVerb,
 } from '../routine_grammar';
-import {formatHumanStep, getVerbMetadata} from '../step_labels';
+import {
+  formatHumanStep,
+  getVerbMetadata,
+  isUntimedStep,
+} from '../step_labels';
 import type {
   ActionSummary,
   NamedPose,
@@ -24,6 +28,7 @@ import type {
   RoutineValidateResponse,
   Selection,
 } from '../types';
+import {useDetailsDismiss} from '../useDetailsDismiss';
 import {NumberField, TextField} from './FormFields';
 import {
   BranchDraftRow,
@@ -118,6 +123,8 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
   onAddStep,
   onRequestDeleteStep,
 }) => {
+  const routineMenuRef = useRef<HTMLDetailsElement | null>(null);
+  useDetailsDismiss(routineMenuRef);
   const [newVerb, setNewVerb] = useState<RoutineVerb>('mpcc');
   const [newTarget, setNewTarget] = useState('');
   const [newExtra, setNewExtra] = useState('');
@@ -252,81 +259,96 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
             </span>
           )}
         </div>
-        <select
-          id="routine-select"
-          className="select mono"
-          value={activeRoutineIndex}
-          onChange={e => onSelectRoutine(Number(e.target.value))}
-          data-testid="routine-select"
-        >
-          {routines.map((r, i) => (
-            <option key={r.name} value={i}>
-              {r.name}
-            </option>
-          ))}
-        </select>
-
-        <div className="routine-action-grid">
-          <button
-            type="button"
-            className="btn btn-icon"
-            disabled={isViewerMode}
-            onClick={onCreateRoutine}
-            aria-label="New routine"
-            title={
-              isViewerMode
-                ? 'Viewer mode is read-only on narrow screens.'
-                : 'Create new routine'
-            }
-            data-testid="new-routine-button"
+        <div className="routine-pick-row">
+          <select
+            id="routine-select"
+            className="select mono"
+            value={activeRoutineIndex}
+            onChange={e => onSelectRoutine(Number(e.target.value))}
+            data-testid="routine-select"
           >
-            <IconPlus size={15} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-icon"
-            disabled={isViewerMode}
-            onClick={onDuplicateRoutine}
-            aria-label="Duplicate active routine"
-            title={
-              isViewerMode
-                ? 'Viewer mode is read-only on narrow screens.'
-                : 'Duplicate active routine'
-            }
-          >
-            <IconCopy size={15} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-icon"
-            disabled={isViewerMode}
-            onClick={onRenameRoutine}
-            aria-label="Rename active routine"
-            title={
-              isViewerMode
-                ? 'Viewer mode is read-only on narrow screens.'
-                : 'Rename active routine'
-            }
-          >
-            <IconEdit size={15} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-icon btn-danger"
-            disabled={isViewerMode || routines.length <= 1}
-            onClick={onDeleteRoutine}
-            aria-label="Delete active routine"
-            title={
-              isViewerMode
-                ? 'Viewer mode is read-only on narrow screens.'
-                : routines.length <= 1
-                  ? 'At least one routine must remain'
-                  : 'Delete active routine'
-            }
-            data-testid="delete-routine-button"
-          >
-            <IconTrash size={15} />
-          </button>
+            {routines.map((r, i) => (
+              <option key={r.name} value={i}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+          <details ref={routineMenuRef} className="toolbar-popover">
+            <summary
+              className="btn btn-icon toolbar-popover-trigger"
+              aria-label="Routine actions"
+              title="New, duplicate, rename, or delete"
+              data-testid="routine-menu"
+            >
+              <span aria-hidden="true">⋯</span>
+            </summary>
+            <div className="toolbar-popover-panel toolbar-tools-panel">
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={isViewerMode}
+                onClick={onCreateRoutine}
+                aria-label="New routine"
+                title={
+                  isViewerMode
+                    ? 'Viewer mode is read-only on narrow screens.'
+                    : 'Create new routine'
+                }
+                data-testid="new-routine-button"
+              >
+                <IconPlus size={15} />
+                <span>New</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={isViewerMode}
+                onClick={onDuplicateRoutine}
+                aria-label="Duplicate active routine"
+                title={
+                  isViewerMode
+                    ? 'Viewer mode is read-only on narrow screens.'
+                    : 'Duplicate active routine'
+                }
+              >
+                <IconCopy size={15} />
+                <span>Duplicate</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact"
+                disabled={isViewerMode}
+                onClick={onRenameRoutine}
+                aria-label="Rename active routine"
+                title={
+                  isViewerMode
+                    ? 'Viewer mode is read-only on narrow screens.'
+                    : 'Rename active routine'
+                }
+              >
+                <IconEdit size={15} />
+                <span>Rename</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-compact btn-danger"
+                disabled={isViewerMode || routines.length <= 1}
+                onClick={onDeleteRoutine}
+                aria-label="Delete active routine"
+                title={
+                  isViewerMode
+                    ? 'Viewer mode is read-only on narrow screens.'
+                    : routines.length <= 1
+                      ? 'At least one routine must remain'
+                      : 'Delete active routine'
+                }
+                data-testid="delete-routine-button"
+              >
+                <IconTrash size={15} />
+                <span>Delete</span>
+              </button>
+            </div>
+          </details>
         </div>
 
         {!isDemo && (isRoutineDirty || hasValidationErrors) && (
@@ -502,9 +524,19 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
                   </span>
                   <span className="step-summary">{human.summary}</span>
                   {timing && (
-                    <span className="item-meta step-dur">
-                      {timing.duration_s.toFixed(2)}s
-                      {timing.estimated ? ' est.' : ''}
+                    <span
+                      className="item-meta step-dur"
+                      title={
+                        isUntimedStep(timing)
+                          ? 'Runs until it is done; only known on the robot'
+                          : timing.estimated
+                            ? 'Estimated'
+                            : undefined
+                      }
+                    >
+                      {isUntimedStep(timing)
+                        ? '—'
+                        : `${timing.duration_s.toFixed(2)} s`}
                     </span>
                   )}
                 </button>
@@ -557,136 +589,141 @@ export const RoutineTab: React.FC<RoutineTabProps> = ({
         </ol>
       )}
 
-      <form className="field-group add-step-form" onSubmit={handleAddStepSubmit}>
-        <h2 className="section-title">Add step</h2>
-        <div className="field-group">
-          <label className="field-label" htmlFor="new-step-verb">
-            <span>Step type</span>
-          </label>
-          <select
-            id="new-step-verb"
-            className="select"
-            value={newVerb}
-            disabled={isViewerMode}
-            aria-describedby="new-step-verb-hint"
-            onChange={e => {
-              setNewVerb(e.target.value as RoutineVerb);
-              setNewTarget('');
-              setNewExtra('');
-            }}
-            data-testid="new-step-verb"
-          >
-            {ROUTINE_VERBS.map(v => (
-              <option key={v} value={v}>
-                {getVerbMetadata(v).title}
-              </option>
-            ))}
-          </select>
-          <p id="new-step-verb-hint" className="field-hint">
-            {newVerbMeta.hint}
-          </p>
-        </div>
-
-        {isCompoundVerb(newVerb) ? (
-          <div className="compound-draft">
-            {branches.map((br, bi) => (
-              <BranchDraftRow
-                key={bi}
-                index={bi}
-                verb={br.verb}
-                target={br.target}
-                extra={br.extra}
-                placeholder={defaultTargetForLeaf(br.verb)}
-                listId={datalistForVerb(br.verb)}
-                canRemove={branches.length > 2}
-                disabled={isViewerMode}
-                idPrefix="new-branch"
-                ariaPrefix="Branch"
-                onVerbChange={verb => {
-                  const next = branches.slice();
-                  next[bi] = {verb, target: '', extra: ''};
-                  setBranches(next);
-                }}
-                onTargetChange={target => {
-                  const next = branches.slice();
-                  next[bi] = {...next[bi], target};
-                  setBranches(next);
-                }}
-                onExtraChange={extra => {
-                  const next = branches.slice();
-                  next[bi] = {...next[bi], extra};
-                  setBranches(next);
-                }}
-                onRemove={() =>
-                  setBranches(prev => prev.filter((_, idx) => idx !== bi))
-                }
-              />
-            ))}
-            {branches.length < MAX_COMPOUND_BRANCHES && (
-              <button
-                type="button"
-                className="btn btn-compact"
-                disabled={isViewerMode}
-                onClick={() =>
-                  setBranches(prev => [...prev, {verb: 'do', target: '', extra: ''}])
-                }
-              >
-                <IconPlus size={14} />
-                <span>Add branch</span>
-              </button>
-            )}
-          </div>
-        ) : (
-          <>
-            <TextField
-              id="new-step-arg"
-              label={newVerbMeta.targetLabel}
-              unit={newVerb === 'wait' ? 's' : undefined}
-              list={datalistForVerb(newVerb)}
-              placeholder={defaultTargetForLeaf(newVerb)}
-              value={newTarget}
-              disabled={isViewerMode}
-              onChange={setNewTarget}
-              testId="new-step-arg"
-            />
-            {newVerb === 'do' && (
-              <NumberField
-                id="new-step-timeout"
-                label="Max timeout (optional)"
-                unit="s"
-                step="0.1"
-                min="0.01"
-                placeholder="Action default"
-                value={newExtra}
-                disabled={isViewerMode}
-                onRawChange={setNewExtra}
-              />
-            )}
-            {newVerb === 'follow' && (
-              <NumberField
-                id="new-step-split"
-                label="Split index (optional)"
-                step="1"
-                min="0"
-                placeholder="Whole trajectory"
-                value={newExtra}
-                disabled={isViewerMode}
-                onRawChange={setNewExtra}
-              />
-            )}
-          </>
-        )}
-
-        <button
-          type="submit"
-          className="btn"
-          disabled={isViewerMode}
-          data-testid="append-step-button"
-        >
-          <IconPlus size={15} />
+      <details className="add-step" data-testid="add-step-disclosure">
+        <summary className="btn btn-compact">
+          <IconPlus size={14} />
           <span>Add step</span>
-        </button>
-      </form>
+        </summary>
+        <form className="field-group add-step-form" onSubmit={handleAddStepSubmit}>
+          <div className="field-group">
+            <label className="field-label" htmlFor="new-step-verb">
+              <span>Step type</span>
+            </label>
+            <select
+              id="new-step-verb"
+              className="select"
+              value={newVerb}
+              disabled={isViewerMode}
+              aria-describedby="new-step-verb-hint"
+              onChange={e => {
+                setNewVerb(e.target.value as RoutineVerb);
+                setNewTarget('');
+                setNewExtra('');
+              }}
+              data-testid="new-step-verb"
+            >
+              {ROUTINE_VERBS.map(v => (
+                <option key={v} value={v}>
+                  {getVerbMetadata(v).title}
+                </option>
+              ))}
+            </select>
+            <p id="new-step-verb-hint" className="field-hint">
+              {newVerbMeta.hint}
+            </p>
+          </div>
+
+          {isCompoundVerb(newVerb) ? (
+            <div className="compound-draft">
+              {branches.map((br, bi) => (
+                <BranchDraftRow
+                  key={bi}
+                  index={bi}
+                  verb={br.verb}
+                  target={br.target}
+                  extra={br.extra}
+                  placeholder={defaultTargetForLeaf(br.verb)}
+                  listId={datalistForVerb(br.verb)}
+                  canRemove={branches.length > 2}
+                  disabled={isViewerMode}
+                  idPrefix="new-branch"
+                  ariaPrefix="Branch"
+                  onVerbChange={verb => {
+                    const next = branches.slice();
+                    next[bi] = {verb, target: '', extra: ''};
+                    setBranches(next);
+                  }}
+                  onTargetChange={target => {
+                    const next = branches.slice();
+                    next[bi] = {...next[bi], target};
+                    setBranches(next);
+                  }}
+                  onExtraChange={extra => {
+                    const next = branches.slice();
+                    next[bi] = {...next[bi], extra};
+                    setBranches(next);
+                  }}
+                  onRemove={() =>
+                    setBranches(prev => prev.filter((_, idx) => idx !== bi))
+                  }
+                />
+              ))}
+              {branches.length < MAX_COMPOUND_BRANCHES && (
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  disabled={isViewerMode}
+                  onClick={() =>
+                    setBranches(prev => [...prev, {verb: 'do', target: '', extra: ''}])
+                  }
+                >
+                  <IconPlus size={14} />
+                  <span>Add branch</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              <TextField
+                id="new-step-arg"
+                label={newVerbMeta.targetLabel}
+                unit={newVerb === 'wait' ? 's' : undefined}
+                list={datalistForVerb(newVerb)}
+                placeholder={defaultTargetForLeaf(newVerb)}
+                value={newTarget}
+                disabled={isViewerMode}
+                onChange={setNewTarget}
+                testId="new-step-arg"
+              />
+              {newVerb === 'do' && (
+                <NumberField
+                  id="new-step-timeout"
+                  label="Max timeout (optional)"
+                  unit="s"
+                  step="0.1"
+                  min="0.01"
+                  placeholder="Action default"
+                  value={newExtra}
+                  disabled={isViewerMode}
+                  onRawChange={setNewExtra}
+                />
+              )}
+              {newVerb === 'follow' && (
+                <NumberField
+                  id="new-step-split"
+                  label="Split index (optional)"
+                  step="1"
+                  min="0"
+                  placeholder="Whole trajectory"
+                  value={newExtra}
+                  disabled={isViewerMode}
+                  onRawChange={setNewExtra}
+                />
+              )}
+            </>
+          )}
+
+          <button
+            type="submit"
+            className="btn"
+            disabled={isViewerMode}
+            data-testid="append-step-button"
+          >
+            <IconPlus size={15} />
+            <span>Add step</span>
+          </button>
+        </form>
+      </details>
     </>
   );
 };

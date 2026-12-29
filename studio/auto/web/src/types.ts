@@ -231,6 +231,8 @@ export interface ProjectResponse {
   autonomous_toml_text: string;
   autonomous_toml_sha256: string;
   autonomous_period_s?: number;
+  // The routine the robot starts on; empty when autonomous.toml names none.
+  default_routine?: string;
 }
 
 export interface ReloadSuccessResponse extends ProjectResponse {

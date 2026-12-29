@@ -260,7 +260,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     const gripTrack = g('--strip-grip-track');
     const eventColor = g('--canvas-event');
     const scrubColor = g('--strip-scrub');
-    const fontMono = g('--font-mono');
+    const fontLabel = g('--font-sans');
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, STRIP_HEIGHT_PX);
@@ -278,7 +278,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     const axisY = AXIS_Y_PX;
 
     if (samples.length < 2 || totalLen <= 1e-6) {
-      ctx.font = `12px ${fontMono}`;
+      ctx.font = `12px ${fontLabel}`;
       ctx.fillStyle = textMuted;
       ctx.fillText('No evaluated samples', LEFT_GUTTER_PX, speedTop + 28);
       ctx.restore();
@@ -298,7 +298,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.lineTo(LEFT_GUTTER_PX + plotW, speedBottom);
     ctx.stroke();
 
-    ctx.font = `10px ${fontMono}`;
+    ctx.font = `10px ${fontLabel}`;
     ctx.fillStyle = textMuted;
     ctx.textAlign = 'right';
     ctx.fillText(`${vMax.toFixed(1)}`, LEFT_GUTTER_PX - 6, speedTop + 9);
@@ -400,7 +400,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       ctx.fillStyle = gripTrack;
       ctx.fillRect(LEFT_GUTTER_PX, ry, plotW, rowH);
 
-      ctx.font = `10px ${fontMono}`;
+      ctx.font = `10px ${fontLabel}`;
       ctx.fillStyle = textMuted;
       ctx.textAlign = 'right';
       ctx.fillText(WHEEL_LABELS[w], LEFT_GUTTER_PX - 6, ry + rowH - 1);
@@ -433,7 +433,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
     ctx.stroke();
 
     const tickStep = computeArcTickStepM(totalLen, plotW);
-    ctx.font = `10px ${fontMono}`;
+    ctx.font = `10px ${fontLabel}`;
     ctx.fillStyle = textMuted;
     ctx.textAlign = 'center';
     let lastTickX = -Infinity;
@@ -593,7 +593,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
       <div className="strip-header">
         <div className="strip-row strip-row-primary">
           <div className="strip-title-group">
-            <span className="section-title">Speed &amp; Grip</span>
+            <span className="section-title">Speed and grip</span>
             {isStale && (
               <span
                 className="status-tag strip-tag"
@@ -638,7 +638,7 @@ export const TractionStrip: React.FC<TractionStripProps> = ({
           <div className="strip-row strip-row-secondary">
             <div className="strip-secondary-metrics mono">
               <span
-                className="status-tag strip-tag"
+                className="strip-grip"
                 data-tone={gripTone}
                 title="Peak wheel grip at scrubbed point (FL/FR/RL/RR)"
               >

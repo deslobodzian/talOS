@@ -397,7 +397,7 @@ export const PitOverlayDialog: React.FC<PitOverlayDialogProps> = ({
     <ModalDialog
       open={open}
       titleId="pit-dialog-title"
-      title="Pit Telemetry Overlay & Robot Manifest"
+      title="Robot connection"
       lightDismiss
       testId="pit-overlay-dialog"
       onClose={onClose}

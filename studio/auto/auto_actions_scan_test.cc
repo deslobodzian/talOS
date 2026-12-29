@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
@@ -567,6 +568,37 @@ TEST(AutoActionManifestEndToEndTest,
   EXPECT_EQ(ok_save.status, 200) << ok_save.body;
   EXPECT_TRUE(json::parse(ok_save.body)["ok"].get<bool>());
 
+  fs::remove_all(root);
+}
+
+// The page opens on the routine the robot starts on. REQ-DEV-14
+TEST(AutoProjectTest, NamesTheDefaultRoutine) {
+  const fs::path root = CreateRobotWorkspace("default_routine");
+  const fs::path auto_toml = root / "main_processor" / "configuration" /
+                             "subsystems" / "autonomous.toml";
+  std::string without;
+  {
+    std::ifstream in(auto_toml, std::ios::binary);
+    without.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  ASSERT_EQ(without.find("default_routine"), std::string::npos);
+  AutoApi api(Options{.robot_dir = root});
+  EXPECT_EQ(json::parse(api.GetProject().body)["default_routine"], "");
+
+  const std::string header = "period_us = 20000\n";
+  std::string with = without;
+  const std::size_t pos = with.find(header);
+  ASSERT_NE(pos, std::string::npos);
+  with.insert(pos + header.size(), "default_routine = \"score_two\"\n");
+  const auto reload = [&api] {
+    return json::parse(api.HandleRequest("POST", "/api/reload", "", "{}").body);
+  };
+  WriteTextFile(auto_toml, with);
+  EXPECT_EQ(reload()["default_routine"], "score_two");
+
+  // A reload forgets one that is gone.
+  WriteTextFile(auto_toml, without);
+  EXPECT_EQ(reload()["default_routine"], "");
   fs::remove_all(root);
 }
 

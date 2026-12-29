@@ -3,10 +3,7 @@
 
 import React, {useEffect, useRef, useState} from 'react';
 import {resolveEffectiveRobotFootprint} from '../field_math';
-import {
-  resolveAutonomousPeriodS,
-  resolveHardwareMaxModuleSpeedMps,
-} from '../path_helpers';
+import {resolveHardwareMaxModuleSpeedMps} from '../path_helpers';
 import type {
   DynamicsOverride,
   DynamicsSummary,
@@ -33,7 +30,6 @@ export interface PathSettingsInspectorProps {
   dynamicsOverride: DynamicsOverride;
   baseRobotFootprint?: RobotFootprint;
   footprintOverride?: RobotFootprintOverride;
-  autonomousPeriodS?: number;
   isViewerMode: boolean;
   onMutateSpec: (
     updater: (prev: SpatialPathSpec) => SpatialPathSpec,
@@ -67,7 +63,6 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   dynamicsOverride,
   baseRobotFootprint,
   footprintOverride = {},
-  autonomousPeriodS,
   isViewerMode,
   onMutateSpec,
   onDynamicsOverrideChange,
@@ -135,21 +130,8 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
   const presetCeilingMps =
     autoCapMps !== null ? Math.min(effectiveCapMps, autoCapMps) : effectiveCapMps;
 
-  const budgetS = resolveAutonomousPeriodS(autonomousPeriodS);
-  const isOverBudget =
-    evaluation !== null && evaluation.duration_s > budgetS;
-  const isClamped =
-    reqVsActual !== undefined &&
-    (reqVsActual.clamped_samples > 0 || reqVsActual.max_wheel_grip > 0.85);
   const reqExceedsCap =
     spec.default_max_speed_mps > presetCeilingMps + CAP_EXCEEDED_EPS_MPS;
-  const summaryTone: 'neutral' | 'warn' | 'error' =
-    (reqVsActual && reqVsActual.max_wheel_grip > 1.0) || isOverBudget
-      ? 'error'
-      : isClamped || reqExceedsCap
-        ? 'warn'
-        : 'neutral';
-
   const effectiveMassKg = dynamicsOverride.mass_kg ?? baseDynamics.mass_kg;
   const effectiveMu =
     dynamicsOverride.traction_coefficient ?? baseDynamics.traction_coefficient;
@@ -184,12 +166,21 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
     onDynamicsOverrideChange(next);
   };
 
+  const speedCaps = (
+    <div
+      className="speed-cap-meta mono"
+      data-warn={reqExceedsCap || undefined}
+      title="Robot drivetrain hardware module speed ceiling derived from robot.toml"
+    >
+      <span>Robot cap: {robotCapMps.toFixed(2)} m/s</span>
+      {autoCapMps !== null && (
+        <span> · Auto cap: {autoCapMps.toFixed(2)} m/s</span>
+      )}
+    </div>
+  );
+
   return (
     <>
-      <p className="inspector-hint" data-testid="inspector-empty">
-        Select a waypoint, gate, zone, obstacle, event, or step to inspect it.
-      </p>
-
       <RolloutSummaryCard
         evaluation={evaluation}
         rollout={rollout}
@@ -198,91 +189,6 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
         rolloutSettings={rolloutSettings}
         onRolloutSettingsChange={onRolloutSettingsChange}
         onScrubToS={onScrubToS}
-      />
-
-      {reqVsActual && (
-        <div
-          className="req-actual-summary"
-          data-tone={summaryTone}
-          data-testid="requested-vs-actual-notice"
-        >
-          <div className="req-actual-row mono">
-            <span>
-              <strong>{reqVsActual.max_actual_speed_mps.toFixed(2)}</strong>
-              <span className="req-actual-muted">
-                /{reqVsActual.max_requested_speed_mps.toFixed(2)} m/s
-              </span>
-            </span>
-            <span>Grip {Math.round(reqVsActual.max_wheel_grip * 100)}%</span>
-          </div>
-          {(peakModuleMps !== null || reqVsActual.clamped_samples > 0) && (
-            <div className="req-actual-row req-actual-sub mono">
-              {peakModuleMps !== null ? (
-                <span>
-                  Wheel {peakModuleMps.toFixed(2)}/{effectiveCapMps.toFixed(2)}{' '}
-                  m/s
-                </span>
-              ) : (
-                <span />
-              )}
-              {reqVsActual.clamped_samples > 0 && (
-                <span>
-                  {reqVsActual.clamped_samples} clamped
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="section-head">
-        <h3 className="section-title">Path defaults</h3>
-        <span className="item-meta">{spec.waypoints.length} wps</span>
-      </div>
-
-      <TextField
-        id="path-name-input"
-        label="Path name"
-        value={nameFocused ? nameDraft : spec.name}
-        disabled={isViewerMode}
-        onFocus={() => {
-          setNameFocused(true);
-          setNameDraft(spec.name);
-          lastCommittedNameRef.current = null;
-        }}
-        onBlur={() => {
-          setNameFocused(false);
-          const trimmed = nameDraft.trim();
-          if (trimmed.length === 0) {
-            setNameDraft(spec.name);
-          } else {
-            setNameDraft(trimmed);
-            if (trimmed !== spec.name) {
-              lastCommittedNameRef.current = trimmed;
-              onMutateSpec(prev => ({...prev, name: trimmed}));
-            }
-          }
-        }}
-        onKeyDown={e => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-            const trimmed = nameDraft.trim();
-            if (trimmed.length === 0) {
-              setNameDraft(spec.name);
-            } else if (trimmed !== spec.name) {
-              lastCommittedNameRef.current = trimmed;
-              onMutateSpec(prev => ({...prev, name: trimmed}));
-            }
-          }
-        }}
-        onChange={nextName => {
-          setNameDraft(nextName);
-          const trimmed = nextName.trim();
-          if (trimmed.length > 0) {
-            lastCommittedNameRef.current = trimmed;
-            onMutateSpec(prev => ({...prev, name: trimmed}));
-          }
-        }}
-        testId="path-name-input"
       />
 
       <div className="field-grid-2">
@@ -313,16 +219,7 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
       </div>
 
       <div className="speed-cap-block" data-testid="hardware-speed-cap">
-        <div
-          className="speed-cap-meta mono"
-          data-warn={reqExceedsCap || undefined}
-          title="Robot drivetrain hardware module speed ceiling derived from robot.toml"
-        >
-          <span>Robot cap: {robotCapMps.toFixed(2)} m/s</span>
-          {autoCapMps !== null && (
-            <span> · Auto cap: {autoCapMps.toFixed(2)} m/s</span>
-          )}
-        </div>
+        {reqExceedsCap && speedCaps}
         <div
           className="speed-preset-grid"
           role="group"
@@ -358,231 +255,344 @@ export const PathSettingsInspector: React.FC<PathSettingsInspectorProps> = ({
         </div>
       </div>
 
-      <NumberField
-        id="path-default-corridor"
-        label="Allowed drift corridor"
-        unit="m"
-        hint="How far the robot may deviate from the centerline by default."
-        step="0.05"
-        min="0.05"
-        value={spec.default_corridor_m}
-        disabled={isViewerMode}
-        onNumber={v => {
-          if (v > 0) onMutateSpec(prev => ({...prev, default_corridor_m: v}));
-        }}
-      />
-
-      <div className="section-head" data-testid="robot-footprint-section">
-        <h3 className="section-title">Robot footprint</h3>
-        <span className="inline-badges">
-          {hasFootprintOverride && (
-            <span
-              className="status-tag dyn-override-badge"
-              data-tone="warn"
-              data-testid="footprint-override-badge"
-            >
-              Override
+      <details className="more-settings" data-testid="more-path-settings">
+        <summary className="btn btn-compact">
+          <span>More settings</span>
+          {(hasOverride || hasFootprintOverride) && (
+            <span className="status-tag" data-tone="warn">
+              Robot values changed
             </span>
           )}
-          <span
-            className="item-meta mono"
-            data-testid="robot-footprint-readout"
-          >
-            {effectiveFootprint.length_m.toFixed(2)} ×{' '}
-            {effectiveFootprint.width_m.toFixed(2)} m
-          </span>
-        </span>
-      </div>
-
-      <div className="field-grid-2">
-        <NumberField
-          id="robot-footprint-length"
-          label="Robot length"
-          unit="m"
-          hint="Front-to-back (+X), incl. bumpers"
-          step="0.01"
-          min="0.1"
-          max="3"
-          value={Number(
-            effectiveFootprint.length_m.toFixed(FOOTPRINT_DISPLAY_DECIMALS),
-          )}
-          onNumber={v => {
-            if (v > 0) setFootprintDim('length_m', v);
-          }}
-          testId="robot-length-input"
-        />
-        <NumberField
-          id="robot-footprint-width"
-          label="Robot width"
-          unit="m"
-          hint="Left-to-right (+Y), incl. bumpers"
-          step="0.01"
-          min="0.1"
-          max="3"
-          value={Number(
-            effectiveFootprint.width_m.toFixed(FOOTPRINT_DISPLAY_DECIMALS),
-          )}
-          onNumber={v => {
-            if (v > 0) setFootprintDim('width_m', v);
-          }}
-          testId="robot-width-input"
-        />
-      </div>
-
-      {hasFootprintOverride && (
-        <button
-          type="button"
-          className="btn btn-compact"
-          onClick={() => onFootprintOverrideChange?.({})}
-          data-testid="reset-footprint-button"
-        >
-          Reset to robot config ({baseFootprint.length_m.toFixed(2)} ×{' '}
-          {baseFootprint.width_m.toFixed(2)} m)
-        </button>
-      )}
-
-      <details
-        className="collapsible-box dyn-disclosure"
-        data-testid="advanced-solver-disclosure"
-      >
-        <summary className="collapsible-toggle dyn-summary">
-          <div className="dyn-summary-text">
-            <div className="dyn-summary-head">
-              <span className="section-title">Sample spacing</span>
-            </div>
-            <span
-              className="item-meta dyn-summary-line"
-              title={`${spec.sample_spacing_m.toFixed(2)} m per solver point`}
-            >
-              {spec.sample_spacing_m.toFixed(2)} m per solver point
-            </span>
-          </div>
-          <span className="dyn-chevron" aria-hidden="true">
-            <IconChevronDown size={15} />
-          </span>
+          <IconChevronDown size={14} />
         </summary>
-        <div className="collapsible-body">
-          <NumberField
-            id="path-sample-spacing"
-            label="Sample spacing"
-            unit="m"
-            hint="Distance between evaluated trajectory points (smaller = finer curve, 0.01–2.0 m)."
-            step="0.01"
-            min="0.01"
-            max="2"
-            value={spec.sample_spacing_m}
+        <div className="more-settings-body">
+          <TextField
+            id="path-name-input"
+            label="Path name"
+            value={nameFocused ? nameDraft : spec.name}
             disabled={isViewerMode}
-            onNumber={v => {
-              if (v >= 0.01 && v <= 2.0) {
-                onMutateSpec(prev => ({...prev, sample_spacing_m: v}));
+            onFocus={() => {
+              setNameFocused(true);
+              setNameDraft(spec.name);
+              lastCommittedNameRef.current = null;
+            }}
+            onBlur={() => {
+              setNameFocused(false);
+              const trimmed = nameDraft.trim();
+              if (trimmed.length === 0) {
+                setNameDraft(spec.name);
+              } else {
+                setNameDraft(trimmed);
+                if (trimmed !== spec.name) {
+                  lastCommittedNameRef.current = trimmed;
+                  onMutateSpec(prev => ({...prev, name: trimmed}));
+                }
               }
             }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                const trimmed = nameDraft.trim();
+                if (trimmed.length === 0) {
+                  setNameDraft(spec.name);
+                } else if (trimmed !== spec.name) {
+                  lastCommittedNameRef.current = trimmed;
+                  onMutateSpec(prev => ({...prev, name: trimmed}));
+                }
+              }
+            }}
+            onChange={nextName => {
+              setNameDraft(nextName);
+              const trimmed = nextName.trim();
+              if (trimmed.length > 0) {
+                lastCommittedNameRef.current = trimmed;
+                onMutateSpec(prev => ({...prev, name: trimmed}));
+              }
+            }}
+            testId="path-name-input"
           />
-        </div>
-      </details>
 
-      <details
-        className="collapsible-box dyn-disclosure"
-        open={dynOpen}
-        onToggle={e => setDynOpen(e.currentTarget.open)}
-        data-testid="dynamics-override-disclosure"
-      >
-        <summary className="collapsible-toggle dyn-summary">
-          <div className="dyn-summary-text">
-            <div className="dyn-summary-head">
-              <span className="section-title">Dynamics override</span>
-              {hasOverride && (
-                <span className="status-tag dyn-override-badge" data-tone="warn">
-                  Active
+          <NumberField
+            id="path-default-corridor"
+            label="May drift by"
+            unit="m"
+            hint="How far the robot may leave the drawn line."
+            step="0.05"
+            min="0.05"
+            value={spec.default_corridor_m}
+            disabled={isViewerMode}
+            onNumber={v => {
+              if (v > 0) onMutateSpec(prev => ({...prev, default_corridor_m: v}));
+            }}
+          />
+
+          <details
+            className="collapsible-box dyn-disclosure"
+            open={hasFootprintOverride || undefined}
+            data-testid="robot-footprint-section"
+          >
+            <summary className="collapsible-toggle dyn-summary">
+              <div className="dyn-summary-text">
+                <div className="dyn-summary-head">
+                  <span className="section-title">Robot size</span>
+                  {hasFootprintOverride && (
+                    <span
+                      className="status-tag dyn-override-badge"
+                      data-tone="warn"
+                      data-testid="footprint-override-badge"
+                    >
+                      Override
+                    </span>
+                  )}
+                </div>
+                <span
+                  className="item-meta dyn-summary-line"
+                  data-testid="robot-footprint-readout"
+                >
+                  {effectiveFootprint.length_m.toFixed(2)} ×{' '}
+                  {effectiveFootprint.width_m.toFixed(2)} m
                 </span>
+              </div>
+              <span className="dyn-chevron" aria-hidden="true">
+                <IconChevronDown size={15} />
+              </span>
+            </summary>
+            <div className="collapsible-body">
+              <div className="field-grid-2">
+                <NumberField
+                  id="robot-footprint-length"
+                  label="Robot length"
+                  unit="m"
+                  hint="Front-to-back (+X), incl. bumpers"
+                  step="0.01"
+                  min="0.1"
+                  max="3"
+                  value={Number(
+                    effectiveFootprint.length_m.toFixed(FOOTPRINT_DISPLAY_DECIMALS),
+                  )}
+                  onNumber={v => {
+                    if (v > 0) setFootprintDim('length_m', v);
+                  }}
+                  testId="robot-length-input"
+                />
+                <NumberField
+                  id="robot-footprint-width"
+                  label="Robot width"
+                  unit="m"
+                  hint="Left-to-right (+Y), incl. bumpers"
+                  step="0.01"
+                  min="0.1"
+                  max="3"
+                  value={Number(
+                    effectiveFootprint.width_m.toFixed(FOOTPRINT_DISPLAY_DECIMALS),
+                  )}
+                  onNumber={v => {
+                    if (v > 0) setFootprintDim('width_m', v);
+                  }}
+                  testId="robot-width-input"
+                />
+              </div>
+
+              {hasFootprintOverride && (
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  onClick={() => onFootprintOverrideChange?.({})}
+                  data-testid="reset-footprint-button"
+                >
+                  Reset to robot config ({baseFootprint.length_m.toFixed(2)} ×{' '}
+                  {baseFootprint.width_m.toFixed(2)} m)
+                </button>
               )}
             </div>
-            <span
-              className="item-meta dyn-summary-line"
-              title={`${effectiveCapMps.toFixed(2)} m/s max wheel · ${effectiveMassKg.toFixed(1)} kg · μ ${effectiveMu.toFixed(2)}`}
+          </details>
+
+          <details
+            className="collapsible-box dyn-disclosure"
+            data-testid="advanced-solver-disclosure"
+          >
+            <summary className="collapsible-toggle dyn-summary">
+              <div className="dyn-summary-text">
+                <div className="dyn-summary-head">
+                  <span className="section-title">Sample spacing</span>
+                </div>
+                <span
+                  className="item-meta dyn-summary-line"
+                  title={`${spec.sample_spacing_m.toFixed(2)} m per solver point`}
+                >
+                  {spec.sample_spacing_m.toFixed(2)} m
+                </span>
+              </div>
+              <span className="dyn-chevron" aria-hidden="true">
+                <IconChevronDown size={15} />
+              </span>
+            </summary>
+            <div className="collapsible-body">
+              <NumberField
+                id="path-sample-spacing"
+                label="Sample spacing"
+                unit="m"
+                hint="Distance between evaluated trajectory points (smaller = finer curve, 0.01–2.0 m)."
+                step="0.01"
+                min="0.01"
+                max="2"
+                value={spec.sample_spacing_m}
+                disabled={isViewerMode}
+                onNumber={v => {
+                  if (v >= 0.01 && v <= 2.0) {
+                    onMutateSpec(prev => ({...prev, sample_spacing_m: v}));
+                  }
+                }}
+              />
+            </div>
+          </details>
+
+          <details
+            className="collapsible-box dyn-disclosure"
+            open={dynOpen}
+            onToggle={e => setDynOpen(e.currentTarget.open)}
+            data-testid="dynamics-override-disclosure"
+          >
+            <summary className="collapsible-toggle dyn-summary">
+              <div className="dyn-summary-text">
+                <div className="dyn-summary-head">
+                  <span className="section-title">Dynamics override</span>
+                  {hasOverride && (
+                    <span className="status-tag dyn-override-badge" data-tone="warn">
+                      Active
+                    </span>
+                  )}
+                </div>
+                <span
+                  className="item-meta dyn-summary-line"
+                  title={`${effectiveCapMps.toFixed(2)} m/s max wheel · ${effectiveMassKg.toFixed(1)} kg · μ ${effectiveMu.toFixed(2)}`}
+                >
+                  {effectiveMassKg.toFixed(1)} kg · μ {effectiveMu.toFixed(2)}
+                </span>
+              </div>
+              <span className="dyn-chevron" aria-hidden="true">
+                <IconChevronDown size={15} />
+              </span>
+            </summary>
+
+            <div className="collapsible-body">
+              <NumberField
+                id="dyn-max-module-speed"
+                label="Max module speed"
+                unit="m/s"
+                step="0.1"
+                min="0.5"
+                placeholder={robotCapMps.toFixed(2)}
+                value={dynamicsOverride.max_module_speed_mps ?? ''}
+                onClear={() => clearDynField('max_module_speed_mps')}
+                onNumber={v => setDynNumber('max_module_speed_mps', v)}
+                testId="dyn-max-module-speed"
+              />
+
+              <div className="field-grid-2">
+                <NumberField
+                  id="dyn-mass"
+                  label="Mass"
+                  unit="kg"
+                  step="0.5"
+                  min="1"
+                  placeholder={baseDynamics.mass_kg.toFixed(1)}
+                  value={dynamicsOverride.mass_kg ?? ''}
+                  onClear={() => clearDynField('mass_kg')}
+                  onNumber={v => setDynNumber('mass_kg', v)}
+                />
+                <NumberField
+                  id="dyn-mu"
+                  label="Traction μ"
+                  step="0.05"
+                  min="0.2"
+                  max="2.5"
+                  placeholder={baseDynamics.traction_coefficient.toFixed(2)}
+                  value={dynamicsOverride.traction_coefficient ?? ''}
+                  onClear={() => clearDynField('traction_coefficient')}
+                  onNumber={v => setDynNumber('traction_coefficient', v)}
+                />
+              </div>
+
+              <div className="field-grid-2">
+                <NumberField
+                  id="dyn-stator"
+                  label="Stator lim"
+                  unit="A"
+                  step="5"
+                  min="10"
+                  placeholder={baseDynamics.stator_limit_a.toFixed(0)}
+                  value={dynamicsOverride.stator_limit_a ?? ''}
+                  onClear={() => clearDynField('stator_limit_a')}
+                  onNumber={v => setDynNumber('stator_limit_a', v)}
+                />
+                <NumberField
+                  id="dyn-supply"
+                  label="Supply lim"
+                  unit="A"
+                  step="5"
+                  min="10"
+                  placeholder={baseDynamics.supply_limit_a.toFixed(0)}
+                  value={dynamicsOverride.supply_limit_a ?? ''}
+                  onClear={() => clearDynField('supply_limit_a')}
+                  onNumber={v => setDynNumber('supply_limit_a', v)}
+                />
+              </div>
+
+              {hasOverride && (
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  onClick={() => onDynamicsOverrideChange({})}
+                  data-testid="reset-dynamics-button"
+                >
+                  Reset to robot config
+                </button>
+              )}
+            </div>
+          </details>
+
+          {!reqExceedsCap && speedCaps}
+
+          {reqVsActual && (
+            <dl
+              className="rollout-facts"
+              data-testid="requested-vs-actual-notice"
             >
-              {effectiveCapMps.toFixed(2)} m/s · {effectiveMassKg.toFixed(1)} kg
-              {' · '}μ {effectiveMu.toFixed(2)}
-            </span>
-          </div>
-          <span className="dyn-chevron" aria-hidden="true">
-            <IconChevronDown size={15} />
-          </span>
-        </summary>
-
-        <div className="collapsible-body">
-          <NumberField
-            id="dyn-max-module-speed"
-            label="Max module speed"
-            unit="m/s"
-            step="0.1"
-            min="0.5"
-            placeholder={robotCapMps.toFixed(2)}
-            value={dynamicsOverride.max_module_speed_mps ?? ''}
-            onClear={() => clearDynField('max_module_speed_mps')}
-            onNumber={v => setDynNumber('max_module_speed_mps', v)}
-            testId="dyn-max-module-speed"
-          />
-
-          <div className="field-grid-2">
-            <NumberField
-              id="dyn-mass"
-              label="Mass"
-              unit="kg"
-              step="0.5"
-              min="1"
-              placeholder={baseDynamics.mass_kg.toFixed(1)}
-              value={dynamicsOverride.mass_kg ?? ''}
-              onClear={() => clearDynField('mass_kg')}
-              onNumber={v => setDynNumber('mass_kg', v)}
-            />
-            <NumberField
-              id="dyn-mu"
-              label="Traction μ"
-              step="0.05"
-              min="0.2"
-              max="2.5"
-              placeholder={baseDynamics.traction_coefficient.toFixed(2)}
-              value={dynamicsOverride.traction_coefficient ?? ''}
-              onClear={() => clearDynField('traction_coefficient')}
-              onNumber={v => setDynNumber('traction_coefficient', v)}
-            />
-          </div>
-
-          <div className="field-grid-2">
-            <NumberField
-              id="dyn-stator"
-              label="Stator lim"
-              unit="A"
-              step="5"
-              min="10"
-              placeholder={baseDynamics.stator_limit_a.toFixed(0)}
-              value={dynamicsOverride.stator_limit_a ?? ''}
-              onClear={() => clearDynField('stator_limit_a')}
-              onNumber={v => setDynNumber('stator_limit_a', v)}
-            />
-            <NumberField
-              id="dyn-supply"
-              label="Supply lim"
-              unit="A"
-              step="5"
-              min="10"
-              placeholder={baseDynamics.supply_limit_a.toFixed(0)}
-              value={dynamicsOverride.supply_limit_a ?? ''}
-              onClear={() => clearDynField('supply_limit_a')}
-              onNumber={v => setDynNumber('supply_limit_a', v)}
-            />
-          </div>
-
-          {hasOverride && (
-            <button
-              type="button"
-              className="btn btn-compact"
-              onClick={() => onDynamicsOverrideChange({})}
-              data-testid="reset-dynamics-button"
-            >
-              Reset to robot config
-            </button>
+              <dt>Top speed</dt>
+              <dd>
+                {reqVsActual.max_actual_speed_mps.toFixed(2)} of{' '}
+                {reqVsActual.max_requested_speed_mps.toFixed(2)} m/s
+              </dd>
+              {peakModuleMps !== null && (
+                <>
+                  <dt>Fastest wheel</dt>
+                  <dd>
+                    {peakModuleMps.toFixed(2)} of {effectiveCapMps.toFixed(2)} m/s
+                  </dd>
+                </>
+              )}
+              <dt>Peak grip used</dt>
+              <dd
+                data-tone={reqVsActual.max_wheel_grip > 1 ? 'error' : undefined}
+              >
+                {Math.round(reqVsActual.max_wheel_grip * 100)}%
+              </dd>
+              {reqVsActual.clamped_samples > 0 && evaluation && (
+                <>
+                  <dt title="Share of the path where grip or the motors, not your speed limit, set the pace">
+                    Held back by the robot
+                  </dt>
+                  <dd>
+                    {Math.round(
+                      (reqVsActual.clamped_samples /
+                        Math.max(1, evaluation.samples.length)) *
+                        100,
+                    )}
+                    % of path
+                  </dd>
+                </>
+              )}
+            </dl>
           )}
         </div>
       </details>

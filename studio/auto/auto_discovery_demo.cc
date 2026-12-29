@@ -128,6 +128,7 @@ void InitDemoWorkspace(WorkspaceState& state) {
   state.auto_drive_limits.reset();
   state.auto_max_angular_radps = std::nullopt;
   state.autonomous_period_s = kDefaultAutonomousPeriodS;
+  state.default_routine = "center_two_cycle";
   state.dynamics.mass_kg = kDemoMass_kg;
   state.dynamics.moment_of_inertia_kg_m2 = kDemoMoi_kg_m2;
   state.dynamics.traction_coefficient = kDemoTractionCoeff;

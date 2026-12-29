@@ -86,7 +86,7 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
       </div>
 
       <div
-        className="req-actual-summary rollout-summary-card"
+        className="rollout-summary-card"
         data-tone={cardTone}
         data-testid="rollout-summary-card"
       >
@@ -104,7 +104,11 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
                   after a collision. */}
               {!(rollout.finished && wallClearance?.collided) && (
                 <span
-                  className="status-tag dyn-override-badge"
+                  className={
+                    rollout.finished && !rollout.any_fallback
+                      ? 'item-meta'
+                      : 'status-tag dyn-override-badge'
+                  }
                   data-tone={
                     !rollout.finished
                       ? 'error'
@@ -122,22 +126,6 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
                 </span>
               )}
             </div>
-            <dl className="rollout-facts">
-              {evaluation && (
-                <>
-                  <dt>Planned time</dt>
-                  <dd>{evaluation.duration_s.toFixed(2)} s</dd>
-                </>
-              )}
-              <dt title="Farthest the robot gets from the planned line">
-                Off path by up to
-              </dt>
-              <dd>{(rollout.max_abs_contour_m * CM_PER_M).toFixed(1)} cm</dd>
-              <dt>Heading off by up to</dt>
-              <dd>
-                {(rollout.max_abs_heading_error_rad * RAD_TO_DEG).toFixed(1)}°
-              </dd>
-            </dl>
           </>
         ) : rolloutError ? (
           <div data-testid="rollout-error-text">
@@ -168,23 +156,25 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
                 cm
               </strong>
             </span>
-            <span
-              className="status-tag dyn-override-badge"
-              data-tone={
-                wallClearance.collided
-                  ? 'error'
+            {(wallClearance.collided || wallClearance.below_margin) && (
+              <span
+                className="status-tag dyn-override-badge"
+                data-tone={
+                  wallClearance.collided
+                    ? 'error'
+                    : wallClearance.below_margin
+                      ? 'warn'
+                      : 'ok'
+                }
+                data-testid="wall-clearance-badge"
+              >
+                {wallClearance.collided
+                  ? 'Collision'
                   : wallClearance.below_margin
-                    ? 'warn'
-                    : 'ok'
-              }
-              data-testid="wall-clearance-badge"
-            >
-              {wallClearance.collided
-                ? 'Collision'
-                : wallClearance.below_margin
-                  ? 'Too close'
-                  : 'Clear'}
-            </span>
+                    ? 'Too close'
+                    : 'Clear'}
+              </span>
+            )}
             <span className="req-actual-sub">
               {formatStructureName(wallClearance.structure_name)}
             </span>
@@ -224,25 +214,32 @@ export const RolloutSummaryCard: React.FC<RolloutSummaryCardProps> = ({
         <summary className="collapsible-toggle dyn-summary">
           <div className="dyn-summary-text">
             <div className="dyn-summary-head">
-              <span className="section-title">Assumptions</span>
-              {isAssumed && (
-                <span className="status-tag dyn-override-badge" data-tone="warn">
-                  Lag not measured
-                </span>
-              )}
+              <span className="section-title">Prediction details</span>
             </div>
-            <span
-              className="item-meta dyn-summary-line"
-              title={`${plantLagMs} ms lag · ${pureDelayMs} ms delay`}
-            >
-              {plantLagMs} ms lag · {pureDelayMs} ms delay
-            </span>
           </div>
           <span className="dyn-chevron" aria-hidden="true">
             <IconChevronDown size={15} />
           </span>
         </summary>
         <div className="collapsible-body rollout-section">
+          {rollout && (
+            <dl className="rollout-facts">
+              {evaluation && (
+                <>
+                  <dt>Planned time</dt>
+                  <dd>{evaluation.duration_s.toFixed(2)} s</dd>
+                </>
+              )}
+              <dt title="Farthest the robot gets from the planned line">
+                Off path by up to
+              </dt>
+              <dd>{(rollout.max_abs_contour_m * CM_PER_M).toFixed(1)} cm</dd>
+              <dt>Heading off by up to</dt>
+              <dd>
+                {(rollout.max_abs_heading_error_rad * RAD_TO_DEG).toFixed(1)}°
+              </dd>
+            </dl>
+          )}
           {isAssumed && (
             <p className="field-hint" data-testid="lag-assumption-badge">
               {LAG_ASSUMPTION_LABEL}

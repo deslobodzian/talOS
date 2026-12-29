@@ -1,9 +1,9 @@
 /* talOS Autonomous Path Builder — Application Layout & Components.
  *
  * Principles:
- *   - Strict single primary focal point (field canvas + shared-width traction strip).
- *   - Cycle time is the sole large display reading (3x+ body size).
- *   - Every interactive control meets >= 44px touch/click target size.
+ *   - One focal point: the field, with the speed strip under it.
+ *   - Readings use the sans face with tabular figures; monospace is for code.
+ *   - Controls reach 44px on a touch screen (`pointer: coarse`).
  *   - Zero gradients, glassmorphism, soft shadow soup, emoji icons, or nested cards.
  *   - Fluid from 320px to 1440px+ with zero horizontal scroll (`scrollWidth === innerWidth`).
  */
@@ -23,7 +23,8 @@ body {
   color: var(--text);
   font-family: var(--font-sans);
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
 }
@@ -33,9 +34,19 @@ body {
   height: 100%;
 }
 
+/* Readings and names: tabular figures, not a code face. */
 .mono {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 5px;
 }
 
 .sr-only {
@@ -81,11 +92,10 @@ textarea {
   min-width: 36px;
   padding: 0 var(--space-3);
   border: var(--border-width) solid var(--control-border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 500;
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color var(--dur-fast) var(--ease-out),
@@ -124,9 +134,7 @@ textarea {
 }
 
 .btn-danger {
-  border-color: var(--error-border);
   color: var(--error);
-  background: var(--surface);
 }
 
 .btn-danger:hover:not(:disabled) {
@@ -193,11 +201,10 @@ select.header-flip-select {
 /* Shared bordered card/surface & list-reset primitives */
 .step-row,
 .action-card,
-.item-btn,
-.field-hud {
-  border: var(--border-width) solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
+.item-btn {
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
 }
 
 .collapsible-box,
@@ -242,12 +249,12 @@ select.header-flip-select {
   padding: 24px;
 }
 
-/* Header: 3-column symmetric CSS Grid keeps cycle timer dead-center on desktop */
+/* The name takes the room it needs; the time sits by the controls. */
 .app-header {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-5);
   padding: 6px var(--space-3);
   background: var(--surface);
   border-bottom: var(--border-width) solid var(--border);
@@ -268,16 +275,46 @@ select.header-flip-select {
   justify-self: start;
 }
 
+.header-brand {
+  font-size: 15px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.header-brand strong {
+  color: var(--text);
+}
+
 .header-title-group {
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.save-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.save-state[data-tone='ok'] .status-dot {
+  background: var(--ok);
+}
+
+.save-state[data-tone='warn'] {
+  color: var(--warn);
+}
+
+.save-state[data-tone='error'] {
+  color: var(--error);
 }
 
 .header-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
   white-space: nowrap;
@@ -292,7 +329,7 @@ select.header-flip-select {
 }
 
 .header-title-path {
-  font-size: 13px;
+  font-weight: 400;
   color: var(--text-secondary);
 }
 
@@ -312,16 +349,11 @@ select.header-flip-select {
   flex-shrink: 0;
 }
 
-/* THE sole large display reading (3x+ body size), mathematically dead-center */
+/* The routine's time, the one number to watch while editing. */
 .cycle-readout {
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  padding: 0 var(--space-4);
-  border-left: var(--border-width) solid var(--border);
-  border-right: var(--border-width) solid var(--border);
+  align-items: baseline;
+  gap: var(--space-2);
   justify-self: center;
   flex-shrink: 0;
 }
@@ -329,26 +361,21 @@ select.header-flip-select {
 .cycle-primary-row {
   display: flex;
   align-items: baseline;
-  justify-content: center;
   gap: var(--space-2);
 }
 
 .cycle-value {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 36px;
-  font-weight: 700;
-  line-height: 0.96;
-  letter-spacing: -0.03em;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.2;
   color: var(--text);
 }
 
 .cycle-unit {
-  font-family: var(--font-mono);
-  font-size: 18px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 400;
   color: var(--text-secondary);
-  margin-left: 2px;
+  margin-left: 3px;
 }
 
 .cycle-value[data-tone='warn'] {
@@ -443,22 +470,16 @@ select.header-flip-select {
   background: var(--text-muted);
 }
 
-.pit-pill-btn[data-tone='ok'] {
-  color: var(--ok);
-  background: var(--ok-bg);
-  border-color: var(--ok-border);
+.pit-pill-btn[data-tone='ok'] .status-dot {
+  background: var(--ok);
 }
 
-.pit-pill-btn[data-tone='warn'] {
-  color: var(--warn);
-  background: var(--warn-bg);
-  border-color: var(--warn-border);
+.pit-pill-btn[data-tone='warn'] .status-dot {
+  background: var(--warn);
 }
 
-.pit-pill-btn[data-tone='error'] {
-  color: var(--error);
-  background: var(--error-bg);
-  border-color: var(--error-border);
+.pit-pill-btn[data-tone='error'] .status-dot {
+  background: var(--error);
 }
 
 .pit-pill-meta {
@@ -510,12 +531,12 @@ select.header-flip-select {
 
 .segmented-btn[data-alliance='blue'][aria-pressed='true'] {
   background: var(--alliance-blue);
-  color: var(--accent-ink);
+  color: var(--alliance-ink);
 }
 
 .segmented-btn[data-alliance='red'][aria-pressed='true'] {
   background: var(--alliance-red);
-  color: var(--accent-ink);
+  color: var(--alliance-ink);
 }
 
 /* Operational Alert Banners (backend error, demo mode, save error, viewer notice) */
@@ -558,8 +579,8 @@ select.header-flip-select {
 /* Operational Warnings Panel: compact single-line strip with >= 44px chips */
 .warnings-bar {
   padding: 2px var(--space-3);
-  border-bottom: var(--border-width) solid var(--warn-border);
-  background: var(--warn-bg);
+  border-bottom: var(--border-width) solid var(--border);
+  background: var(--surface);
   color: var(--warn);
   font-size: 12px;
 }
@@ -592,10 +613,10 @@ select.header-flip-select {
   align-items: center;
   gap: 5px;
   padding: 2px var(--space-2);
-  border: var(--border-width) solid var(--warn-border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--warn);
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-secondary);
   font-size: 12px;
   text-align: left;
   max-width: 100%;
@@ -612,8 +633,15 @@ button.warning-chip:hover {
   background: var(--surface-hover);
 }
 
-.warning-chip[data-tone='error'] {
-  border-color: var(--error-border);
+.warning-chip-source {
+  color: var(--warn);
+}
+
+.warning-chip[data-tone='error'] .warning-chip-source {
+  color: var(--error);
+}
+
+.warnings-bar[data-tone='error'] {
   color: var(--error);
 }
 
@@ -649,7 +677,6 @@ button.warning-chip:hover {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   border-bottom: var(--border-width) solid var(--border);
-  background: var(--surface-subtle);
   flex-shrink: 0;
 }
 
@@ -678,10 +705,13 @@ button.warning-chip:hover {
 }
 
 .tab-btn[aria-selected='true'] {
-  color: var(--accent);
+  color: var(--text);
   border-bottom-color: var(--accent);
-  background: var(--surface);
-  font-weight: 600;
+}
+
+.tab-alert {
+  margin-left: 5px;
+  color: var(--warn);
 }
 
 .rail-body,
@@ -693,8 +723,14 @@ button.warning-chip:hover {
   padding: 12px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   min-height: 0;
+}
+
+/* A flex column squeezes a box that hides its overflow down to its border. */
+.rail-body > *,
+.inspector-body > * {
+  flex-shrink: 0;
 }
 
 .rail-section {
@@ -717,11 +753,9 @@ button.warning-chip:hover {
 
 .section-title {
   margin: 0;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
+  color: var(--text);
 }
 
 .routine-action-grid {
@@ -810,7 +844,7 @@ button.warning-chip:hover {
 
 /* Routine Step List: sleek 1-row steps; >= 44px action cluster shown on selection */
 .step-list {
-  gap: 4px;
+  gap: 1px;
 }
 
 .step-row {
@@ -839,16 +873,12 @@ button.warning-chip:hover {
 
 .step-warn,
 .step-error {
-  padding: var(--space-1) var(--space-3) var(--space-2);
+  padding: 0 var(--space-2) 6px 31px;
   font-size: 12px;
-  border-top: var(--border-width) solid var(--warn-border);
-  background: var(--warn-bg);
   color: var(--warn);
 }
 
 .step-error {
-  border-top-color: var(--error-border);
-  background: var(--error-bg);
   color: var(--error);
 }
 
@@ -868,8 +898,8 @@ button.warning-chip:hover {
   justify-content: space-between;
   gap: 6px;
   width: 100%;
-  min-height: 36px;
-  padding: 6px 10px;
+  min-height: 32px;
+  padding: 4px 10px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -937,7 +967,6 @@ button.warning-chip:hover {
 }
 
 .branch-extra-label {
-  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
   white-space: nowrap;
@@ -946,7 +975,7 @@ button.warning-chip:hover {
 
 /* Robot Actions Catalog */
 .action-list {
-  gap: var(--space-2);
+  gap: 0;
 }
 
 .action-search-wrap {
@@ -1015,8 +1044,15 @@ button.warning-chip:hover {
 .event-action-info {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
   padding: 10px;
+}
+
+.action-card {
+  padding: 8px 0;
+  border: 0;
+  border-bottom: var(--border-width) solid var(--border);
+  border-radius: 0;
 }
 
 .action-card-btns {
@@ -1026,9 +1062,7 @@ button.warning-chip:hover {
 }
 
 .action-snippets-disclosure {
-  border-top: var(--border-width) solid var(--border);
-  margin-top: 2px;
-  padding-top: 4px;
+  margin: 0;
 }
 
 .action-snippets-disclosure > summary {
@@ -1039,15 +1073,28 @@ button.warning-chip:hover {
   display: none;
 }
 
+.action-card-tools {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.action-card-tools .btn-icon {
+  width: 28px;
+  min-width: 28px;
+  min-height: 26px;
+}
+
+.action-kind[data-tone='warn'] {
+  color: var(--warn);
+}
+
 .action-snippets-summary {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  min-height: 28px;
-  padding: 2px 4px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--text-secondary);
+  gap: 6px;
+  min-height: 22px;
+  font-size: 11px;
+  color: var(--text-muted);
   cursor: pointer;
   border-radius: var(--radius-sm);
 }
@@ -1092,8 +1139,6 @@ button.warning-chip:hover {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
 }
 
 .req-tag {
@@ -1112,11 +1157,6 @@ button.warning-chip:hover {
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
-}
-
-.action-card[data-unbound='true'] {
-  border-color: var(--warn-border);
-  background: var(--warn-bg);
 }
 
 .action-card-head {
@@ -1163,8 +1203,8 @@ button.warning-chip:hover {
   display: flex;
   align-items: center;
   gap: 7px;
-  min-height: 40px;
-  padding: 6px 9px;
+  min-height: 32px;
+  padding: 4px 8px;
   border: 0;
   background: transparent;
   color: var(--text);
@@ -1179,7 +1219,6 @@ button.warning-chip:hover {
 }
 
 .step-index {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-muted);
@@ -1241,9 +1280,7 @@ button.warning-chip:hover {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
   line-height: 1.3;
   flex: 1 1 auto;
   min-width: 0;
@@ -1255,13 +1292,11 @@ button.warning-chip:hover {
   justify-content: flex-end;
   gap: var(--space-1);
   padding: 4px var(--space-2);
-  border-top: var(--border-width) solid var(--border);
-  background: var(--surface-subtle);
 }
 
 /* Path & Pose lists */
 .item-list {
-  gap: 5px;
+  gap: 1px;
 }
 
 .item-btn {
@@ -1270,9 +1305,8 @@ button.warning-chip:hover {
   justify-content: space-between;
   gap: var(--space-2);
   width: 100%;
-  min-height: 38px;
-  padding: 7px 10px;
-  border-color: var(--control-border);
+  min-height: 30px;
+  padding: 4px 8px;
   color: var(--text);
   text-align: left;
   cursor: pointer;
@@ -1280,7 +1314,6 @@ button.warning-chip:hover {
 
 .item-btn:hover {
   background: var(--surface-hover);
-  border-color: var(--text-muted);
 }
 
 .item-btn[data-active='true'] {
@@ -1310,7 +1343,6 @@ button.warning-chip:hover {
 }
 
 .item-meta {
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-muted);
@@ -1415,7 +1447,7 @@ button.warning-chip:hover {
 }
 
 .toolbar-scrubber {
-  width: 60px;
+  width: 120px;
   height: 24px;
   margin: 0;
   accent-color: var(--accent-solid);
@@ -1454,8 +1486,8 @@ button.warning-chip:hover {
   top: calc(100% + 6px);
   width: 268px;
   max-width: calc(100vw - 24px);
-  max-height: min(460px, calc(100vh - 140px));
-  max-height: min(460px, calc(100dvh - 140px));
+  max-height: calc(100vh - 140px);
+  max-height: calc(100dvh - 140px);
   overflow-y: auto;
   z-index: 25;
   padding: 12px;
@@ -1543,7 +1575,6 @@ button.warning-chip:hover {
   width: fit-content;
   max-width: calc(100% - 64px);
   padding: var(--space-1) var(--space-2);
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-secondary);
@@ -1624,7 +1655,6 @@ button.warning-chip:hover {
   align-items: center;
   flex-wrap: nowrap;
   gap: 10px;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -1643,6 +1673,14 @@ button.warning-chip:hover {
 .strip-tag {
   padding: 1px 6px;
   font-size: 11px;
+}
+
+.strip-grip[data-tone='warn'] {
+  color: var(--warn);
+}
+
+.strip-grip[data-tone='error'] {
+  color: var(--error);
 }
 
 .strip-metric-warn {
@@ -1680,13 +1718,12 @@ button.warning-chip:hover {
   padding: 8px 12px;
   min-height: 38px;
   border-bottom: var(--border-width) solid var(--border);
-  background: var(--surface-subtle);
   flex-shrink: 0;
 }
 
 .inspector-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--text);
 }
@@ -1787,7 +1824,6 @@ button.warning-chip:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 8px 10px;
 }
 
 .rollout-summary-card[data-tone='warn'],
@@ -1814,18 +1850,18 @@ button.warning-chip:hover {
 }
 
 .rollout-clearance-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
-  justify-items: start;
-  gap: 4px var(--space-1);
+  flex-wrap: wrap;
+  gap: 4px var(--space-2);
   padding-top: 6px;
   margin-top: 2px;
   border-top: var(--border-width) solid var(--border);
 }
 
-.rollout-clearance-row > :nth-child(even) {
-  justify-self: end;
+.rollout-clearance-row > .btn {
+  min-height: 26px;
+  margin-left: auto;
 }
 
 .rollout-headline {
@@ -1848,12 +1884,15 @@ button.warning-chip:hover {
 }
 
 .rollout-facts dt {
-  opacity: 0.88;
+  color: var(--text-muted);
+}
+
+.rollout-facts dd[data-tone='error'] {
+  color: var(--error);
 }
 
 .rollout-facts dd {
   margin: 0;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -1883,26 +1922,12 @@ button.warning-chip:hover {
   align-items: center;
 }
 
-/* Compact on-canvas rollout / centerline / clearance legend */
+/* What the two lines on the field are, and the tightest gap */
 .field-legend {
-  position: absolute;
-  top: 3px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 4;
   display: flex;
   align-items: center;
-  justify-content: center;
   flex-wrap: wrap;
-  gap: 2px 10px;
-  max-width: calc(100% - 16px);
-  padding: 2px 9px;
-  border: var(--border-width) solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  font-size: 11px;
-  color: var(--text-secondary);
-  pointer-events: none;
+  gap: 2px var(--space-3);
 }
 
 .field-legend-item {
@@ -1956,8 +1981,10 @@ details.dyn-disclosure > summary::-webkit-details-marker {
 
 .dyn-summary-text {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -2013,7 +2040,6 @@ details.dyn-disclosure[open] .dyn-chevron,
 }
 
 .field-unit {
-  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-muted);
 }
@@ -2081,7 +2107,6 @@ details.dyn-disclosure[open] .dyn-chevron,
 
 .status-tag[data-tone='error'],
 .banner[data-tone='error'],
-.warnings-bar[data-tone='error'],
 .req-actual-summary[data-tone='error'],
 .notice-box[data-tone='error'] {
   color: var(--error);
@@ -2103,7 +2128,6 @@ details.dyn-disclosure[open] .dyn-chevron,
 
 .kv-list dd {
   margin: 0;
-  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--text);
   overflow-wrap: anywhere;
@@ -2303,25 +2327,7 @@ dialog.auto-dialog::backdrop {
 .pose-compare-col h4 {
   margin: 0 0 var(--space-2) 0;
   font-size: 12px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
   color: var(--text-muted);
-}
-
-/* Hide redundant inline toolbar scrubber below 1600px so Play and Field & Snap
-   labels stay readable on 1440px desktops (TractionStrip already scrubs). */
-@media (max-width: 1599px) {
-  .toolbar-scrubber-wrap {
-    display: none;
-  }
-}
-
-/* Hide CRUD icons below 1440px so Duplicate/Rename/Delete stay legible in
-   236px-256px side rails without crushing icons into borders. */
-@media (max-width: 1439px) {
-  .paths-crud-grid .btn svg {
-    display: none;
-  }
 }
 
 /* Below 1400px the seven labeled tool buttons outgrow the stage column, so
@@ -2741,4 +2747,125 @@ dialog.auto-dialog::backdrop {
   :focus-visible {
     outline: 2px solid Highlight;
   }
+}
+
+/* Things kept out of the way until asked for. */
+.strip-drawer {
+  flex-shrink: 0;
+  background: var(--surface);
+  border-top: var(--border-width) solid var(--border);
+}
+
+.strip-drawer > summary,
+.rail-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.strip-drawer > summary {
+  padding: 0 10px;
+}
+
+.strip-drawer > summary:hover,
+.rail-fold > summary:hover {
+  color: var(--text);
+}
+
+.strip-drawer > summary::-webkit-details-marker,
+.rail-fold > summary::-webkit-details-marker,
+.more-settings > summary::-webkit-details-marker,
+.add-step > summary::-webkit-details-marker {
+  display: none;
+}
+
+.strip-drawer:not([open]) > summary .dyn-chevron {
+  transform: rotate(180deg);
+}
+
+.strip-drawer .strip-title-group .section-title {
+  display: none;
+}
+
+.rail-fold {
+  border-top: var(--border-width) solid var(--border);
+  padding-top: 4px;
+}
+
+.rail-fold > summary .dyn-chevron {
+  margin-left: auto;
+}
+
+.rail-fold[open] > summary .dyn-chevron {
+  transform: rotate(180deg);
+}
+
+.more-settings > summary,
+.add-step > summary {
+  list-style: none;
+  width: 100%;
+}
+
+.add-step[open] > summary {
+  margin-bottom: var(--space-2);
+}
+
+.more-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+}
+
+.routine-pick-row {
+  display: flex;
+  gap: 6px;
+}
+
+.routine-pick-row > .select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.toolbar-tools-panel {
+  width: 160px;
+  gap: 2px;
+}
+
+.stage-toolbar .toolbar-tools-panel {
+  left: 0;
+  right: auto;
+}
+
+.toolbar-tools-panel .btn {
+  justify-content: flex-start;
+  width: 100%;
+  border-color: transparent;
+}
+
+/* One line per action, its two buttons at the end of the line. */
+.action-card {
+  position: relative;
+  padding: 4px 0;
+}
+
+.action-card .action-snippets-summary {
+  min-height: 28px;
+  padding-right: 68px;
+}
+
+.action-card .action-card-tools {
+  position: absolute;
+  top: 5px;
+  right: 0;
+}
+
+.action-list[data-single-kind] .action-kind,
+[data-testid='action-filter-bar'][hidden] {
+  display: none;
 }

@@ -2,7 +2,7 @@
 // clusters: core drawing tools, playback + timeline scrubber, history/fit,
 // and a native `<details>` popover tucking secondary Field & Snap settings.
 
-import React, {useEffect, useRef} from 'react';
+import React, {useRef} from 'react';
 import {FRC_FIELD_PRESETS} from '@shared/frc_fields';
 import type {
   AprilTagMarker,
@@ -10,11 +10,10 @@ import type {
   PlaybackSpeed,
   ToolMode,
 } from '../types';
+import {primaryModLabel} from '../useAutoKeyboardShortcuts';
+import {useDetailsDismiss} from '../useDetailsDismiss';
 import {
-  hasOpenNativeDialog,
-  primaryModLabel,
-} from '../useAutoKeyboardShortcuts';
-import {
+  IconChevronDown,
   IconCursor,
   IconFit,
   IconFlag,
@@ -126,6 +125,13 @@ const TOOL_BUTTONS: ReadonlyArray<{
   },
 ];
 
+// The tools a path is mostly made with. The rest are in the More menu.
+const PRIMARY_TOOLS: ReadonlySet<ToolMode> = new Set([
+  'select',
+  'add_waypoint',
+  'add_event',
+]);
+
 export const FieldToolbar: React.FC<FieldToolbarProps> = ({
   tool,
   isPlaying,
@@ -165,30 +171,12 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
   const customBgInputRef = useRef<HTMLInputElement | null>(null);
   const popoverRef = useRef<HTMLDetailsElement | null>(null);
 
-  useEffect(() => {
-    const closeOnOutsideClick = (e: MouseEvent) => {
-      const el = popoverRef.current;
-      if (!el || !el.open) return;
-      if (e.target instanceof Node && !el.contains(e.target)) {
-        el.open = false;
-      }
-    };
-    const closeOnEscape = (e: KeyboardEvent) => {
-      const el = popoverRef.current;
-      if (el && el.open && e.key === 'Escape' && !hasOpenNativeDialog()) {
-        e.preventDefault();
-        e.stopPropagation();
-        el.open = false;
-        el.querySelector('summary')?.focus();
-      }
-    };
-    document.addEventListener('pointerdown', closeOnOutsideClick);
-    document.addEventListener('keydown', closeOnEscape, true);
-    return () => {
-      document.removeEventListener('pointerdown', closeOnOutsideClick);
-      document.removeEventListener('keydown', closeOnEscape, true);
-    };
-  }, []);
+  useDetailsDismiss(popoverRef);
+  const moreToolsRef = useRef<HTMLDetailsElement | null>(null);
+  useDetailsDismiss(moreToolsRef);
+  const activeMoreTool = TOOL_BUTTONS.find(
+    t => t.id === tool && !PRIMARY_TOOLS.has(t.id),
+  );
 
   const modKey = primaryModLabel();
   const hasActiveFieldSettings = gridSnapM > 0 || angleSnap;
@@ -211,7 +199,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
           role="group"
           aria-label="Drawing tools"
         >
-          {TOOL_BUTTONS.map(({id, label, title, icon: Icon, testId}) => (
+          {TOOL_BUTTONS.filter(t => PRIMARY_TOOLS.has(t.id)).map(({id, label, title, icon: Icon, testId}) => (
             <button
               key={id}
               type="button"
@@ -226,6 +214,36 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
               <span className="toolbar-btn-label">{label}</span>
             </button>
           ))}
+          <details ref={moreToolsRef} className="toolbar-popover">
+            <summary
+              className={`btn btn-compact toolbar-popover-trigger ${activeMoreTool ? 'btn-active' : ''}`}
+              title="More drawing tools"
+              data-testid="more-tools-trigger"
+            >
+              <span>{activeMoreTool?.label ?? 'More'}</span>
+              <IconChevronDown size={13} />
+            </summary>
+            <div className="toolbar-popover-panel toolbar-tools-panel">
+              {TOOL_BUTTONS.filter(t => !PRIMARY_TOOLS.has(t.id)).map(({id, label, title, icon: Icon, testId}) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`btn btn-compact ${tool === id ? 'btn-active' : ''}`}
+                  aria-pressed={tool === id}
+                  aria-label={label}
+                  onClick={() => {
+                    onToolChange(id);
+                    if (moreToolsRef.current) moreToolsRef.current.open = false;
+                  }}
+                  title={title}
+                  data-testid={testId}
+                >
+                  <Icon size={15} />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          </details>
         </div>
       )}
 
@@ -247,26 +265,6 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
               {isPlaying ? 'Pause' : 'Play'}
             </span>
           </button>
-
-          <label className="sr-only" htmlFor="playback-speed-select">
-            Playback speed
-          </label>
-          <select
-            id="playback-speed-select"
-            className="select toolbar-select mono"
-            value={playbackSpeed}
-            onChange={e =>
-              onPlaybackSpeedChange(Number(e.target.value) as PlaybackSpeed)
-            }
-            title="Ghost playback speed"
-            data-testid="playback-speed-select"
-          >
-            {PLAYBACK_SPEEDS.map(sp => (
-              <option key={sp} value={sp}>
-                {sp}x
-              </option>
-            ))}
-          </select>
 
           {safeMaxLen > 0 && (
             <label
@@ -324,39 +322,59 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
             </>
           )}
 
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={onFitView}
-            aria-label="Fit field to view"
-            title="Fit field to view"
-          >
-            <IconFit size={15} />
-          </button>
-
           <details
             ref={popoverRef}
             className="toolbar-popover"
             data-testid="field-snap-popover"
           >
             <summary
-              className="btn btn-compact toolbar-popover-trigger"
+              className="btn btn-icon toolbar-popover-trigger"
               aria-label={
                 hasActiveFieldSettings
                   ? 'Field & Snap (snap active)'
                   : 'Field & Snap'
               }
-              title="Field background, grid snap, angle snap, AprilTags, and path reversal"
+              title="Field, snap, and playback options"
               data-testid="field-snap-trigger"
             >
               <IconSliders size={15} />
-              <span className="toolbar-popover-label">Field &amp; Snap</span>
               {hasActiveFieldSettings && (
                 <span className="toolbar-active-dot" aria-hidden="true" />
               )}
             </summary>
 
             <div className="toolbar-popover-panel">
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={onFitView}
+                aria-label="Fit field to view"
+                data-testid="fit-view-button"
+              >
+                <IconFit size={15} />
+                <span>Fit field to view</span>
+              </button>
+              <div className="field-group">
+                <label className="field-label" htmlFor="playback-speed-select">
+                  <span>Playback speed</span>
+                </label>
+                <select
+                  id="playback-speed-select"
+                  className="select mono"
+                  value={playbackSpeed}
+                  onChange={e =>
+                    onPlaybackSpeedChange(Number(e.target.value) as PlaybackSpeed)
+                  }
+                  title="Ghost playback speed"
+                  data-testid="playback-speed-select"
+                >
+                  {PLAYBACK_SPEEDS.map(sp => (
+                    <option key={sp} value={sp}>
+                      {sp}x
+                    </option>
+                  ))}
+                </select>
+              </div>
               <div className="field-group">
                 <label className="field-label" htmlFor="frc-year-select">
                   <span>FRC season field</span>
@@ -472,7 +490,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
 
               {(onToggleRollout || onToggleSweptEnvelope || (hasKeepouts && onToggleKeepouts)) && (
                 <div className="field-group">
-                  <span className="field-label">Canvas layers</span>
+                  <span className="field-label">Show on the field</span>
                   {onToggleRollout && (
                     <label
                       className="checkbox-row"
@@ -485,7 +503,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                         onChange={onToggleRollout}
                         data-testid="toggle-rollout-layer"
                       />
-                      <span>MPCC rollout track</span>
+                      <span>Predicted drive</span>
                     </label>
                   )}
                   {onToggleSweptEnvelope && (
@@ -500,7 +518,7 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                         onChange={onToggleSweptEnvelope}
                         data-testid="toggle-envelope-layer"
                       />
-                      <span>Swept bumper envelope</span>
+                      <span>Space the bumpers sweep</span>
                     </label>
                   )}
                   {hasKeepouts && onToggleKeepouts && (
@@ -520,6 +538,9 @@ export const FieldToolbar: React.FC<FieldToolbarProps> = ({
                   )}
                 </div>
               )}
+              <p className="field-hint">
+                Drag to reshape. Shift+drag pans, scroll zooms, Space plays.
+              </p>
             </div>
           </details>
         </div>

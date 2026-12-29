@@ -20,6 +20,8 @@ import {
 import {
   drawAprilTags,
   drawFieldBackground,
+  drawLabel,
+  reservePathSpace,
   type CanvasPalette,
 } from '../web/src/components/canvas_field';
 import {drawFieldScene} from '../web/src/components/canvas_draw';
@@ -142,7 +144,7 @@ const TEST_PALETTE: CanvasPalette = {
   gateHeading: '#0f6e3d',
   zoneFill: 'rgba(196, 116, 0, 0.12)',
   zoneHandle: '#8a4b00',
-  fontMono: 'monospace',
+  fontLabel: 'sans-serif',
 };
 
 function makeRecordingCanvasContext() {
@@ -661,53 +663,50 @@ test('drawFieldScene renders dashed ideal centerline, solid rollout, red bumper 
 test('the field background puts Blue at +X and turns the season image to match', () => {
   const [width, height, marginM] = [900, 480, 0.5];
   const proj = computeFieldProjection(width, height, MOCK_FIELD);
-  for (const alliance of ['blue', 'red'] as const) {
-    const calls: {name: string; args: number[]; fillStyle: unknown}[] = [];
-    const ctx = new Proxy(makeRecordingCanvasContext().ctx, {
-      get(target, key) {
-        const value = Reflect.get(target, key) as unknown;
-        if (typeof value !== 'function' && key !== 'drawImage') return value;
-        return (...args: unknown[]) => {
-          calls.push({
-            name: String(key),
-            args: args.filter((a): a is number => typeof a === 'number'),
-            fillStyle: target.fillStyle,
-          });
-          if (typeof value !== 'function') return undefined;
-          return (value as (...a: unknown[]) => unknown).apply(target, args);
-        };
-      },
-      set: (target, key, value) => Reflect.set(target, key, value),
-    });
-    drawFieldBackground({
-      ctx,
-      width,
-      height,
-      proj,
-      pal: TEST_PALETTE,
-      field: MOCK_FIELD,
-      gridSnapM: 0,
-      alliance,
-      flip: 'rotate',
-      fieldImage: {complete: true, naturalWidth: 1} as HTMLImageElement,
-      fieldImageMarginM: marginM,
-      theme: 'dark',
-    });
+  // The background takes no alliance, so a Red path is drawn on the same field.
+  const calls: {name: string; args: number[]; fillStyle: unknown}[] = [];
+  const ctx = new Proxy(makeRecordingCanvasContext().ctx, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown;
+      if (typeof value !== 'function' && key !== 'drawImage') return value;
+      return (...args: unknown[]) => {
+        calls.push({
+          name: String(key),
+          args: args.filter((a): a is number => typeof a === 'number'),
+          fillStyle: target.fillStyle,
+        });
+        if (typeof value !== 'function') return undefined;
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+    set: (target, key, value) => Reflect.set(target, key, value),
+  });
+  drawFieldBackground({
+    ctx,
+    width,
+    height,
+    proj,
+    pal: TEST_PALETTE,
+    field: MOCK_FIELD,
+    gridSnapM: 0,
+    fieldImage: {complete: true, naturalWidth: 1} as HTMLImageElement,
+    fieldImageMarginM: marginM,
+    theme: 'dark',
+  });
 
-    const image = calls.findIndex(c => c.name === 'drawImage');
-    assert.ok(image >= 2);
-    assert.deepEqual(calls[image - 2].args, [width / 2, height / 2]);
-    assert.equal(calls[image - 1].name, 'rotate');
-    assert.equal(calls[image - 1].args[0], Math.PI);
-    const w = (MOCK_FIELD.length_m + 2 * marginM) * proj.scale;
-    const h = (MOCK_FIELD.width_m + 2 * marginM) * proj.scale;
-    assert.deepEqual(calls[image].args, [-w / 2, -h / 2, w, h]);
+  const image = calls.findIndex(c => c.name === 'drawImage');
+  assert.ok(image >= 2);
+  assert.deepEqual(calls[image - 2].args, [width / 2, height / 2]);
+  assert.equal(calls[image - 1].name, 'rotate');
+  assert.equal(calls[image - 1].args[0], Math.PI);
+  const w = (MOCK_FIELD.length_m + 2 * marginM) * proj.scale;
+  const h = (MOCK_FIELD.width_m + 2 * marginM) * proj.scale;
+  assert.deepEqual(calls[image].args, [-w / 2, -h / 2, w, h]);
 
-    const wallX = (color: string) =>
-      calls.find(c => c.name === 'fillRect' && c.fillStyle === color)!.args[0];
-    assert.ok(wallX(TEST_PALETTE.allianceBlue) > width / 2);
-    assert.ok(wallX(TEST_PALETTE.allianceRed) < width / 2);
-  }
+  const wallX = (color: string) =>
+    calls.find(c => c.name === 'fillRect' && c.fillStyle === color)!.args[0];
+  assert.ok(wallX(TEST_PALETTE.allianceBlue) > width / 2);
+  assert.ok(wallX(TEST_PALETTE.allianceRed) < width / 2);
 });
 
 // REQ-DEV-57
@@ -1164,7 +1163,7 @@ test('field background aspect, keepout finiteness/clamping, envelope severity, g
     });
     drawFieldBackground({
       ctx, width, height, proj, pal: TEST_PALETTE, field: MOCK_FIELD,
-      gridSnapM: 0, alliance: 'blue', flip: 'rotate', fieldImage: null,
+      gridSnapM: 0, fieldImage: null,
       fieldImageMarginM: 0, theme: 'light', ...overrides,
     });
     return calls;
@@ -1270,4 +1269,59 @@ test('field background aspect, keepout finiteness/clamping, envelope severity, g
   assert.ok(computeArcTickStepM(0.6, 360) <= 0.25);
   assert.deepEqual(computeFiniteVoltageRangeV([{voltage_v: 12.1}, {voltage_v: Number.NaN}]), {minV: 8, maxV: 13});
   assert.deepEqual(computeFiniteVoltageRangeV([{voltage_v: 13.6}, {voltage_v: 7.4}]), {minV: 7, maxV: 14});
+});
+
+// REQ-DEV-14
+test('a label moves off the path it would have covered', () => {
+  const labelY = (path: {x: number; y: number}[]) => {
+    let y = NaN;
+    const ctx = new Proxy(makeRecordingCanvasContext().ctx, {
+      get: (target, key) =>
+        key === 'fillText'
+          ? (_text: string, _x: number, atY: number) => {
+              y = atY;
+            }
+          : Reflect.get(target, key),
+      set: (target, key, value) => Reflect.set(target, key, value),
+    });
+    const placed: Parameters<typeof reservePathSpace>[1] = [];
+    reservePathSpace(path, placed);
+    drawLabel(ctx, TEST_PALETTE, 'W1', 100, 100, '#fff', 'center', placed);
+    return y;
+  };
+  assert.equal(labelY([]), 100);
+  const line = Array.from({length: 21}, (_, i) => ({x: i * 10, y: 100}));
+  assert.ok(Math.abs(labelY(line) - 100) >= 18);
+});
+
+// REQ-DEV-14
+test('the field names only the point that is selected', () => {
+  const project = createMockProject();
+  const spec = project.paths[0].spec;
+  const textsWith = (selection: Parameters<typeof drawFieldScene>[0]['selection']) => {
+    const rec = makeRecordingCanvasContext();
+    const telemetryClient = new PitTelemetryClient();
+    drawFieldScene({
+      ctx: rec.ctx, width: 900, height: 480,
+      proj: computeFieldProjection(900, 480, MOCK_FIELD),
+      pal: TEST_PALETTE, field: MOCK_FIELD, spec,
+      evaluation: createMockPathEvaluation(spec), rollout: null,
+      routineEval: null, robotFootprint: DEFAULT_ROBOT_FOOTPRINT,
+      apriltags: [], fieldKeepouts: [], showAprilTags: false,
+      showRollout: false, showSweptEnvelope: false, showKeepouts: false,
+      gridSnapM: 0, alliance: 'blue', flip: 'rotate', selection, scrubS: 0,
+      showLiveTrail: false, telemetry: OFFLINE_TELEMETRY,
+      trail: telemetryClient.trail,
+    });
+    telemetryClient.dispose();
+    return rec.texts;
+  };
+  const isWaypointName = (t: string) => /^W\d/.test(t);
+  assert.deepEqual(textsWith(null).filter(isWaypointName), []);
+  assert.ok(!textsWith(null).includes(spec.events[0].name));
+  assert.equal(
+    textsWith({kind: 'waypoint', index: 1}).filter(isWaypointName).length,
+    1,
+  );
+  assert.ok(textsWith({kind: 'event', index: 0}).includes(spec.events[0].name));
 });

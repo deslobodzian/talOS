@@ -100,6 +100,9 @@ struct WorkspaceState {
   // Empty without an autonomous subsystem.
   std::optional<AutoDriveLimits> auto_drive_limits;
   double autonomous_period_s = kDefaultAutonomousPeriodS;
+  // autonomous.toml's default_routine, the one the robot starts on. Empty when
+  // it names none.
+  std::string default_routine;
   double non_drive_current_a = 18.0;
   RobotFootprint robot_footprint{};
   std::vector<std::string> subsystems;

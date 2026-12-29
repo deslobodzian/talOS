@@ -94,7 +94,6 @@ test('PathSettingsInspector renders MPCC rollout summary, lag assumption badge, 
         baseDynamics={project.dynamics}
         dynamicsOverride={{}}
         baseRobotFootprint={project.robot_footprint}
-        autonomousPeriodS={project.autonomous_period_s}
         isViewerMode={false}
         onMutateSpec={noop}
         onDynamicsOverrideChange={noop}

@@ -109,7 +109,7 @@ export const LeftRail: React.FC<LeftRailProps> = props => {
     {id: 'paths', label: 'Paths'},
     {
       id: 'actions',
-      label: `Actions${unboundCount > 0 ? ` (${unboundCount})` : ''}`,
+      label: 'Actions',
     },
     {id: 'diff', label: 'TOML'},
   ];
@@ -140,6 +140,14 @@ export const LeftRail: React.FC<LeftRailProps> = props => {
               data-testid={`tab-${id}`}
             >
               {label}
+              {id === 'actions' && unboundCount > 0 && (
+                <span
+                  className="tab-alert"
+                  title={`${unboundCount} not registered on the robot`}
+                >
+                  {unboundCount}
+                </span>
+              )}
             </button>
           );
         })}

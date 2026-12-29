@@ -104,6 +104,10 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
     });
   }
 
+  // With one kind of action there is nothing to filter or tell apart.
+  const shownTabs = filterTabs.filter(t => t.key === 'all' || t.count > 0);
+  const isSingleKind = shownTabs.length <= 2 && unboundCount === 0;
+
   const effectiveFilter: ActionFilterKind = filterTabs.some(
     t => t.key === activeFilter,
   )
@@ -184,7 +188,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
           in Python (<span className="mono">DynamicActionSpec</span>), C++ (
           <span className="mono">ActionRegistry</span>), or{' '}
           <span className="mono">autonomous.toml</span>. Open{' '}
-          <strong>Code snippets</strong> on a card below to register one.
+          an action below to register one.
         </div>
       )}
 
@@ -216,8 +220,9 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
             role="group"
             aria-label="Filter actions by source kind"
             data-testid="action-filter-bar"
+            hidden={isSingleKind}
           >
-            {filterTabs.map(tab => (
+            {shownTabs.map(tab => (
               <button
                 key={tab.key}
                 type="button"
@@ -251,7 +256,7 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
           actions found.
         </p>
       ) : (
-        <ul className="action-list" data-testid="actions-catalog-list">
+        <ul className="action-list" data-single-kind={isSingleKind || undefined} data-testid="actions-catalog-list">
           {filteredCatalog.map(entry => {
             const isExpanded = expanded?.name === entry.name;
             const expandedLang: SnippetLang =
@@ -277,91 +282,58 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                 data-kind={entry.kind}
                 data-testid={`action-entry-${entry.name}`}
               >
-                <div className="action-card-head">
-                  <span className="mono action-name">{entry.name}</span>
-                  <span
-                    className="status-tag"
-                    data-tone={actionKindTone(entry.kind)}
-                    data-testid={`action-kind-${entry.name}`}
-                  >
-                    {actionKindLabel(entry.kind)}
-                  </span>
-                </div>
-
-                <p className="action-summary">{entry.summary}</p>
-
-                {entry.requirements.length > 0 && (
-                  <div
-                    className="action-req-row"
-                    data-testid={`action-reqs-${entry.name}`}
-                  >
-                    <span className="action-req-label">Requires</span>
-                    {entry.requirements.map(req => (
-                      <span key={req} className="req-tag mono">
-                        {req}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div className="action-meta-row">
-                  <span className="mono action-loc" title={locText}>
-                    {locText}
-                  </span>
-                  {entry.default_timeout_s !== undefined && (
-                    <span className="action-default-timeout">
-                      {formatDefaultTimeout(entry.default_timeout_s)}
-                    </span>
-                  )}
-                </div>
-
-                <div className="action-usage-row item-meta">
-                  <span>
-                    Used in {entry.pathUsages.length} path
-                    {entry.pathUsages.length === 1 ? '' : 's'} ·{' '}
-                    {entry.routineUsages.length} routine
-                    {entry.routineUsages.length === 1 ? '' : 's'}
-                  </span>
-                </div>
-
-                <div className="action-card-btns">
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    disabled={isViewerMode}
-                    onClick={() => onAddActionToRoutine(entry.name)}
-                    title={
-                      isViewerMode
-                        ? 'Viewer mode is read-only on narrow screens.'
-                        : `Append "do ${entry.name}" to the active routine`
-                    }
-                  >
-                    <IconPlus size={13} />
-                    <span>Add to routine</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-compact"
-                    disabled={isViewerMode}
-                    onClick={() => onPlaceActionOnPath(entry.name)}
-                    title={`Place "${entry.name}" event marker at current scrub distance`}
-                  >
-                    <IconFlag size={13} />
-                    <span>Add to path</span>
-                  </button>
-                </div>
-
                 <details
                   className="action-snippets-disclosure"
                   open={isExpanded || undefined}
                 >
                   <summary className="action-snippets-summary">
-                    <span>Code snippets</span>
+                    <span className="mono action-name">{entry.name}</span>
+                    <span
+                      className="action-kind"
+                      data-tone={actionKindTone(entry.kind)}
+                      data-testid={`action-kind-${entry.name}`}
+                    >
+                      {actionKindLabel(entry.kind)}
+                    </span>
                     <span className="dyn-chevron" aria-hidden="true">
                       <IconChevronDown size={14} />
                     </span>
                   </summary>
                   <div className="action-snippets-body">
+                    <p className="action-summary">{entry.summary}</p>
+                    {entry.requirements.length > 0 && (
+                      <div
+                        className="action-req-row"
+                        data-testid={`action-reqs-${entry.name}`}
+                      >
+                        <span className="action-req-label">Requires</span>
+                        {entry.requirements.map(req => (
+                          <span key={req} className="req-tag mono">
+                            {req}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="action-meta-row">
+                      <span className="mono action-loc" title={locText}>
+                        {locText}
+                      </span>
+                      {entry.default_timeout_s !== undefined && (
+                        <span className="action-default-timeout">
+                          {formatDefaultTimeout(entry.default_timeout_s)}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="action-usage-row item-meta">
+                      <span>
+                        Used in {entry.pathUsages.length} path
+                        {entry.pathUsages.length === 1 ? '' : 's'} ·{' '}
+                        {entry.routineUsages.length} routine
+                        {entry.routineUsages.length === 1 ? '' : 's'}
+                      </span>
+                    </div>
                     <div className="action-card-btns">
                       <button
                         type="button"
@@ -397,6 +369,32 @@ export const ActionsTab: React.FC<ActionsTabProps> = ({
                     )}
                   </div>
                 </details>
+                <span className="action-card-tools">
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    disabled={isViewerMode}
+                    onClick={() => onAddActionToRoutine(entry.name)}
+                    aria-label={`Add ${entry.name} to the routine`}
+                    title={
+                      isViewerMode
+                        ? 'Viewer mode is read-only on narrow screens.'
+                        : 'Add as the last step of the routine'
+                    }
+                  >
+                    <IconPlus size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    disabled={isViewerMode}
+                    onClick={() => onPlaceActionOnPath(entry.name)}
+                    aria-label={`Run ${entry.name} along the path`}
+                    title="Start it on the path, where the robot preview is"
+                  >
+                    <IconFlag size={13} />
+                  </button>
+                </span>
               </li>
             );
           })}

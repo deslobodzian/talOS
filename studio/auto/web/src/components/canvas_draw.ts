@@ -38,6 +38,7 @@ import {
   drawAprilTags,
   drawFieldBackground,
   drawLabel,
+  reservePathSpace,
   drawObstacles,
   type LabelBox,
   readCanvasPalette,
@@ -108,7 +109,6 @@ const HEADING_KNOB_RADIUS_PX = 4.5;
 
 function drawRoutineOverlay(
   params: DrawFieldParams,
-  halfWidM: number,
   isEvalStale: boolean,
   placedLabels: LabelBox[],
 ): void {
@@ -129,20 +129,6 @@ function drawRoutineOverlay(
         else ctx.lineTo(pt.x, pt.y);
       });
       ctx.stroke();
-      const mid = seg.samples[Math.floor(seg.samples.length / 2)];
-      if (mid) {
-        const mp = fieldToCanvas(mid.x_m, mid.y_m, proj);
-        drawLabel(
-          ctx,
-          pal,
-          seg.target,
-          mp.x,
-          mp.y - 6,
-          pal.routineGhost,
-          'center',
-          placedLabels,
-        );
-      }
     }
     ctx.restore();
 
@@ -195,17 +181,6 @@ function drawRoutineOverlay(
     ctx.closePath();
     ctx.stroke();
     ctx.restore();
-    const startLabelOffsetPx = Math.max(24, halfWidM * proj.scale + 10);
-    drawLabel(
-      ctx,
-      pal,
-      'START',
-      sc.x,
-      sc.y - startLabelOffsetPx,
-      pal.startPose,
-      'center',
-      placedLabels,
-    );
   }
 }
 
@@ -255,7 +230,7 @@ function drawEventMarkers(
 ): void {
   const {ctx, proj, pal, spec, evaluation, selection} = params;
   const markers = resolveEventMarkers(spec.events, evaluation);
-  markers.forEach((m, i) => {
+  markers.forEach(m => {
     const c = fieldToCanvas(m.x_m, m.y_m, proj);
     const isSel = selection?.kind === 'event' && selection.index === m.specIndex;
     ctx.save();
@@ -273,8 +248,9 @@ function drawEventMarkers(
     ctx.fill();
     ctx.stroke();
     ctx.restore();
-    const evY = i % 2 === 0 ? c.y - 12 : c.y + 19;
-    drawLabel(ctx, pal, m.name, c.x, evY, pal.event, 'center', placedLabels);
+    if (isSel) {
+      drawLabel(ctx, pal, m.name, c.x, c.y - 12, pal.event, 'center', placedLabels);
+    }
   });
 }
 
@@ -373,6 +349,8 @@ function drawWaypoints(
     ctx.fill();
     ctx.stroke();
 
+    // Named only while selected, so a busy path stays readable.
+    if (!isSel) return;
     const dwellSuffix =
       wp.stop && wp.stop_dwell_s && wp.stop_dwell_s > 0
         ? ` (${wp.stop_dwell_s.toFixed(2)}s)`
@@ -457,6 +435,22 @@ export function drawFieldScene(params: DrawFieldParams): void {
   const modules =
     fp.modules.length > 0 ? fp.modules : DEFAULT_ROBOT_FOOTPRINT.modules;
   const placedLabels: LabelBox[] = [];
+  reservePathSpace(
+    (evaluation?.samples ?? []).map(s => fieldToCanvas(s.x_m, s.y_m, proj)),
+    placedLabels,
+  );
+  // The robot preview rests at the start and would cover a label there.
+  const start = evaluation?.samples[0];
+  if (start) {
+    const c = fieldToCanvas(start.x_m, start.y_m, proj);
+    const halfPx = Math.max(halfLenM, halfWidM) * proj.scale;
+    placedLabels.push({
+      x: c.x - halfPx,
+      y: c.y - halfPx,
+      w: halfPx * 2,
+      h: halfPx * 2,
+    });
+  }
   const hasRolloutTrack = Boolean(
     showRollout && rollout && rollout.samples.length >= 2,
   );
@@ -477,8 +471,6 @@ export function drawFieldScene(params: DrawFieldParams): void {
     pal,
     field,
     gridSnapM,
-    alliance,
-    flip,
     fieldImage,
     fieldImageMarginM,
     fieldImageIsCustom,
@@ -508,7 +500,7 @@ export function drawFieldScene(params: DrawFieldParams): void {
   const maxHalfDimM = Math.max(halfLenM, halfWidM);
 
   // 4. Multi-path routine ghost segments, start_pose & discontinuity bridges
-  drawRoutineOverlay(params, maxHalfDimM, isEvalStale, placedLabels);
+  drawRoutineOverlay(params, isEvalStale, placedLabels);
 
   // 5. Real variable-width corridor ribbon, zones, swept bumper envelope,
   //    dashed ideal centerline & solid predicted MPCC rollout track

@@ -1,17 +1,17 @@
-// Calm single-row operational header:
-//   - Left: Routine · Path title (full disk path in tooltip), one unified
-//     save status pill, and unmistakable Save path / Save routine / Reload actions
-//   - Center: Full routine total duration (THE sole 3x+ display reading) +
-//     configured autonomous period budget and active path duration
-//   - Right: Blue/Red alliance switch, Flip symmetry, unified Pit connection
-//     button (folding link & config hash status neatly), and Theme toggle
+// The top bar, one row:
+//   - left: the routine and path being edited, whether they are saved, and the
+//     save and reload actions
+//   - center: the routine's driving time against the autonomous period
+//   - right: alliance, the robot connection, and a settings menu for what is set
+//     once (alliance symmetry, theme)
 
-import React from 'react';
+import React, {useRef} from 'react';
 import {
   formatDemoBannerCopy,
   resolveAutonomousPeriodS,
 } from '../path_helpers';
 import {primaryModLabel} from '../useAutoKeyboardShortcuts';
+import {useDetailsDismiss} from '../useDetailsDismiss';
 import type {
   Alliance,
   AllianceFlip,
@@ -25,6 +25,7 @@ import {
   IconRadio,
   IconRefresh,
   IconSave,
+  IconSliders,
   IconSun,
 } from './Icons';
 
@@ -47,6 +48,8 @@ export interface HeaderBarProps {
   cycleDurationS: number | null;
   routineDurationS?: number | null;
   routineEstimated?: boolean;
+  // The routine runs actions whose length is unknown, so its time leaves them out.
+  hasUntimedActions?: boolean;
   autonomousPeriodS?: number;
   telemetry: TelemetryConnectionState;
   robotManifest: RobotManifestResponse | null;
@@ -144,6 +147,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   cycleDurationS,
   routineDurationS = null,
   routineEstimated = false,
+  hasUntimedActions = false,
   autonomousPeriodS,
   telemetry,
   robotManifest,
@@ -159,6 +163,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onThemeToggle,
   onOpenPitDialog,
 }) => {
+  const settingsRef = useRef<HTMLDetailsElement | null>(null);
+  useDetailsDismiss(settingsRef);
   const budgetS = resolveAutonomousPeriodS(autonomousPeriodS);
   const headlineDurationS =
     routineDurationS !== null && Number.isFinite(routineDurationS)
@@ -247,7 +253,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           ? 'ok'
           : 'neutral';
   const pitTitleParts = [
-    `Pit telemetry: ${telemetry.error ?? linkLabel}`,
+    `Robot telemetry: ${telemetry.error ?? linkLabel}`,
     configComparison ? configComparison.detail : null,
   ].filter(Boolean);
 
@@ -257,16 +263,32 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
     ? 'Demo mode is read-only — run auto_builder with --robot-dir to save to disk, or use Export in Paths.'
     : `Save active path (${filePath}) to disk (${modKey}+S)`;
 
+  const cycleTitle = [
+    hasUntimedActions
+      ? 'Driving time only: how long an action takes is known when it runs'
+      : null,
+    routineDurationS !== null &&
+    cycleDurationS !== null &&
+    Number.isFinite(cycleDurationS)
+      ? `Path ${cycleDurationS.toFixed(2)} s`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   return (
     <header className="app-header">
       <div className="header-identity">
+        <span className="header-brand">
+          talOS <strong>Auto</strong>
+        </span>
         <div className="header-title-group">
           <h1
             className="header-title"
             title={
               hasProject
                 ? `${routineName} · ${pathName} (${filePath})`
-                : 'Autonomous Path Builder'
+                : 'Auto Builder'
             }
           >
             <span>{routineName}</span>
@@ -277,7 +299,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           </h1>
           <div className="header-path-row">
             <span
-              className="status-tag"
+              className="save-state"
               data-tone={saveTone}
               data-testid="save-state"
               title={saveStateTitle}
@@ -319,23 +341,6 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               <span>Save routine</span>
             </button>
           )}
-
-          {onReload && hasProject && !isDemo && (
-            <button
-              type="button"
-              className="btn btn-compact"
-              onClick={onReload}
-              disabled={isReloading || isSaving}
-              title="Reload paths, routines, and config from disk"
-              aria-label={
-                isReloading ? 'Reloading…' : 'Reload workspace from disk'
-              }
-              data-testid="reload-button"
-            >
-              <IconRefresh size={15} />
-              <span>{isReloading ? 'Reloading…' : 'Reload'}</span>
-            </button>
-          )}
         </div>
       </div>
 
@@ -343,6 +348,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         className="cycle-readout"
         data-stale={hasBackendError || undefined}
         aria-label="Autonomous cycle time"
+        title={cycleTitle}
       >
         <div className="cycle-primary-row">
           <span
@@ -375,20 +381,9 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </div>
         <div className="cycle-meta">
           <span className="cycle-sub mono" data-testid="cycle-budget-label">
-            of {budgetS.toFixed(2)} s{routineEstimated ? ' (est.)' : ''}
+            {hasUntimedActions ? 'driving, ' : ''}of {budgetS.toFixed(2)} s
+            {routineEstimated && !hasUntimedActions ? ' (est.)' : ''}
           </span>
-          {routineDurationS !== null &&
-            cycleDurationS !== null &&
-            Number.isFinite(cycleDurationS) && (
-              <>
-                <span className="cycle-sep" aria-hidden="true">
-                  ·
-                </span>
-                <span className="cycle-sub mono" data-testid="path-duration-sub">
-                  Path {cycleDurationS.toFixed(2)} s
-                </span>
-              </>
-            )}
         </div>
       </div>
 
@@ -419,37 +414,18 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             </button>
           </div>
 
-          {onFlipChange && (
-            <>
-              <label className="sr-only" htmlFor="flip-symmetry-select">
-                Alliance flip symmetry
-              </label>
-              <select
-                id="flip-symmetry-select"
-                className="select header-flip-select"
-                value={flip}
-                onChange={e => onFlipChange(e.target.value as AllianceFlip)}
-                title="Field alliance symmetry (Rotate 180° or Mirror across centerline)"
-                data-testid="flip-symmetry-select"
-              >
-                <option value="rotate">Rotate 180°</option>
-                <option value="mirror">Mirror</option>
-              </select>
-            </>
-          )}
-
           <button
             type="button"
             className="btn btn-compact pit-pill-btn"
             data-tone={pitTone}
             onClick={onOpenPitDialog}
             title={pitTitleParts.join(' · ')}
-            aria-label={`Pit — ${linkLabel}${configComparison ? `, ${configComparison.label}` : ''}`}
+            aria-label={`Robot — ${linkLabel}${configComparison ? `, ${configComparison.label}` : ''}`}
             data-testid="pit-overlay-button"
           >
             <span className="status-dot" aria-hidden="true" />
             <IconRadio size={15} />
-            <span>Pit</span>
+            <span>Robot</span>
             {telemetry.status !== 'offline' && (
               <span
                 className="pit-pill-meta mono"
@@ -475,16 +451,65 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
             )}
           </button>
 
-          <button
-            type="button"
-            className="btn btn-icon"
-            onClick={onThemeToggle}
-            aria-label={`Switch to ${theme === 'light' ? 'dark pit' : 'light gym'} theme`}
-            title={`Theme: ${theme === 'light' ? 'Light (bright gym)' : 'Dark (dim pit)'}`}
-            data-testid="theme-toggle"
-          >
-            {theme === 'light' ? <IconMoon size={16} /> : <IconSun size={16} />}
-          </button>
+          <details ref={settingsRef} className="toolbar-popover">
+            <summary
+              className="btn btn-icon toolbar-popover-trigger"
+              aria-label="Settings"
+              title="Settings"
+              data-testid="header-settings"
+            >
+              <IconSliders size={15} />
+            </summary>
+            <div className="toolbar-popover-panel">
+              {onReload && hasProject && !isDemo && (
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  onClick={onReload}
+                  disabled={isReloading || isSaving}
+                  title="Reload paths, routines, and config from disk"
+                  aria-label={
+                    isReloading ? 'Reloading…' : 'Reload workspace from disk'
+                  }
+                  data-testid="reload-button"
+                >
+                  <IconRefresh size={15} />
+                  <span>{isReloading ? 'Reloading…' : 'Reload from disk'}</span>
+                </button>
+              )}
+              {onFlipChange && (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="flip-symmetry-select">
+                    <span>Red side of the field</span>
+                  </label>
+                  <select
+                    id="flip-symmetry-select"
+                    className="select"
+                    value={flip}
+                    onChange={e => onFlipChange(e.target.value as AllianceFlip)}
+                    data-testid="flip-symmetry-select"
+                  >
+                    <option value="rotate">Rotate 180°</option>
+                    <option value="mirror">Mirror</option>
+                  </select>
+                  <p className="field-hint">
+                    How a Blue path is turned into a Red one.
+                  </p>
+                </div>
+              )}
+              <button
+                type="button"
+                className="btn btn-compact"
+                onClick={onThemeToggle}
+                data-testid="theme-toggle"
+              >
+                {theme === 'light' ? <IconMoon size={15} /> : <IconSun size={15} />}
+                <span>
+                  {theme === 'light' ? 'Dark theme' : 'Light theme'}
+                </span>
+              </button>
+            </div>
+          </details>
         </div>
       </div>
     </header>

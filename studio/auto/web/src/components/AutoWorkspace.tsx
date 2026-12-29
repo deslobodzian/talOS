@@ -1,7 +1,7 @@
 // Main three-column workspace shell: LeftRail (routine/paths/actions/TOML),
 // central FieldCanvas + TractionStrip stage, and RightInspector.
 
-import React from 'react';
+import React, {useState} from 'react';
 import type {ActionCatalogEntry} from '../action_catalog';
 import {
   DEFAULT_ROBOT_FOOTPRINT,
@@ -12,7 +12,7 @@ import {
   insertWaypointAfter,
   resolveHardwareMaxModuleSpeedMps,
 } from '../path_helpers';
-import {extractMotionPathName} from '../step_labels';
+import {extractMotionPathName, firstPathIndexOf} from '../step_labels';
 import type {PitTelemetryClient} from '../telemetry_client';
 import type {
   Alliance,
@@ -40,6 +40,7 @@ import {
 } from '../usePathController';
 import type {useRoutineController} from '../useRoutineController';
 import {FieldCanvas} from './FieldCanvas';
+import {IconChevronDown} from './Icons';
 import {LeftRail} from './LeftRail';
 import {RightInspector} from './RightInspector';
 import {TractionStrip} from './TractionStrip';
@@ -155,6 +156,7 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
   onRolloutSettingsChange,
   onRequestStampPose,
 }) => {
+  const [graphOpen, setGraphOpen] = useState(false);
   const baseRobotFootprint = project.robot_footprint ?? DEFAULT_ROBOT_FOOTPRINT;
   const effectiveRobotFootprint = resolveEffectiveRobotFootprint(
     baseRobotFootprint,
@@ -187,6 +189,16 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       onTabChange={onLeftTabChange}
       onSelectRoutine={idx => {
         routineCtrl.setActiveRoutineIndex(idx);
+        // Show a path the routine drives, unless one is already open.
+        const steps = routineCtrl.routines[idx]?.steps ?? [];
+        const openName = activeSpec.name;
+        const firstIdx = firstPathIndexOf(steps, pathCtrl.paths);
+        if (
+          firstIdx >= 0 &&
+          !steps.some(step => extractMotionPathName(step) === openName)
+        ) {
+          pathCtrl.selectPath(firstIdx);
+        }
         onSelect(null);
       }}
       onCreateRoutine={() => {
@@ -337,23 +349,38 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
         onRequestStampPose={onRequestStampPose}
       />
 
-      <TractionStrip
-        evaluation={evaluation}
-        events={activeSpec.events}
-        hardwareCapMps={
-          resolveHardwareMaxModuleSpeedMps(
-            project.dynamics,
-            dynamicsOverride,
-            evaluation,
-          ).effectiveCapMps
-        }
-        isStale={isEvalStale}
-        scrubS={scrubS}
-        scrubT={scrubT}
-        theme={theme}
-        onScrubSChange={onScrubSChange}
-        onSelectEvent={idx => onSelect({kind: 'event', index: idx})}
-      />
+      <details
+        className="strip-drawer"
+        open={graphOpen}
+        onToggle={e => setGraphOpen(e.currentTarget.open)}
+        data-testid="graph-drawer"
+      >
+        <summary>
+          <span className="dyn-chevron" aria-hidden="true">
+            <IconChevronDown size={14} />
+          </span>
+          <span>Speed and grip</span>
+        </summary>
+        {graphOpen && (
+          <TractionStrip
+            evaluation={evaluation}
+            events={activeSpec.events}
+            hardwareCapMps={
+              resolveHardwareMaxModuleSpeedMps(
+                project.dynamics,
+                dynamicsOverride,
+                evaluation,
+              ).effectiveCapMps
+            }
+            isStale={isEvalStale}
+            scrubS={scrubS}
+            scrubT={scrubT}
+            theme={theme}
+            onScrubSChange={onScrubSChange}
+            onSelectEvent={idx => onSelect({kind: 'event', index: idx})}
+          />
+        )}
+      </details>
     </main>
 
     <RightInspector
@@ -374,7 +401,6 @@ export const AutoWorkspace: React.FC<AutoWorkspaceProps> = ({
       dynamicsOverride={dynamicsOverride}
       baseRobotFootprint={baseRobotFootprint}
       footprintOverride={footprintOverride}
-      autonomousPeriodS={project.autonomous_period_s}
       alliance={alliance}
       selection={selection}
       isViewerMode={isViewerMode}

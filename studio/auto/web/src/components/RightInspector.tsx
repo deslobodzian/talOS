@@ -327,7 +327,6 @@ export interface RightInspectorProps {
   dynamicsOverride: DynamicsOverride;
   baseRobotFootprint?: RobotFootprint;
   footprintOverride?: RobotFootprintOverride;
-  autonomousPeriodS?: number;
   alliance: Alliance;
   selection: Selection;
   isViewerMode: boolean;
@@ -363,7 +362,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   dynamicsOverride,
   baseRobotFootprint,
   footprintOverride,
-  autonomousPeriodS,
   alliance,
   selection,
   isViewerMode,
@@ -455,7 +453,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             dynamicsOverride={dynamicsOverride}
             baseRobotFootprint={baseRobotFootprint}
             footprintOverride={footprintOverride}
-            autonomousPeriodS={autonomousPeriodS}
             isViewerMode={isViewerMode}
             onMutateSpec={onMutateSpec}
             onDynamicsOverrideChange={onDynamicsOverrideChange}

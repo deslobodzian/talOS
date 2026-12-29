@@ -17,6 +17,7 @@ import {
   parsePathJson,
   pathSpecHash,
 } from './path_schema';
+import {firstPathIndexOf} from './step_labels';
 import {primaryModLabel} from './useAutoKeyboardShortcuts';
 import type {
   DiskConflictDetail,
@@ -406,7 +407,14 @@ export function usePathController(params: UsePathControllerParams) {
       const preservedIdx = preserveFilePath
         ? loaded.paths.findIndex(p => p.file_path === preserveFilePath)
         : -1;
-      setActivePathIndex(preservedIdx >= 0 ? preservedIdx : 0);
+      const starting = loaded.routines.find(
+        r => r.name === loaded.default_routine,
+      );
+      setActivePathIndex(
+        preservedIdx >= 0
+          ? preservedIdx
+          : Math.max(0, firstPathIndexOf(starting?.steps ?? [], loaded.paths)),
+      );
       setImportError(null);
     },
     [],

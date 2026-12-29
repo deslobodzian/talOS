@@ -34,6 +34,10 @@ function warningToneForKind(kind: string): 'error' | 'warn' {
   return 'warn';
 }
 
+// The solver slowing a path to what the robot can do is how it works, not a
+// fault. Path settings says how much, and the field draws those stretches amber.
+const INFORMATIONAL_KIND = 'speed_clamped';
+
 interface WarningEntry {
   key: string;
   tone: 'error' | 'warn';
@@ -42,6 +46,20 @@ interface WarningEntry {
   s_m?: number;
   stepIndex?: number;
 }
+
+// Color marks the severity on screen; a screen reader gets it as a word.
+const WarningText: React.FC<{item: WarningEntry}> = ({item}) => {
+  const severity = item.tone === 'error' ? 'Error' : 'Warn';
+  return (
+    <>
+      <span className="sr-only">{`${severity}: ${item.source}:`}</span>
+      <span className="warning-chip-source" aria-hidden="true">
+        {item.source}
+      </span>
+      <span>{item.message}</span>
+    </>
+  );
+};
 
 export const WarningsPanel: React.FC<WarningsPanelProps> = ({
   loadWarnings,
@@ -65,6 +83,7 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
   });
 
   (evaluation?.warnings ?? []).forEach((w, i) => {
+    if (w.kind === INFORMATIONAL_KIND) return;
     items.push({
       key: `eval-${i}-${w.kind}`,
       tone: warningToneForKind(w.kind),
@@ -100,6 +119,7 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
   });
 
   (routineEval?.warnings ?? []).forEach((w, i) => {
+    if (w.kind === INFORMATIONAL_KIND) return;
     // Avoid duplicating identical path-level messages already surfaced from active path eval.
     if (items.some(existing => existing.message === w.message)) return;
     items.push({
@@ -161,10 +181,7 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
                   }}
                   title="Click to jump to this warning"
                 >
-                  <span className="mono">
-                    {item.tone === 'error' ? 'Error:' : 'Warn:'} {item.source}:
-                  </span>{' '}
-                  {item.message}
+                  <WarningText item={item} />
                 </button>
               );
             }
@@ -174,10 +191,7 @@ export const WarningsPanel: React.FC<WarningsPanelProps> = ({
                 className="warning-chip"
                 data-tone={item.tone}
               >
-                <span className="mono">
-                  {item.tone === 'error' ? 'Error:' : 'Warn:'} {item.source}:
-                </span>{' '}
-                {item.message}
+                <WarningText item={item} />
               </span>
             );
           })}
