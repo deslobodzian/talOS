@@ -7,8 +7,10 @@
  */
 
 #include <App.h>
+#ifndef _WIN32
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -213,7 +215,9 @@ struct Bridge {
 
 // OS, shared-memory, and bounded-file utilities (bridge_runtime.cc).
 bool LoopbackPortHeld(int port);
+#ifndef _WIN32
 int OpenShmReadOnly(const std::string& segment);
+#endif
 std::string ReadManifest(const std::string& path);
 std::optional<std::uint64_t> SegmentId(const std::string& segment);
 

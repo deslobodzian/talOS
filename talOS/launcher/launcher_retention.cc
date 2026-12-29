@@ -2,7 +2,17 @@
 // classify and prune earlier sessions under the log root before the new
 // session's directory is created.
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -159,8 +169,13 @@ uint64_t FreeFloor(const config::RobotConfig& config, std::size_t roster) {
 
 // Whether `error` says the filesystem has no room (ENOSPC, EDQUOT).
 bool IsNoRoom(const std::error_code& error) {
-  return error == std::errc::no_space_on_device ||
-         error == std::error_condition{EDQUOT, std::generic_category()};
+  if (error == std::errc::no_space_on_device) return true;
+#ifdef EDQUOT
+  if (error == std::error_condition{EDQUOT, std::generic_category()}) {
+    return true;
+  }
+#endif
+  return false;
 }
 
 // Where retention moves a session directory to remove it:
@@ -556,6 +571,24 @@ bool Launcher::CreateSessionDirectory(const config::RobotConfig& config,
 }
 
 bool Launcher::LockSharesLogFilesystem() const {
+#ifdef _WIN32
+  std::error_code ec;
+  const std::filesystem::path lock_abs =
+      std::filesystem::absolute(introspect::LockDirectory(), ec);
+  if (ec) return false;
+  std::filesystem::path log_dir =
+      std::filesystem::path{options_.output_dir}.parent_path();
+  const std::filesystem::path log_abs = std::filesystem::absolute(log_dir, ec);
+  if (ec) return false;
+  wchar_t lock_vol[MAX_PATH]{};
+  wchar_t log_vol[MAX_PATH]{};
+  if (!::GetVolumePathNameW(lock_abs.c_str(), lock_vol, MAX_PATH) ||
+      !::GetVolumePathNameW(log_abs.c_str(), log_vol, MAX_PATH)) {
+    return ::_wcsicmp(lock_abs.root_name().c_str(),
+                      log_abs.root_name().c_str()) == 0;
+  }
+  return ::_wcsicmp(lock_vol, log_vol) == 0;
+#else
   struct stat lock_dir {};
   if (::stat(introspect::LockDirectory().c_str(), &lock_dir) != 0) return false;
   std::filesystem::path dir =
@@ -580,6 +613,7 @@ bool Launcher::LockSharesLogFilesystem() const {
     }
   }
   return lock_dir.st_dev == log_dir.st_dev;
+#endif
 }
 
 namespace internal {

@@ -15,8 +15,6 @@
 // nodes drop (catching session end and immediate unlink+replace), and reprobe
 // an empty segment at most once per kZeroInodeEmptyReprobeNs.
 
-#include <sys/types.h>
-
 #include <cstdint>
 #include <optional>
 
@@ -25,15 +23,15 @@ namespace studio::bridge_internal {
 inline constexpr std::int64_t kZeroInodeEmptyReprobeNs = 1'000'000'000;
 
 struct RegistryIdentity {
-  dev_t dev{0};
-  ino_t ino{0};
+  std::uint64_t dev{0};
+  std::uint64_t ino{0};
   bool valid() const noexcept { return dev != 0 || ino != 0; }
   bool operator==(const RegistryIdentity&) const = default;
 };
 
 struct RegistrySyncState {
   std::optional<RegistryIdentity> identity;
-  off_t mapped_size_bytes{0};
+  std::int64_t mapped_size_bytes{0};
   bool had_live_nodes{false};
   std::int64_t reprobe_due_ns{0};
 
@@ -48,7 +46,7 @@ struct RegistrySyncState {
 struct RegistrySyncProbe {
   bool has_mapping{false};
   RegistryIdentity observed_identity{};
-  off_t observed_size_bytes{0};
+  std::int64_t observed_size_bytes{0};
   bool mapped_layout_valid{false};
   bool mapped_has_live_nodes{false};
   std::int64_t now_ns{0};

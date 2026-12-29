@@ -283,7 +283,9 @@ int Run(int argc, char** argv) {
 int main(int argc, char** argv) {
   // Peer resets during /api/robot/manifest fetch or abrupt browser disconnects
   // must return EPIPE rather than terminating the server process.
+#ifdef SIGPIPE
   std::signal(SIGPIPE, SIG_IGN);
+#endif
   try {
     return Run(argc, argv);
   } catch (const std::exception& e) {

@@ -1,5 +1,7 @@
 #include <App.h>
+#ifndef _WIN32
 #include <sys/socket.h>
+#endif
 
 #include <atomic>
 #include <cerrno>

@@ -1,6 +1,16 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -273,12 +283,28 @@ std::vector<std::string> SessionLogFiles(const fs::path& dir) {
     std::error_code entry_ec;
     const fs::file_status st = it->symlink_status(entry_ec);
     if (entry_ec || fs::is_symlink(st) || !fs::is_regular_file(st)) continue;
+#ifdef _WIN32
+    HANDLE handle = ::CreateFileW(
+        it->path().c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (handle == INVALID_HANDLE_VALUE) continue;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool regular =
+        (::GetFileType(handle) == FILE_TYPE_DISK) &&
+        ::GetFileInformationByHandle(handle, &info) &&
+        (info.dwFileAttributes &
+         (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+    ::CloseHandle(handle);
+#else
     const int fd = ::open(it->path().c_str(),
                           O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) continue;
     struct stat sb {};
     const bool regular = (::fstat(fd, &sb) == 0) && S_ISREG(sb.st_mode);
     ::close(fd);
+#endif
     if (!regular) continue;
     paths.push_back(it->path().string());
   }

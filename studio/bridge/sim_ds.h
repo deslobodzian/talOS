@@ -83,7 +83,7 @@ class SimDsClient {
   SimDsClient() = default;
   SimDsClient(const SimDsClient&) = delete;
   SimDsClient& operator=(const SimDsClient&) = delete;
-  ~SimDsClient() = default;
+  ~SimDsClient();
 
   // Configures the client. Opens NO socket if `!options.simulation` or if
   // neither `port` nor `port_file` is provided (REQ-SAFE-35).
@@ -91,7 +91,11 @@ class SimDsClient {
 
   bool simulation() const noexcept { return simulation_; }
   bool configured() const noexcept { return configured_; }
+#ifdef _WIN32
+  bool has_socket() const noexcept { return sock_ != kInvalidWinSocket; }
+#else
   bool has_socket() const noexcept { return sock_.valid(); }
+#endif
   std::uint64_t last_sequence() const noexcept { return last_sequence_; }
   std::uint64_t last_reset_nonce() const noexcept { return reset_nonce_; }
   std::uint64_t port_file_reads() const noexcept { return port_file_reads_; }
@@ -143,7 +147,13 @@ class SimDsClient {
   double field_width_m_{0.0};
   mutable PortFileCache port_cache_{};
   mutable std::uint64_t port_file_reads_{0};
+#ifdef _WIN32
+  static constexpr std::uintptr_t kInvalidWinSocket = ~std::uintptr_t{0};
+  std::uintptr_t sock_{kInvalidWinSocket};
+  void CloseSocket() noexcept;
+#else
   studio::http::ScopedFd sock_;
+#endif
   talos::driver_station::ModeTracker mode_tracker_;
   std::uint64_t sequence_{0};
   std::uint64_t last_sequence_{0};

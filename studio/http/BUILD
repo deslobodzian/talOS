@@ -80,6 +80,10 @@ cc_library(
     name = "uws_loopback",
     srcs = ["uws_loopback.cc"],
     hdrs = ["uws_loopback.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     visibility = ["//studio:__subpackages__"],
     deps = [
         ":loopback",
@@ -95,6 +99,10 @@ cc_library(
     testonly = True,
     srcs = ["loopback_test_util.cc"],
     hdrs = ["loopback_test_util.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     visibility = ["//studio:__subpackages__"],
     deps = [
         ":files",

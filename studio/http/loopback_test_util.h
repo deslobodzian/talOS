@@ -4,7 +4,9 @@
 // auto_builder, and studio_bridge tests: Bazel runfile lookup, RAII child
 // server process management, and bounded-timeout TCP loopback HTTP requests.
 
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
 
 #include <cstdint>
 #include <filesystem>
@@ -14,6 +16,12 @@
 #include <vector>
 
 namespace studio::http::testing {
+
+#ifdef _WIN32
+using ProcessId = int;
+#else
+using ProcessId = pid_t;
+#endif
 
 inline constexpr int kDefaultLoopbackTimeoutS = 5;
 
@@ -66,7 +74,7 @@ class ScopedServerProcess {
   // captured stderr first. Returns the raw waitpid status.
   int Wait();
 
-  pid_t pid() const noexcept { return pid_; }
+  ProcessId pid() const noexcept { return pid_; }
   std::uint16_t port() const noexcept { return port_; }
   const std::string& listening_line() const noexcept { return listening_line_; }
   const std::string& stderr_output() const noexcept { return stderr_output_; }
@@ -76,8 +84,13 @@ class ScopedServerProcess {
   void DrainStderr();
   int Reap();
 
-  pid_t pid_{-1};
+  ProcessId pid_{-1};
+#ifdef _WIN32
+  void* process_handle_{nullptr};
+  void* stderr_handle_{nullptr};
+#else
   int stderr_fd_{-1};
+#endif
   bool reaped_{true};
   int exit_status_{0};
   std::uint16_t port_{0};

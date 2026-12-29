@@ -1,5 +1,16 @@
 #include "studio/auto/auto_http_util.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -8,6 +19,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -57,7 +69,7 @@ constexpr int kHttpStatusForbidden = 403;
 constexpr int kHttpStatusNotFound = 404;
 constexpr int kHttpStatusConflict = 409;
 constexpr int kHttpStatusInternalError = 500;
-constexpr mode_t kRegularFileMode = 0644;
+constexpr studio::http::FileMode kRegularFileMode = 0644;
 constexpr std::size_t kHttpStatusCodeDigits = 3;
 constexpr std::size_t kHttpHeaderTerminatorBytes = 4;
 // Suppress SIGPIPE when the remote peer resets or closes the socket mid-send
@@ -183,6 +195,34 @@ bool ParseOptionalForceFlag(const nlohmann::json& req, bool& force_out,
 std::optional<Response> CheckExistingRegularPath(const fs::path& abs_path,
                                                  std::string_view display_rel,
                                                  std::string_view role) {
+#ifdef _WIN32
+  const DWORD attrs = ::GetFileAttributesW(abs_path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return JsonResponse(kHttpStatusNotFound,
+                          {{"ok", false},
+                           {"code", "not_found"},
+                           {"error", std::string(role) + " not found: " +
+                                         std::string(display_rel)}});
+    }
+    return JsonResponse(
+        kHttpStatusInternalError,
+        {{"ok", false},
+         {"code", "invalid_path"},
+         {"error", "cannot inspect " + std::string(display_rel) +
+                       ": Win32 error " + std::to_string(err)}});
+  }
+  if ((attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+                FILE_ATTRIBUTE_DEVICE)) != 0) {
+    return JsonResponse(
+        kHttpStatusBadRequest,
+        {{"ok", false},
+         {"code", "invalid_path"},
+         {"error", std::string(role) + " is not a regular file"}});
+  }
+  return std::nullopt;
+#else
   struct stat st {};
   if (::lstat(abs_path.c_str(), &st) != 0) {
     if (errno == ENOENT) {
@@ -207,6 +247,7 @@ std::optional<Response> CheckExistingRegularPath(const fs::path& abs_path,
          {"error", std::string(role) + " is not a regular file"}});
   }
   return std::nullopt;
+#endif
 }
 
 std::optional<Response> CheckDiskSha256Conflict(
@@ -353,6 +394,17 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
 
+#ifdef _WIN32
+  static const bool wsa_ok = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  if (!wsa_ok) {
+    out.error = "WSAStartup failed";
+    return out;
+  }
+#endif
+
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
@@ -365,6 +417,143 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
     return out;
   }
 
+#ifdef _WIN32
+  struct ScopedWinSock {
+    SOCKET s{INVALID_SOCKET};
+    explicit ScopedWinSock(SOCKET sock = INVALID_SOCKET) noexcept : s(sock) {}
+    ~ScopedWinSock() { reset(); }
+    ScopedWinSock(const ScopedWinSock&) = delete;
+    ScopedWinSock& operator=(const ScopedWinSock&) = delete;
+    bool valid() const noexcept { return s != INVALID_SOCKET; }
+    void reset(SOCKET next = INVALID_SOCKET) noexcept {
+      if (s != INVALID_SOCKET) ::closesocket(s);
+      s = next;
+    }
+    SOCKET release() noexcept {
+      const SOCKET out = s;
+      s = INVALID_SOCKET;
+      return out;
+    }
+  };
+  ScopedWinSock sock;
+  std::string last_connect_err = "connection failed";
+  for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+    ScopedWinSock candidate(
+        ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol));
+    if (!candidate.valid()) continue;
+    u_long nonblock = 1;
+    if (::ioctlsocket(candidate.s, FIONBIO, &nonblock) != 0) continue;
+    const int rc = ::connect(candidate.s, ai->ai_addr,
+                             static_cast<int>(ai->ai_addrlen));
+    if (rc == 0) {
+      sock.reset(candidate.release());
+      break;
+    }
+    const int wsa_err = ::WSAGetLastError();
+    if (wsa_err == WSAEWOULDBLOCK || wsa_err == WSAEINPROGRESS) {
+      const int rem = RemainingMs(deadline);
+      int prc = 0;
+      if (rem > 0) {
+        WSAPOLLFD pfd{};
+        pfd.fd = candidate.s;
+        pfd.events = POLLWRNORM;
+        prc = ::WSAPoll(&pfd, 1, rem);
+      }
+      if (prc > 0) {
+        int so_err = 0;
+        int len = sizeof(so_err);
+        if (::getsockopt(candidate.s, SOL_SOCKET, SO_ERROR,
+                         reinterpret_cast<char*>(&so_err), &len) == 0 &&
+            so_err == 0) {
+          sock.reset(candidate.release());
+          break;
+        }
+        last_connect_err = "connect failed: WSA error " + std::to_string(so_err);
+      } else if (prc == 0) {
+        last_connect_err = "timed out connecting to " + std::string(target);
+      } else {
+        last_connect_err =
+            "poll error: WSA error " + std::to_string(::WSAGetLastError());
+      }
+    } else {
+      last_connect_err = "connect failed: WSA error " + std::to_string(wsa_err);
+    }
+  }
+  ::freeaddrinfo(res);
+
+  if (!sock.valid()) {
+    out.error = last_connect_err;
+    return out;
+  }
+
+  const std::string request =
+      "GET /manifest.json HTTP/1.0\r\nHost: " + std::string(target) +
+      "\r\nConnection: close\r\n\r\n";
+  std::size_t sent = 0;
+  while (sent < request.size()) {
+    const int rem = RemainingMs(deadline);
+    int prc = 0;
+    if (rem > 0) {
+      WSAPOLLFD pfd{};
+      pfd.fd = sock.s;
+      pfd.events = POLLWRNORM;
+      prc = ::WSAPoll(&pfd, 1, rem);
+    }
+    if (prc <= 0) {
+      out.error = prc == 0
+                      ? ("timed out sending request to " + std::string(target))
+                      : ("poll error: WSA error " +
+                         std::to_string(::WSAGetLastError()));
+      return out;
+    }
+    const int n = ::send(sock.s, request.data() + sent,
+                         static_cast<int>(request.size() - sent), 0);
+    if (n < 0) {
+      if (::WSAGetLastError() == WSAEWOULDBLOCK) continue;
+      out.error =
+          "send error: WSA error " + std::to_string(::WSAGetLastError());
+      return out;
+    }
+    sent += static_cast<std::size_t>(n);
+  }
+
+  const std::size_t raw_cap = max_bytes + kHttpHeaderBufBytes;
+  std::string raw;
+  char chunk[kReadChunkBytes];
+  while (true) {
+    const int rem = RemainingMs(deadline);
+    if (rem <= 0) {
+      out.error = "timed out reading manifest from " + std::string(target);
+      return out;
+    }
+    WSAPOLLFD pfd{};
+    pfd.fd = sock.s;
+    pfd.events = POLLRDNORM;
+    const int prc = ::WSAPoll(&pfd, 1, rem);
+    if (prc < 0) {
+      out.error =
+          "poll error: WSA error " + std::to_string(::WSAGetLastError());
+      return out;
+    }
+    if (prc == 0) {
+      out.error = "timed out reading manifest from " + std::string(target);
+      return out;
+    }
+    const int n = ::recv(sock.s, chunk, static_cast<int>(sizeof(chunk)), 0);
+    if (n < 0) {
+      if (::WSAGetLastError() == WSAEWOULDBLOCK) continue;
+      out.error =
+          "recv error: WSA error " + std::to_string(::WSAGetLastError());
+      return out;
+    }
+    if (n == 0) break;
+    if (raw.size() + static_cast<std::size_t>(n) > raw_cap) {
+      out.error = "manifest response exceeds 1 MiB cap";
+      return out;
+    }
+    raw.append(chunk, static_cast<std::size_t>(n));
+  }
+#else
   internal::ScopedFd sock;
   std::string last_connect_err = "connection failed";
   for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
@@ -488,6 +677,7 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
     }
     raw.append(chunk, static_cast<std::size_t>(n));
   }
+#endif
 
   const std::size_t header_end = raw.find("\r\n\r\n");
   if (header_end == std::string::npos) {

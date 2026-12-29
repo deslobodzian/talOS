@@ -1,14 +1,28 @@
 #include "talOS/launcher/describe_graph.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +56,69 @@ namespace {
 constexpr std::size_t kMaxDescribeBytes = std::size_t{4} * 1024 * 1024;
 constexpr std::size_t kProbeReadBufferBytes = 4096;
 constexpr std::chrono::milliseconds kWaitPidPollMs{1};
+
+#ifdef _WIN32
+constexpr std::chrono::milliseconds kWinStopPollSliceMs{5};
+
+void EnsureWinsock() {
+  static const bool ok = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  (void)ok;
+}
+
+SOCKET ToWinSocket(int fd) noexcept {
+  return static_cast<SOCKET>(
+      static_cast<std::uintptr_t>(static_cast<unsigned int>(fd)));
+}
+
+bool CreateWinWakeSocketPair(int (&fds)[2]) {
+  EnsureWinsock();
+  fds[0] = -1;
+  fds[1] = -1;
+  SOCKET rd = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                           WSA_FLAG_NO_HANDLE_INHERIT);
+  if (rd == INVALID_SOCKET) return false;
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  int addr_len = sizeof(addr);
+  if (::bind(rd, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
+      ::getsockname(rd, reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
+    ::closesocket(rd);
+    return false;
+  }
+  SOCKET wr = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                           WSA_FLAG_NO_HANDLE_INHERIT);
+  if (wr == INVALID_SOCKET ||
+      ::connect(wr, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0) {
+    if (wr != INVALID_SOCKET) ::closesocket(wr);
+    ::closesocket(rd);
+    return false;
+  }
+  u_long nonblock = 1;
+  ::ioctlsocket(rd, FIONBIO, &nonblock);
+  ::ioctlsocket(wr, FIONBIO, &nonblock);
+  fds[0] = static_cast<int>(rd);
+  fds[1] = static_cast<int>(wr);
+  return true;
+}
+
+void WriteWinWakeByte(int wr_fd) {
+  if (wr_fd < 0) return;
+  const char byte = 0;
+  (void)::send(ToWinSocket(wr_fd), &byte, 1, 0);
+}
+
+void CloseWinWakeSocket(int& fd) {
+  if (fd >= 0) {
+    ::closesocket(ToWinSocket(fd));
+    fd = -1;
+  }
+}
+#endif
 
 // Calls `run(i)` for every i below `count`, on up to one thread per hardware
 // thread, and returns when all have returned. `run` must not throw.
@@ -100,9 +177,17 @@ bool StopWithin(int stop_fd, std::chrono::milliseconds wait) {
   }
   const int poll_ms = static_cast<int>(std::clamp<std::int64_t>(
       wait.count(), 0, std::numeric_limits<int>::max()));
+#ifdef _WIN32
+  EnsureWinsock();
+  WSAPOLLFD stop{};
+  stop.fd = ToWinSocket(stop_fd);
+  stop.events = POLLRDNORM;
+  return ::WSAPoll(&stop, 1, poll_ms) > 0 && (stop.revents & POLLRDNORM) != 0;
+#else
   ::pollfd stop{stop_fd, POLLIN, 0};
   // EINTR ends the wait early, which every caller's loop absorbs.
   return ::poll(&stop, 1, poll_ms) > 0 && (stop.revents & POLLIN) != 0;
+#endif
 }
 
 // Why the nonempty `missing` cannot be probed, and the cure: the bundle to
@@ -198,6 +283,67 @@ bool ProbeDescribe(const std::vector<std::string>& args,
   bool timed_out = false;
   bool stopped = false;
   int active_stop_fd = stop_fd;
+#ifdef _WIN32
+  std::mutex read_mutex;
+  std::condition_variable read_cv;
+  bool read_done = false;
+  std::string read_error;
+  std::thread reader_thread{[&] {
+    char buffer[kProbeReadBufferBytes];
+    for (;;) {
+      const int got = ::_read(answer, buffer, static_cast<unsigned>(sizeof(buffer)));
+      if (got < 0) {
+        const std::lock_guard lock{read_mutex};
+        read_error = std::string{"read() failed: "} + std::strerror(errno);
+        break;
+      }
+      if (got == 0) break;
+      if (static_cast<std::size_t>(got) > kMaxDescribeBytes - text.size()) {
+        const std::lock_guard lock{read_mutex};
+        read_error = "describe output exceeds the 4 MiB limit";
+        break;
+      }
+      text.append(buffer, static_cast<std::size_t>(got));
+    }
+    {
+      const std::lock_guard lock{read_mutex};
+      read_done = true;
+    }
+    read_cv.notify_one();
+  }};
+
+  for (;;) {
+    {
+      std::unique_lock lock{read_mutex};
+      if (read_done) {
+        error = std::move(read_error);
+        break;
+      }
+      const auto now_tp = std::chrono::steady_clock::now();
+      if (now_tp >= deadline) {
+        timed_out = true;
+        break;
+      }
+      const auto slice =
+          std::min<std::chrono::steady_clock::duration>(
+              deadline - now_tp, kWinStopPollSliceMs);
+      if (read_cv.wait_for(lock, slice, [&] { return read_done; })) {
+        error = std::move(read_error);
+        break;
+      }
+    }
+    if (active_stop_fd >= 0 &&
+        StopWithin(active_stop_fd, std::chrono::milliseconds{0})) {
+      stopped = true;
+      break;
+    }
+  }
+  if (timed_out || stopped || !error.empty()) {
+    SignalProcessGroup(pid, SIGKILL);
+  }
+  reader_thread.join();
+  ::_close(answer);
+#else
   for (;;) {
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
         deadline - std::chrono::steady_clock::now());
@@ -243,11 +389,12 @@ bool ProbeDescribe(const std::vector<std::string>& args,
     text.append(buffer, static_cast<std::size_t>(got));
   }
   ::close(answer);
+#endif
 
   int status = 0;
   if (!timed_out && !stopped && error.empty()) {
     for (;;) {
-      const pid_t result = ::waitpid(pid, &status, WNOHANG);
+      const pid_t result = WaitProcess(pid, &status, /*no_hang=*/true);
       if (result == pid) break;
       if (result < 0) {
         if (errno == EINTR) continue;
@@ -266,7 +413,7 @@ bool ProbeDescribe(const std::vector<std::string>& args,
   }
   if (timed_out || stopped || !error.empty()) {
     SignalProcessGroup(pid, SIGKILL);
-    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    while (WaitProcess(pid, &status, /*no_hang=*/false) < 0 && errno == EINTR) {
     }
   }
   FinishProcessGroup(pid);
@@ -285,15 +432,15 @@ bool ProbeDescribe(const std::vector<std::string>& args,
   std::string parse_error;
   if (!introspect::DescribeReader::Parse(text, out, parse_error)) {
     error = parse_error;
-    if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
-      error += "; exit code " + std::to_string(WEXITSTATUS(status));
-    } else if (WIFSIGNALED(status)) {
-      error += "; killed by signal " + SignalText(WTERMSIG(status));
+    if (ProcessExitedNormally(status) && ProcessExitCode(status) != 0) {
+      error += "; exit code " + std::to_string(ProcessExitCode(status));
+    } else if (ProcessSignaled(status)) {
+      error += "; killed by signal " + SignalText(ProcessTermSignal(status));
     }
     out = {};
     return false;
   }
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+  if (!ProcessExitedNormally(status) || ProcessExitCode(status) != 0) {
     error = "describe probe failed (" + ExitReason(status) + ")";
     out = {};
     return false;
@@ -302,10 +449,14 @@ bool ProbeDescribe(const std::vector<std::string>& args,
 }
 
 std::string DeclaredGraphPath(const LauncherOptions& options) {
+#ifdef _WIN32
+  const auto pid_str = std::to_string(::GetCurrentProcessId());
+#else
+  const auto pid_str = std::to_string(::getpid());
+#endif
   const std::filesystem::path dir =
       options.output_dir.empty()
-          ? std::filesystem::temp_directory_path() /
-                ("talos_describe_" + std::to_string(::getpid()))
+          ? std::filesystem::temp_directory_path() / ("talos_describe_" + pid_str)
           : std::filesystem::path{options.output_dir};
   return (dir / "declared_graph.json").string();
 }
@@ -385,16 +536,25 @@ std::vector<naming::Diagnostic> DescribeGraph(
     {
       // No probe has spawned yet, but a spawn's pipes are made under it.
       const std::lock_guard<std::mutex> spawning{SpawnMutex()};
+#ifdef _WIN32
+      piped = CreateWinWakeSocketPair(cut) && CreateWinWakeSocketPair(done);
+      if (!piped) unprobed = "wake socket creation failed";
+#else
       piped = CloseOnExecPipe(cut) && CloseOnExecPipe(done);
       if (!piped) unprobed = std::string{"pipe: "} + std::strerror(errno);
+#endif
     }
     if (piped) {
       try {
         studio_probe = std::thread{[&, index = *studio] {
           probe(specs[index], out[index], "", cut[0]);
+#ifdef _WIN32
+          WriteWinWakeByte(done[1]);
+#else
           const char byte = 0;
           while (::write(done[1], &byte, 1) < 0 && errno == EINTR) {
           }
+#endif
         }};
       } catch (const std::system_error& e) {
         unprobed = std::string{"thread: "} + e.what();
@@ -413,6 +573,26 @@ std::vector<naming::Diagnostic> DescribeGraph(
     probe(specs[roster[k]], out[roster[k]], "", stop_fd);
   });
   if (studio && studio_probe.joinable()) {
+#ifdef _WIN32
+    EnsureWinsock();
+    std::array<WSAPOLLFD, 2> waiting{};
+    waiting[0].fd = ToWinSocket(done[0]);
+    waiting[0].events = POLLRDNORM;
+    ULONG count = 1;
+    if (stop_fd >= 0) {
+      waiting[1].fd = ToWinSocket(stop_fd);
+      waiting[1].events = POLLRDNORM;
+      count = 2;
+    }
+    const int ready = ::WSAPoll(
+        waiting.data(), count,
+        static_cast<int>(options.studio_probe_grace.count()));
+    const bool answered_in_time =
+        ready > 0 && (waiting[0].revents & POLLRDNORM) != 0;
+    if (!answered_in_time) {
+      WriteWinWakeByte(cut[1]);
+    }
+#else
     std::array<::pollfd, 2> waiting{
         {{done[0], POLLIN, 0}, {stop_fd, POLLIN, 0}}};
     int ready = 0;
@@ -427,6 +607,7 @@ std::vector<naming::Diagnostic> DescribeGraph(
       while (::write(cut[1], &byte, 1) < 0 && errno == EINTR) {
       }
     }
+#endif
     studio_probe.join();
     if (!answered_in_time && !out[*studio].answered &&
         !StopWithin(stop_fd, std::chrono::milliseconds{0})) {
@@ -437,10 +618,18 @@ std::vector<naming::Diagnostic> DescribeGraph(
     }
   }
   for (int& fd : cut) {
+#ifdef _WIN32
+    CloseWinWakeSocket(fd);
+#else
     if (fd >= 0) ::close(fd);
+#endif
   }
   for (int& fd : done) {
+#ifdef _WIN32
+    CloseWinWakeSocket(fd);
+#else
     if (fd >= 0) ::close(fd);
+#endif
   }
   const bool any_reader =
       std::any_of(out.begin(), out.end(), [](const NodeDescription& node) {

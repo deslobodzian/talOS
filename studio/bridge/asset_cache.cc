@@ -1,10 +1,21 @@
 #include "studio/bridge/asset_cache.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -19,12 +30,13 @@ namespace studio::bridge_internal {
 
 BridgeAssetCache::~BridgeAssetCache() { Stop(); }
 
+#ifndef _WIN32
 BridgeAssetCache::FileStatKey BridgeAssetCache::StatKeyFrom(
     const struct stat& st) noexcept {
   FileStatKey key;
-  key.dev = st.st_dev;
-  key.ino = st.st_ino;
-  key.size = st.st_size;
+  key.dev = static_cast<std::uint64_t>(st.st_dev);
+  key.ino = static_cast<std::uint64_t>(st.st_ino);
+  key.size = static_cast<std::int64_t>(st.st_size);
 #if defined(__APPLE__)
   key.mtime_sec = static_cast<std::int64_t>(st.st_mtimespec.tv_sec);
   key.mtime_nsec = static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
@@ -38,6 +50,7 @@ BridgeAssetCache::FileStatKey BridgeAssetCache::StatKeyFrom(
 #endif
   return key;
 }
+#endif
 
 void BridgeAssetCache::Start(AssetCacheConfig config) {
   Stop();
@@ -179,6 +192,36 @@ std::uint64_t BridgeAssetCache::robot_glb_reads() const {
 void BridgeAssetCache::RefreshManifest(bool force) {
   if (config_.manifest_path.empty()) return;
 
+  FileStatKey key{};
+#ifdef _WIN32
+  const std::filesystem::path p{config_.manifest_path};
+  HANDLE h = ::CreateFileW(
+      p.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool ok = h != INVALID_HANDLE_VALUE &&
+                  ::GetFileInformationByHandle(h, &info) &&
+                  (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+  if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+  if (!ok) {
+    manifest_.stat_key.reset();
+    std::lock_guard<std::mutex> lock(mutex_);
+    manifest_.snapshot = AssetSnapshot{};
+    return;
+  }
+  key.dev = info.dwVolumeSerialNumber;
+  key.ino = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
+            static_cast<std::uint64_t>(info.nFileIndexLow);
+  key.size = static_cast<std::int64_t>(
+      (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
+      static_cast<std::uint64_t>(info.nFileSizeLow));
+  key.mtime_sec = static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
+  key.mtime_nsec = static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
+  key.ctime_sec = static_cast<std::int64_t>(info.ftCreationTime.dwHighDateTime);
+  key.ctime_nsec = static_cast<std::int64_t>(info.ftCreationTime.dwLowDateTime);
+#else
   // lstat() (no symlink follow) matches ReadBoundedFile's default O_NOFOLLOW.
   struct stat st {};
   if (::lstat(config_.manifest_path.c_str(), &st) != 0) {
@@ -187,7 +230,8 @@ void BridgeAssetCache::RefreshManifest(bool force) {
     manifest_.snapshot = AssetSnapshot{};
     return;
   }
-  const FileStatKey key = StatKeyFrom(st);
+  key = StatKeyFrom(st);
+#endif
   if (!force && manifest_.stat_key.has_value() && *manifest_.stat_key == key) {
     return;
   }
@@ -211,6 +255,34 @@ void BridgeAssetCache::RefreshGlb(Entry& entry, const std::string& path,
                                   std::uintmax_t max_bytes, bool force) {
   if (path.empty()) return;
 
+  FileStatKey key{};
+#ifdef _WIN32
+  const std::filesystem::path p{path};
+  HANDLE h = ::CreateFileW(
+      p.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool ok =
+      h != INVALID_HANDLE_VALUE && ::GetFileInformationByHandle(h, &info);
+  if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+  if (!ok) {
+    entry.stat_key.reset();
+    std::lock_guard<std::mutex> lock(mutex_);
+    entry.snapshot = AssetSnapshot{};
+    return;
+  }
+  key.dev = info.dwVolumeSerialNumber;
+  key.ino = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
+            static_cast<std::uint64_t>(info.nFileIndexLow);
+  key.size = static_cast<std::int64_t>(
+      (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
+      static_cast<std::uint64_t>(info.nFileSizeLow));
+  key.mtime_sec = static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
+  key.mtime_nsec = static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
+  key.ctime_sec = static_cast<std::int64_t>(info.ftCreationTime.dwHighDateTime);
+  key.ctime_nsec = static_cast<std::int64_t>(info.ftCreationTime.dwLowDateTime);
+#else
   // stat() follows symlinks, matching ReadFieldGlb's Bazel runfiles behavior.
   struct stat st {};
   if (::stat(path.c_str(), &st) != 0) {
@@ -219,7 +291,8 @@ void BridgeAssetCache::RefreshGlb(Entry& entry, const std::string& path,
     entry.snapshot = AssetSnapshot{};
     return;
   }
-  const FileStatKey key = StatKeyFrom(st);
+  key = StatKeyFrom(st);
+#endif
   if (!force && entry.stat_key.has_value() && *entry.stat_key == key) {
     return;
   }

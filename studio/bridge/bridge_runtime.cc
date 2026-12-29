@@ -1,3 +1,14 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -5,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -61,6 +73,29 @@ constexpr std::int64_t kRefusalMaxWakeIntervalNs = 1'000'000'000;
 // listener on that address.
 bool LoopbackPortHeld(int port) {
   if (port <= 0 || port > kMaxPortNumber) return false;
+#ifdef _WIN32
+  static const bool wsa_ok = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  (void)wsa_ok;
+  const auto probe = [](int family, const sockaddr* address, socklen_t length) {
+    const SOCKET fd = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET) return false;
+    if (family == AF_INET6) {
+      const int v6only = 1;
+      ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                   reinterpret_cast<const char*>(&v6only), sizeof v6only);
+    }
+    const int reuse = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+                 reinterpret_cast<const char*>(&reuse), sizeof reuse);
+    const bool held =
+        ::bind(fd, address, length) != 0 && ::WSAGetLastError() == WSAEADDRINUSE;
+    ::closesocket(fd);
+    return held;
+  };
+#else
   const auto probe = [](int family, const sockaddr* address, socklen_t length) {
     const ScopedFd fd{::socket(family, SOCK_STREAM, 0)};
     if (!fd.valid()) return false;
@@ -72,6 +107,7 @@ bool LoopbackPortHeld(int port) {
     ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
     return ::bind(fd.get(), address, length) != 0 && errno == EADDRINUSE;
   };
+#endif
   sockaddr_in v4{};
   v4.sin_family = AF_INET;
   v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -86,6 +122,7 @@ bool LoopbackPortHeld(int port) {
   return probe(AF_INET6, reinterpret_cast<const sockaddr*>(&v6), sizeof v6);
 }
 
+#ifndef _WIN32
 int OpenShmReadOnly(const std::string& segment) {
   int fd = -1;
   do {
@@ -93,6 +130,7 @@ int OpenShmReadOnly(const std::string& segment) {
   } while (fd < 0 && errno == EINTR);
   return fd;
 }
+#endif
 
 std::string ReadManifest(const std::string& path) {
   auto result = studio::http::ReadBoundedFile(path, kMaxManifestBytes);
@@ -106,6 +144,23 @@ std::string ReadManifest(const std::string& path) {
 // nullopt while there is none or its creator has not finished initializing
 // it. Maps only the header, read-only, and keeps nothing open.
 std::optional<std::uint64_t> SegmentId(const std::string& segment) {
+#ifdef _WIN32
+  const std::string win_name = talos::memory::Win32ShmObjectName(segment);
+  HANDLE mapping = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
+  if (mapping == nullptr) return std::nullopt;
+  std::optional<std::uint64_t> id;
+  void* mapped = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0,
+                                 sizeof(RTMSHeader));
+  if (mapped != nullptr) {
+    const auto* header = static_cast<const RTMSHeader*>(mapped);
+    if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) {
+      id = header->segment_id;
+    }
+    ::UnmapViewOfFile(mapped);
+  }
+  ::CloseHandle(mapping);
+  return id;
+#else
   const ScopedFd opened{OpenShmReadOnly(segment)};
   if (!opened.valid()) return std::nullopt;
   std::optional<std::uint64_t> id;
@@ -125,6 +180,7 @@ std::optional<std::uint64_t> SegmentId(const std::string& segment) {
     }
   }
   return id;
+#endif
 }
 
 PiecesTopic::~PiecesTopic() { detach(); }
@@ -397,6 +453,44 @@ void Bridge::refresh_drive_summary() {
 
 void Bridge::sync_registry() {
   const std::int64_t now_ns = talos::introspect::monotonic_now_ns();
+#ifdef _WIN32
+  const std::string win_name =
+      talos::memory::Win32ShmObjectName(registry_segment);
+  HANDLE before = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
+  if (before == nullptr) {
+    registry.reset();
+    registry_sync.Reset();
+    return;
+  }
+  const RegistryIdentity current{};
+  const auto observed_size =
+      static_cast<std::int64_t>(sizeof(talos::introspect::RegistryHeader));
+  RegistrySyncProbe probe{
+      .has_mapping = registry.has_value(),
+      .observed_identity = current,
+      .observed_size_bytes = observed_size,
+      .now_ns = now_ns,
+  };
+  if (registry) {
+    probe.mapped_layout_valid =
+        registry->node_capacity() > 0 && registry->source_capacity() > 0;
+    probe.mapped_has_live_nodes = !registry->held_rows().empty();
+  }
+  if (!ShouldReopenRegistry(registry_sync, probe)) {
+    ::CloseHandle(before);
+    registry_sync.had_live_nodes = probe.mapped_has_live_nodes;
+    return;
+  }
+  registry.reset();
+  registry_sync.Reset();
+  auto opened = talos::introspect::RegistryReader::open();
+  ::CloseHandle(before);
+  if (!opened) return;
+  registry = std::move(opened);
+  registry_sync.mapped_size_bytes = observed_size;
+  registry_sync.had_live_nodes = !registry->held_rows().empty();
+  registry_sync.reprobe_due_ns = now_ns + kZeroInodeEmptyReprobeNs;
+#else
   const ScopedFd before{OpenShmReadOnly(registry_segment)};
   if (!before.valid()) {
     registry.reset();
@@ -411,11 +505,12 @@ void Bridge::sync_registry() {
     registry_sync.Reset();
     return;
   }
-  const RegistryIdentity current{before_stat.st_dev, before_stat.st_ino};
+  const RegistryIdentity current{static_cast<std::uint64_t>(before_stat.st_dev),
+                                 static_cast<std::uint64_t>(before_stat.st_ino)};
   RegistrySyncProbe probe{
       .has_mapping = registry.has_value(),
       .observed_identity = current,
-      .observed_size_bytes = before_stat.st_size,
+      .observed_size_bytes = static_cast<std::int64_t>(before_stat.st_size),
       .now_ns = now_ns,
   };
   if (registry && !current.valid()) {
@@ -437,7 +532,8 @@ void Bridge::sync_registry() {
   auto opened = talos::introspect::RegistryReader::open();
   if (!opened) return;
   registry = std::move(opened);
-  registry_sync.mapped_size_bytes = before_stat.st_size;
+  registry_sync.mapped_size_bytes =
+      static_cast<std::int64_t>(before_stat.st_size);
 
   if (!current.valid()) {
     registry_sync.had_live_nodes = !registry->held_rows().empty();
@@ -447,9 +543,12 @@ void Bridge::sync_registry() {
   const ScopedFd after{OpenShmReadOnly(registry_segment)};
   struct stat after_stat {};
   if (after.valid() && ::fstat(after.get(), &after_stat) == 0 &&
-      RegistryIdentity{after_stat.st_dev, after_stat.st_ino} == current) {
+      RegistryIdentity{static_cast<std::uint64_t>(after_stat.st_dev),
+                       static_cast<std::uint64_t>(after_stat.st_ino)} ==
+          current) {
     registry_sync.identity = current;
   }
+#endif
 }
 
 void Bridge::refresh_system() {
@@ -485,7 +584,11 @@ void Bridge::refresh_system() {
   // self(), which carries exact forwarded/lapped/sequence counters and keeps
   // studio_bridge visible even when the registry is unavailable, without
   // duplicating studio_bridge in /system.json.
+#ifdef _WIN32
+  const auto own_pid = static_cast<std::uint64_t>(::GetCurrentProcessId());
+#else
   const auto own_pid = static_cast<std::uint64_t>(::getpid());
+#endif
   std::erase_if(
       input.nodes, [own_pid](const talos::introspect::NodeSnapshot& node) {
         return node.pid == own_pid && node.name == kStudioBridgeNodeName;
@@ -499,7 +602,11 @@ talos::introspect::NodeSnapshot Bridge::self() const {
   talos::introspect::NodeSnapshot node;
   node.name = kStudioBridgeNodeName;
   node.target = "//studio/bridge:studio_bridge";
+#ifdef _WIN32
+  node.pid = static_cast<std::uint64_t>(::GetCurrentProcessId());
+#else
   node.pid = static_cast<std::uint64_t>(::getpid());
+#endif
   node.session_id = session_id;
   node.flags = simulation ? talos::introspect::kFlagSimulation : 0u;
   node.start_wall_ns = started_wall_ns;

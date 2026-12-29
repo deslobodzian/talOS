@@ -53,6 +53,10 @@ cc_library(
         "auto_api.h",
         "auto_toml.h",
     ],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     deps = [
         "//frc/trajectory",
         "//studio/http:files",
@@ -98,6 +102,10 @@ cc_library(
     testonly = True,
     srcs = ["auto_test_util.cc"],
     hdrs = ["auto_test_util.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     deps = [
         "//studio/http:loopback_test_util",
         "//talOS/process:test_support",

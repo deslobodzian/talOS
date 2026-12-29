@@ -1,9 +1,19 @@
 #include "talOS/launcher/session_retention.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -40,6 +50,41 @@ namespace tlog = event::log;
 constexpr std::size_t kMaxClassFileBytes = 256;
 
 std::string ReadSmallFile(const fs::path& path) {
+#ifdef _WIN32
+  HANDLE handle = ::CreateFileW(
+      path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return {};
+  if (::GetFileType(handle) != FILE_TYPE_DISK) {
+    ::CloseHandle(handle);
+    return {};
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!::GetFileInformationByHandle(handle, &info) ||
+      (info.dwFileAttributes &
+       (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+    ::CloseHandle(handle);
+    return {};
+  }
+  std::string content(kMaxClassFileBytes, '\0');
+  std::size_t total = 0;
+  while (total < kMaxClassFileBytes) {
+    DWORD got = 0;
+    if (!::ReadFile(handle, content.data() + total,
+                    static_cast<DWORD>(kMaxClassFileBytes - total), &got,
+                    nullptr)) {
+      ::CloseHandle(handle);
+      return {};
+    }
+    if (got == 0) break;
+    total += static_cast<std::size_t>(got);
+  }
+  ::CloseHandle(handle);
+  content.resize(total);
+  return content;
+#else
   int fd = -1;
   do {
     fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -67,6 +112,7 @@ std::string ReadSmallFile(const fs::path& path) {
   ::close(fd);
   content.resize(total);
   return content;
+#endif
 }
 
 // Atomically replaces `cache` with `content` without following symlinks or
@@ -76,6 +122,34 @@ std::string ReadSmallFile(const fs::path& path) {
 void WriteCacheAtomically(const fs::path& cache, std::string_view content) {
   static std::atomic<std::uint64_t> sequence{0};
   const std::uint64_t seq = sequence.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+  const fs::path temporary{cache.string() + ".tmp." +
+                           std::to_string(::GetCurrentProcessId()) + "." +
+                           std::to_string(seq)};
+  ::DeleteFileW(temporary.c_str());
+  HANDLE handle = ::CreateFileW(
+      temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return;
+  std::size_t written = 0;
+  bool ok = true;
+  while (written < content.size()) {
+    DWORD wrote = 0;
+    if (!::WriteFile(handle, content.data() + written,
+                     static_cast<DWORD>(content.size() - written), &wrote,
+                     nullptr) ||
+        wrote == 0) {
+      ok = false;
+      break;
+    }
+    written += static_cast<std::size_t>(wrote);
+  }
+  if (!::CloseHandle(handle)) ok = false;
+  if (!ok || !::MoveFileExW(temporary.c_str(), cache.c_str(),
+                            MOVEFILE_REPLACE_EXISTING)) {
+    ::DeleteFileW(temporary.c_str());
+  }
+#else
   const std::string temporary = cache.string() + ".tmp." +
                                 std::to_string(::getpid()) + "." +
                                 std::to_string(seq);
@@ -104,6 +178,7 @@ void WriteCacheAtomically(const fs::path& cache, std::string_view content) {
   if (!ok || std::rename(temporary.c_str(), cache.c_str()) != 0) {
     ::unlink(temporary.c_str());
   }
+#endif
 }
 
 // Reads `<dir>/manifest.json`: nullopt when absent or unreadable, empty Fields
@@ -322,10 +397,19 @@ MatchVerdict RecordedMatch(const fs::path& dir, ClassCache cache_mode) {
 }
 
 std::optional<std::uint64_t> AvailableBytes(const fs::path& path) {
+#ifdef _WIN32
+  std::error_code ec;
+  const fs::space_info info = fs::space(path, ec);
+  if (ec || info.available == static_cast<std::uintmax_t>(-1)) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint64_t>(info.available);
+#else
   struct statvfs stats {};
   if (::statvfs(path.c_str(), &stats) != 0) return std::nullopt;
   return static_cast<std::uint64_t>(stats.f_bavail) *
          static_cast<std::uint64_t>(stats.f_frsize);
+#endif
 }
 
 }  // namespace talos::launcher

@@ -86,7 +86,7 @@ struct LauncherOptions {
       available_bytes{AvailableBytes};
   std::function<std::optional<SessionLock>(std::string& error, bool* no_room)>
       acquire_session_lock{SessionLock::Acquire};
-  FlockFunction lock_session_directory{::flock};
+  FlockFunction lock_session_directory{DefaultFlock};
   std::function<void(const std::filesystem::path&, std::error_code&)>
       create_session_directory{
           [](const std::filesystem::path& path, std::error_code& error) {

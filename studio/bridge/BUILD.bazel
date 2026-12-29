@@ -201,6 +201,10 @@ cc_library(
     name = "sim_ds",
     srcs = ["sim_ds.cc"],
     hdrs = ["sim_ds.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     implementation_deps = [
         "//talOS/driver_station:virtual_ds_wire",
         "@nlohmann_json//:json",
@@ -464,6 +468,10 @@ cc_binary(
         "bridge_runtime.cc",
         "main.cc",
     ],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     # A robot's talos_bundle carries it (studio_bridge), and the simulation
     # soak test launches it as a chaos target.
     visibility = ["//visibility:public"],

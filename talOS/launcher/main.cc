@@ -1,9 +1,9 @@
-#include <unistd.h>
-
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 
 #include "talOS/configuration/cli_flags.h"
 #include "talOS/launcher/launcher.h"
@@ -18,7 +18,9 @@ namespace {
 void EnterWorkspaceDirectory() {
   const char* workspace = std::getenv("BUILD_WORKSPACE_DIRECTORY");
   if (workspace == nullptr || *workspace == '\0') return;
-  if (chdir(workspace) != 0) {
+  std::error_code ec;
+  std::filesystem::current_path(workspace, ec);
+  if (ec) {
     std::cerr << "launcher: cannot enter workspace directory " << workspace
               << "\n";
   }

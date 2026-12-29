@@ -5,5 +5,13 @@ cc_library(
     hdrs = glob(["src/**/*.h"]),
     includes = ["src"],
     defines = ["LIBUS_NO_SSL"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
+    deps = select({
+        "@platforms//os:windows": ["@libuv//:libuv"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )

@@ -1,6 +1,16 @@
 // Routine validation and atomic autonomous.toml save handlers for AutoApi.
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -197,11 +207,20 @@ internal::TrajectoriesPatch BuildRoutineMpccTrajectoriesPatch(
     if (!IsValidRoutineSegment(target)) continue;
     const fs::path candidate = traj_canon / (target + ".path.json");
     if (!internal::PathStaysInsideDir(traj_canon, candidate)) continue;
+#ifdef _WIN32
+    const DWORD attrs = ::GetFileAttributesW(candidate.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES ||
+        (attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+                  FILE_ATTRIBUTE_DEVICE)) != 0) {
+      continue;
+    }
+#else
     struct stat st {};
     if (::lstat(candidate.c_str(), &st) != 0 || S_ISLNK(st.st_mode) ||
         !S_ISREG(st.st_mode)) {
       continue;
     }
+#endif
     if (const auto it = existing.find(target); it != existing.end()) {
       const fs::path existing_abs =
           internal::ResolveTrajectoryEntryPath(abs_toml, it->second);
@@ -370,6 +389,19 @@ bool AutoApi::ResolveSafeAutonomousToml(fs::path& out_abs,
     out_error = "autonomous.toml or symlink escapes configuration directory";
     return false;
   }
+#ifdef _WIN32
+  const DWORD attrs = ::GetFileAttributesW(candidate.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    out_error = "cannot stat autonomous.toml: Win32 error " +
+                std::to_string(::GetLastError());
+    return false;
+  }
+  if ((attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+                FILE_ATTRIBUTE_DEVICE)) != 0) {
+    out_error = "autonomous.toml must be a regular non-symlink file";
+    return false;
+  }
+#else
   struct stat st {};
   if (::lstat(candidate.c_str(), &st) != 0) {
     out_error =
@@ -380,6 +412,7 @@ bool AutoApi::ResolveSafeAutonomousToml(fs::path& out_abs,
     out_error = "autonomous.toml must be a regular non-symlink file";
     return false;
   }
+#endif
   out_abs = candidate;
   return true;
 }

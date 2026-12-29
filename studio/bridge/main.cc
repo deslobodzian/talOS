@@ -26,6 +26,9 @@
 extern "C" {
 #include "internal/internal.h"
 }
+#if defined(_MSC_VER) && defined(alignas)
+#undef alignas
+#endif
 
 namespace {
 
@@ -54,7 +57,13 @@ us_poll_t* WatchReadable(us_loop_t* loop, int fd, void* user,
   if (poll == nullptr) {
     throw std::runtime_error("event poll allocation failed");
   }
-  us_poll_init(poll, fd, POLL_TYPE_CALLBACK);
+#ifdef _WIN32
+  const auto native_fd = static_cast<LIBUS_SOCKET_DESCRIPTOR>(
+      static_cast<std::uintptr_t>(static_cast<unsigned int>(fd)));
+#else
+  const LIBUS_SOCKET_DESCRIPTOR native_fd = fd;
+#endif
+  us_poll_init(poll, native_fd, POLL_TYPE_CALLBACK);
   auto* callback = reinterpret_cast<us_internal_callback_t*>(poll);
   callback->loop = loop;
   callback->cb_expects_the_loop = 0;

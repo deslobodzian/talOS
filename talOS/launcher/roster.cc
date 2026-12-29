@@ -1,6 +1,16 @@
 #include "talOS/launcher/roster.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -199,7 +209,19 @@ std::optional<std::string> ReadMappingBesideExecutable(
 }
 
 std::filesystem::path CurrentExecutablePath() {
-#ifdef __APPLE__
+#ifdef _WIN32
+  std::wstring buffer(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD len = ::GetModuleFileNameW(
+        nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (len == 0) return {};
+    if (len < buffer.size()) {
+      buffer.resize(len);
+      return std::filesystem::path{buffer};
+    }
+    buffer.resize(buffer.size() * 2);
+  }
+#elif defined(__APPLE__)
   uint32_t size = 0;
   _NSGetExecutablePath(nullptr, &size);
   if (size == 0) return {};
@@ -214,6 +236,29 @@ std::filesystem::path CurrentExecutablePath() {
 #else
   return {};
 #endif
+}
+
+bool IsExecutablePath(const std::string& path) {
+  if (path.empty()) return false;
+#ifdef _WIN32
+  std::error_code ec;
+  return std::filesystem::is_regular_file(std::filesystem::path{path}, ec) &&
+         !ec;
+#else
+  return ::access(path.c_str(), X_OK) == 0;
+#endif
+}
+
+std::string MaybeAppendExeSuffix(std::string path) {
+#ifdef _WIN32
+  if (path.empty() || path.ends_with(".exe")) return path;
+  std::error_code ec;
+  if (!std::filesystem::exists(std::filesystem::path{path}, ec) &&
+      std::filesystem::exists(std::filesystem::path{path + ".exe"}, ec)) {
+    path += ".exe";
+  }
+#endif
+  return path;
 }
 
 bool ResolveBundleSubpath(const std::filesystem::path& root,
@@ -570,17 +615,19 @@ std::string ResolveBinary(const std::string& target_or_path,
     } else {
       std::replace(subpath.begin(), subpath.end(), ':', '/');
     }
-    if (repo.empty() || repo == "_main") return "bazel-bin/" + subpath;
-    return "bazel-bin/external/" + repo + "/" + subpath;
+    if (repo.empty() || repo == "_main") {
+      return MaybeAppendExeSuffix("bazel-bin/" + subpath);
+    }
+    return MaybeAppendExeSuffix("bazel-bin/external/" + repo + "/" + subpath);
   }
-  if (!target_or_path.starts_with("//")) return target_or_path;
+  if (!target_or_path.starts_with("//")) return MaybeAppendExeSuffix(target_or_path);
   std::string subpath = target_or_path.substr(2);
   if (subpath.starts_with(':')) {
     subpath.erase(0, 1);
   } else {
     std::replace(subpath.begin(), subpath.end(), ':', '/');
   }
-  return "bazel-bin/" + subpath;
+  return MaybeAppendExeSuffix("bazel-bin/" + subpath);
 }
 
 std::string ResolveBinary(const std::string& target_or_path,
@@ -599,7 +646,7 @@ NodeSpec MakeNodeSpecWithMapping(std::string_view name,
                 ResolveBinary(target, options.binary_overrides, repo_mapping)};
   spec.studio_bridge = studio_bridge;
   if (studio_bridge) spec.critical = false;
-  if (::access(spec.binary_path.c_str(), X_OK) != 0 &&
+  if (!IsExecutablePath(spec.binary_path) &&
       (studio_bridge || name != kStudioBridgeName)) {
     auto it = options.binary_overrides.find(spec.name);
     if (it != options.binary_overrides.end()) spec.binary_path = it->second;

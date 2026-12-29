@@ -1,7 +1,20 @@
 #include "talOS/launcher/session.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -43,6 +56,36 @@ bool WriteFileAtomically(const std::string& path, std::string_view contents,
     error = std::string{step} + ": " + std::strerror(code);
     return false;
   };
+#ifdef _WIN32
+  const int temporary_fd =
+      ::_open(temporary.c_str(),
+              _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT,
+              _S_IREAD | _S_IWRITE);
+  if (temporary_fd < 0) return fail("create", errno);
+  FILE* file = ::_fdopen(temporary_fd, "wb");
+  if (file == nullptr) {
+    const int fdopen_error = errno;
+    ::_close(temporary_fd);
+    return fail("create", fdopen_error);
+  }
+  int code = 0;
+  if (std::fwrite(contents.data(), 1, contents.size(), file) !=
+          contents.size() ||
+      std::fflush(file) != 0 || (sync && sync(::_fileno(file)) != 0))
+    code = errno;
+  if (std::fclose(file) != 0 && code == 0) code = errno;
+  if (code != 0) return fail("write", code);
+  const std::filesystem::path tmp_path{temporary};
+  const std::filesystem::path dst_path{path};
+  if (!::MoveFileExW(tmp_path.c_str(), dst_path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING)) {
+    const DWORD win_err = ::GetLastError();
+    std::remove(temporary.c_str());
+    error = "rename: Win32 error " + std::to_string(win_err);
+    return false;
+  }
+  return true;
+#else
   const int temporary_fd =
       ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
   if (temporary_fd < 0) return fail("create", errno);
@@ -72,6 +115,7 @@ bool WriteFileAtomically(const std::string& path, std::string_view contents,
   ::close(directory);
   if (result != 0) return fail("sync directory", code);
   return true;
+#endif
 }
 
 int64_t WallClockNanos() {

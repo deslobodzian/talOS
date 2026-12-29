@@ -1,7 +1,11 @@
 #include "talOS/launcher/studio_bridge.h"
 
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <charconv>
@@ -48,6 +52,14 @@ struct StudioConfigWriteTarget {
   std::string write_root;
 };
 
+bool IsWritablePath(const std::filesystem::path& path) {
+#ifdef _WIN32
+  return ::_waccess(path.c_str(), 2) == 0;
+#else
+  return ::access(path.c_str(), W_OK) == 0;
+#endif
+}
+
 // Resolves a writable --config-write-root (and canonical --config when local
 // `bazel run //:sim` passes a Bazel runfiles symlink into the developer's
 // checkout). Non-sim and bundle launches never follow symlinks (REQ-SAFE-49).
@@ -78,8 +90,8 @@ std::optional<StudioConfigWriteTarget> ResolveStudioConfigWriteTarget(
           IsStrictlyInsideDir(canonical_ws, canonical_cfg)) {
         const fs::path canonical_parent = canonical_cfg.parent_path();
         if (!HasBundleManifestNear(canonical_parent) &&
-            ::access(canonical_cfg.c_str(), W_OK) == 0 &&
-            ::access(canonical_parent.c_str(), W_OK) == 0) {
+            IsWritablePath(canonical_cfg) &&
+            IsWritablePath(canonical_parent)) {
           return StudioConfigWriteTarget{canonical_cfg.string(),
                                          canonical_parent.string()};
         }
@@ -91,9 +103,8 @@ std::optional<StudioConfigWriteTarget> ResolveStudioConfigWriteTarget(
 
   if (HasBundleManifestNear(abs_parent)) return std::nullopt;
   if (fs::is_regular_file(config_path, ec) && !ec &&
-      !fs::is_symlink(config_path, ec) && !ec &&
-      ::access(config_path.c_str(), W_OK) == 0 &&
-      ::access(abs_parent.c_str(), W_OK) == 0) {
+      !fs::is_symlink(config_path, ec) && !ec && IsWritablePath(config_path) &&
+      IsWritablePath(abs_parent)) {
     return StudioConfigWriteTarget{options.config_path, abs_parent.string()};
   }
   return std::nullopt;
@@ -235,13 +246,14 @@ void FinishSettlingProcess(NodeProcessInfo& proc) {
   int status = 0;
   pid_t reaped = -1;
   do {
-    reaped = ::waitpid(proc.pid, &status, 0);
+    reaped = WaitProcess(proc.pid, &status, /*no_hang=*/false);
   } while (reaped < 0 && errno == EINTR);
   FinishProcessGroup(proc.pid);
   proc.exited = true;
   if (reaped == proc.pid) {
-    proc.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    proc.exit_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+    proc.exit_code =
+        ProcessExitedNormally(status) ? ProcessExitCode(status) : -1;
+    proc.exit_signal = ProcessSignaled(status) ? ProcessTermSignal(status) : 0;
   } else {
     proc.exit_code = -1;
     proc.exit_signal = 0;

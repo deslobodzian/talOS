@@ -1,6 +1,8 @@
 #pragma once
 
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
 
 #include <chrono>
 #include <condition_variable>
@@ -17,6 +19,10 @@
 #include <vector>
 
 namespace talos::launcher {
+
+#ifdef _WIN32
+using pid_t = int;
+#endif
 
 // ---------------------------------------------------------------------------
 // The launcher's output: its own lines and its members'
@@ -252,10 +258,19 @@ class ChildOutput {
   // ended and nothing is left.
   void WriteLoop();
 
+#ifdef _WIN32
+  void ReadStreamWin(std::shared_ptr<Stream> stream);
+#endif
+
   LauncherOutput* const echo_;
   int wake_[2]{-1, -1};
   mutable std::mutex mutex_;
   std::condition_variable arrived_;
+#ifdef _WIN32
+  std::condition_variable readers_done_cv_;
+  std::size_t active_win_readers_{0};
+  std::vector<std::thread> win_reader_threads_;
+#endif
   // Guarded by mutex_.
   std::vector<Stream> added_;
   std::map<std::string, Pending> pending_;

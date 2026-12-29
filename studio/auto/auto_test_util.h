@@ -69,7 +69,12 @@ class LocalTcpServer {
 
   const std::string response_;
   const Reply reply_;
+#ifdef _WIN32
+  static constexpr std::uintptr_t kInvalidSocket = ~std::uintptr_t{0};
+  std::uintptr_t listen_fd_{kInvalidSocket};
+#else
   int listen_fd_{-1};
+#endif
   std::uint16_t port_{0};
   std::mutex mutex_;
   std::condition_variable changed_;

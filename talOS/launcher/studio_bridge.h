@@ -5,7 +5,9 @@
 // observer teardown. Lifecycle supervision runs through the unified
 // Launcher::Supervise / NodeLaunch pipeline via MemberTraits.
 
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
 
 #include <chrono>
 #include <cstddef>

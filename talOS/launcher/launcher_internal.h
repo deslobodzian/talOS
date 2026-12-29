@@ -3,7 +3,9 @@
 // Package-private interfaces shared across the translation units of
 // //talOS/launcher:launcher_lib. Not part of the public API (launcher.h).
 
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -52,9 +54,11 @@ class StopSignals {
   void Install();
 
  private:
+#ifndef _WIN32
   static constexpr std::array kSignals{SIGINT, SIGTERM, SIGHUP};
-  bool installed_{false};
   std::array<struct sigaction, kSignals.size()> saved_{};
+#endif
+  bool installed_{false};
 };
 
 // Whether retention may remove anything (Launcher::ApplyRetention).

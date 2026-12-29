@@ -147,10 +147,14 @@ cc_test(
     ],
 )
 
-# fork + exec into a process group with a guardian, and the child's reports.
+# fork + exec into a process group with a guardian (or Win32 CreateProcessW +
+# Job Object on Windows), and the child's reports.
 cc_library(
     name = "spawn",
-    srcs = ["spawn.cc"],
+    srcs = select({
+        "@platforms//os:windows": ["spawn_win.cc"],
+        "//conditions:default": ["spawn.cc"],
+    }),
     hdrs = ["spawn.h"],
     deps = [
         ":console_line",
@@ -202,6 +206,10 @@ cc_library(
         "describe_graph_lint.cc",
     ],
     hdrs = ["describe_graph.h"],
+    linkopts = select({
+        "@platforms//os:windows": ["-DEFAULTLIB:ws2_32.lib"],
+        "//conditions:default": [],
+    }),
     implementation_deps = [
         ":console_line",
         ":session",

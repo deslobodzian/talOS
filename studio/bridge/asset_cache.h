@@ -9,8 +9,10 @@
 // /manifest.json). Never holds a mutex across disk I/O and never performs
 // blocking disk reads on the uWS thread.
 
+#ifndef _WIN32
 #include <sys/stat.h>
 #include <sys/types.h>
+#endif
 
 #include <condition_variable>
 #include <cstddef>
@@ -102,9 +104,9 @@ class BridgeAssetCache {
 
  private:
   struct FileStatKey {
-    dev_t dev{0};
-    ino_t ino{0};
-    off_t size{0};
+    std::uint64_t dev{0};
+    std::uint64_t ino{0};
+    std::int64_t size{0};
     std::int64_t mtime_sec{0};
     std::int64_t mtime_nsec{0};
     std::int64_t ctime_sec{0};
@@ -121,7 +123,9 @@ class BridgeAssetCache {
     std::optional<FileStatKey> stat_key;
   };
 
+#ifndef _WIN32
   static FileStatKey StatKeyFrom(const struct stat& st) noexcept;
+#endif
 
   void RefreshManifest(bool force);
   void RefreshGlb(Entry& entry, const std::string& path,

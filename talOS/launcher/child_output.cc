@@ -1,8 +1,21 @@
 #include "talOS/launcher/child_output.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -11,7 +24,9 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -33,19 +48,28 @@ namespace {
 // errno set, after an error.
 std::size_t WriteAll(int fd, std::string_view bytes) {
   while (!bytes.empty()) {
+#ifdef _WIN32
+    const unsigned int chunk = static_cast<unsigned int>(std::min<std::size_t>(
+        bytes.size(), std::numeric_limits<int>::max()));
+    const int wrote = ::_write(fd, bytes.data(), chunk);
+    if (wrote < 0) return bytes.size();
+#else
     const ssize_t wrote = ::write(fd, bytes.data(), bytes.size());
     if (wrote < 0) {
       if (errno == EINTR) continue;
       return bytes.size();
     }
+#endif
     bytes.remove_prefix(static_cast<std::size_t>(wrote));
   }
   return 0;
 }
 
+#ifndef _WIN32
 constexpr std::size_t kWakeDrainBufferBytes = 64;
 constexpr mode_t kLogFileMode = 0644;
 constexpr std::chrono::milliseconds kPollErrorBackoffMs{10};
+#endif
 
 }  // namespace
 
@@ -61,8 +85,15 @@ std::string DropNote(const std::string& before, uint64_t count,
 uint64_t WriteLog(LogFile& file, const std::string& path, std::string bytes) {
   if (file.capped) return bytes.size();
   if (file.fd < 0) {
+#ifdef _WIN32
+    file.fd = ::_open(path.c_str(),
+                      _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY |
+                          _O_NOINHERIT,
+                      _S_IREAD | _S_IWRITE);
+#else
     file.fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
                      kLogFileMode);
+#endif
     if (file.fd < 0) {
       if (!file.reported)
         ConsoleLine(std::cerr)
@@ -95,6 +126,7 @@ uint64_t WriteLog(LogFile& file, const std::string& path, std::string bytes) {
   return lost + unwritten;
 }
 
+#ifndef _WIN32
 void WakePipe(int (&fds)[2], const char* what) {
   {
     const std::lock_guard lock{SpawnMutex()};
@@ -116,6 +148,16 @@ void DrainWakes(int reader) {
   while (::read(reader, drained, sizeof drained) > 0) {
   }
 }
+#else
+void WakePipe(int (&fds)[2], const char* /*what*/) {
+  fds[0] = -1;
+  fds[1] = -1;
+}
+
+void WakeUp(const int (& /*fds*/)[2]) {}
+
+void DrainWakes(int /*reader*/) {}
+#endif
 
 }  // namespace detail
 
@@ -125,6 +167,15 @@ std::string NodeOutputPath(const std::string& output_dir,
 }
 
 ChildOutput::ChildOutput(LauncherOutput* echo) : echo_{echo} {
+#ifdef _WIN32
+  try {
+    const process::SignalsBlocked blocked;
+    writer_ = std::thread{[this] { WriteLoop(); }};
+  } catch (...) {
+    Stop();
+    throw;
+  }
+#else
   detail::WakePipe(wake_, "child output wake pipe");
   try {
     const process::SignalsBlocked blocked;
@@ -134,6 +185,7 @@ ChildOutput::ChildOutput(LauncherOutput* echo) : echo_{echo} {
     Stop();
     throw;
   }
+#endif
 }
 
 ChildOutput::~ChildOutput() { Stop(); }
@@ -141,6 +193,38 @@ ChildOutput::~ChildOutput() { Stop(); }
 void ChildOutput::Add(int reader, const std::string& path,
                       std::string_view name, pid_t pid, bool echo,
                       std::string watch_prefix) {
+#ifdef _WIN32
+  std::shared_ptr<Stream> stream;
+  {
+    const std::lock_guard lock{mutex_};
+    if (stopping_) {
+      ::_close(reader);
+      return;
+    }
+    Pending& pending = pending_[path];
+    if (!watch_prefix.empty()) {
+      pending.watched_pid = pid;
+      pending.watched_line.reset();
+    }
+    const std::string header = "[launcher] " + std::string{name} + " run " +
+                               std::to_string(pending.runs++) + ", pid " +
+                               std::to_string(pid) + "\n";
+    pending.bytes += header;
+    dirty_ = true;
+    stream = std::make_shared<Stream>(Stream{
+        .fd = reader,
+        .pid = pid,
+        .path = path,
+        .echo = echo,
+        .header = {},
+        .watch_prefix = std::move(watch_prefix),
+    });
+    ++active_win_readers_;
+    win_reader_threads_.emplace_back(
+        [this, stream]() mutable { ReadStreamWin(std::move(stream)); });
+  }
+  arrived_.notify_all();
+#else
   ::fcntl(reader, F_SETFL, ::fcntl(reader, F_GETFL) | O_NONBLOCK);
   {
     const std::lock_guard lock{mutex_};
@@ -169,6 +253,7 @@ void ChildOutput::Add(int reader, const std::string& path,
   }
   arrived_.notify_all();
   Wake();
+#endif
 }
 
 std::optional<std::string> ChildOutput::MatchedLine(const std::string& path,
@@ -182,6 +267,43 @@ std::optional<std::string> ChildOutput::MatchedLine(const std::string& path,
 }
 
 void ChildOutput::Stop(std::chrono::milliseconds linger) {
+#ifdef _WIN32
+  std::vector<std::thread> threads_to_join;
+  bool all_finished = false;
+  {
+    std::unique_lock lock{mutex_};
+    if (stopping_ && win_reader_threads_.empty() && !writer_.joinable()) return;
+    stopping_ = true;
+    linger_ = linger;
+    all_finished = readers_done_cv_.wait_for(
+        lock, linger, [this] { return active_win_readers_ == 0; });
+    threads_to_join.swap(win_reader_threads_);
+  }
+  if (!all_finished) {
+    for (auto& t : threads_to_join) {
+      if (t.joinable()) {
+        ::CancelSynchronousIo(static_cast<HANDLE>(t.native_handle()));
+      }
+    }
+    std::unique_lock lock{mutex_};
+    readers_done_cv_.wait_for(lock, std::chrono::milliseconds{100},
+                              [this] { return active_win_readers_ == 0; });
+  }
+  for (auto& t : threads_to_join) {
+    if (!t.joinable()) continue;
+    if (all_finished) {
+      t.join();
+    } else {
+      t.join();
+    }
+  }
+  {
+    const std::lock_guard lock{mutex_};
+    reader_done_ = true;
+  }
+  arrived_.notify_all();
+  if (writer_.joinable()) writer_.join();
+#else
   {
     const std::lock_guard lock{mutex_};
     if (stopping_ && !reader_.joinable() && !writer_.joinable()) return;
@@ -200,6 +322,7 @@ void ChildOutput::Stop(std::chrono::milliseconds linger) {
     if (fd >= 0) ::close(fd);
     fd = -1;
   }
+#endif
 }
 
 uint64_t ChildOutput::Dropped(const std::string& path) const {
@@ -306,6 +429,34 @@ void ChildOutput::EndEcho(Stream& stream) {
   stream.echo_held.clear();
 }
 
+#ifdef _WIN32
+void ChildOutput::ReadStreamWin(std::shared_ptr<Stream> stream) {
+  std::vector<char> buffer(kChildOutputReadBytes);
+  const intptr_t raw = ::_get_osfhandle(stream->fd);
+  if (raw != -1) {
+    HANDLE handle = reinterpret_cast<HANDLE>(raw);
+    for (;;) {
+      DWORD got = 0;
+      if (!::ReadFile(handle, buffer.data(),
+                      static_cast<DWORD>(buffer.size()), &got, nullptr) ||
+          got == 0) {
+        break;
+      }
+      Deliver(*stream, buffer.data(), static_cast<std::size_t>(got));
+    }
+  }
+  EndEcho(*stream);
+  ::_close(stream->fd);
+  stream->fd = -1;
+  {
+    const std::lock_guard lock{mutex_};
+    if (active_win_readers_ > 0) --active_win_readers_;
+  }
+  readers_done_cv_.notify_all();
+}
+
+void ChildOutput::ReadLoop() {}
+#else
 void ChildOutput::ReadLoop() {
   std::vector<Stream> streams;
   std::vector<Stream> picked;
@@ -397,6 +548,7 @@ void ChildOutput::ReadLoop() {
     ::close(stream.fd);
   }
 }
+#endif
 
 void ChildOutput::WriteLoop() {
   std::map<std::string, detail::LogFile> files;
@@ -429,8 +581,15 @@ void ChildOutput::WriteLoop() {
       pending_[path].dropped_total += count;
   }
   lock.unlock();
-  for (auto& [path, file] : files)
-    if (file.fd >= 0) ::close(file.fd);
+  for (auto& [path, file] : files) {
+    if (file.fd >= 0) {
+#ifdef _WIN32
+      ::_close(file.fd);
+#else
+      ::close(file.fd);
+#endif
+    }
+  }
 }
 
 pid_t SpawnDrained(std::vector<std::string> args, std::string& error,

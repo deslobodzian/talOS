@@ -2,8 +2,10 @@
 // post-supervision shutdown finalization, event-log summary, and console
 // reporting for Launcher.
 
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -366,8 +368,18 @@ int Launcher::RefuseLaunch(std::string_view reason,
                                  : std::string{"//studio/bridge:studio_bridge"};
   const NodeSpec spec =
       MakeNodeSpec(kStudioBridgeName, target, options_, /*studio_bridge=*/true);
-  if (spec.binary_path.empty() ||
-      ::access(spec.binary_path.c_str(), X_OK) != 0) {
+  bool bridge_executable = false;
+  if (!spec.binary_path.empty()) {
+#ifdef _WIN32
+    std::error_code bin_ec;
+    bridge_executable = std::filesystem::is_regular_file(
+                            std::filesystem::path{spec.binary_path}, bin_ec) &&
+                        !bin_ec;
+#else
+    bridge_executable = ::access(spec.binary_path.c_str(), X_OK) == 0;
+#endif
+  }
+  if (!bridge_executable) {
     ConsoleLine(std::cerr)
         << "[launcher] cannot serve refusal: studio_bridge not executable at '"
         << (spec.binary_path.empty() ? target : spec.binary_path) << "'\n";
@@ -418,8 +430,13 @@ int Launcher::RefuseLaunch(std::string_view reason,
                            << spawn_error << ")\n";
     return 1;
   }
+#ifdef _WIN32
+  const std::string null_sink = "NUL";
+#else
+  const std::string null_sink = "/dev/null";
+#endif
   if (stdout_fd >= 0) {
-    refusal_output->Add(stdout_fd, "/dev/null", kStudioBridgeName, pid,
+    refusal_output->Add(stdout_fd, null_sink, kStudioBridgeName, pid,
                         /*echo=*/false, std::string{kStudioListeningPrefix});
   }
 
@@ -448,7 +465,7 @@ int Launcher::RefuseLaunch(std::string_view reason,
 
   const auto check_port = [&] {
     if (port_announced) return;
-    const auto matched = refusal_output->MatchedLine("/dev/null", pid);
+    const auto matched = refusal_output->MatchedLine(null_sink, pid);
     if (!matched) return;
     if (const auto bound = ParseStudioListeningPort(*matched)) {
       port_announced = true;
@@ -463,7 +480,7 @@ int Launcher::RefuseLaunch(std::string_view reason,
     int status = 0;
     pid_t reaped = 0;
     do {
-      reaped = ::waitpid(pid, &status, WNOHANG);
+      reaped = WaitProcess(pid, &status, /*no_hang=*/true);
     } while (reaped < 0 && errno == EINTR);
     if (reaped == pid) {
       FinishProcessGroup(pid);

@@ -7,7 +7,9 @@
 // supervision_policy.h (the restart and kill decisions), studio_bridge.h;
 // log_merge.h is log_dump's.
 
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
 
 #include <atomic>
 #include <chrono>

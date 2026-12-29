@@ -1,8 +1,19 @@
 #include "studio/http/uws_loopback.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#endif
 
 #include <charconv>
 #include <cstddef>
@@ -80,9 +91,14 @@ std::filesystem::path ResolveFromInvocationDir(std::string_view path) {
 
 std::string BoundAddress(us_listen_socket_t* listener) {
   if (listener == nullptr) return "?";
+#ifdef _WIN32
+  const auto fd = reinterpret_cast<SOCKET>(us_socket_get_native_handle(
+      0, reinterpret_cast<us_socket_t*>(listener)));
+#else
   const auto fd = static_cast<int>(
       reinterpret_cast<std::intptr_t>(us_socket_get_native_handle(
           0, reinterpret_cast<us_socket_t*>(listener))));
+#endif
   sockaddr_storage address{};
   socklen_t length = sizeof(address);
   if (::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {

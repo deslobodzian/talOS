@@ -63,7 +63,9 @@ TEST(BoundedFileTest, EnforcesSizeCapNoFollowFifoNonBlockingAndEmptyPolicy) {
   const fs::path over = tmp.path / "over.bin";
   const fs::path empty = tmp.path / "empty.bin";
   const fs::path link = tmp.path / "link.bin";
+#ifndef _WIN32
   const fs::path fifo = tmp.path / "pipe.fifo";
+#endif
   const fs::path subdir = tmp.path / "subdir";
 
   std::ofstream(exact, std::ios::binary) << std::string(64, 'a');
@@ -73,7 +75,9 @@ TEST(BoundedFileTest, EnforcesSizeCapNoFollowFifoNonBlockingAndEmptyPolicy) {
     out.close();
   }
   fs::create_symlink(exact, link);
+#ifndef _WIN32
   ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+#endif
   fs::create_directories(subdir);
 
   const auto exact_res = ReadBoundedFile(exact, 64);
@@ -96,7 +100,9 @@ TEST(BoundedFileTest, EnforcesSizeCapNoFollowFifoNonBlockingAndEmptyPolicy) {
   EXPECT_EQ(followed.body.size(), 64u);
 
   // Non-regular files (FIFO and directory) fail closed without blocking.
+#ifndef _WIN32
   EXPECT_EQ(ReadBoundedFile(fifo, 64).status, BoundedFileStatus::kNotFound);
+#endif
   EXPECT_EQ(ReadBoundedFile(subdir, 64).status, BoundedFileStatus::kNotFound);
   EXPECT_EQ(ReadBoundedFile(tmp.path / "missing", 64).status,
             BoundedFileStatus::kNotFound);
@@ -112,14 +118,14 @@ TEST(PathConfinementTest, HandlesAncestorSymlinksAndRejectsEscapes) {
   const fs::path sibling = real_parent / "workspace_sibling";
   fs::create_directories(root / "sub");
   fs::create_directories(sibling);
-  fs::create_symlink(real_parent, alias_parent);
+  fs::create_directory_symlink(real_parent, alias_parent);
 
   std::ofstream(root / "base.toml") << "ok = true\n";
   std::ofstream(root / "sub" / "child.toml") << "ok = true\n";
   std::ofstream(sibling / "secret.toml") << "secret = true\n";
   fs::create_symlink(sibling / "secret.toml", root / "escape_file.toml");
-  fs::create_symlink(sibling, root / "escape_dir");
-  fs::create_symlink(root / "sub", root / "internal_link");
+  fs::create_directory_symlink(sibling, root / "escape_dir");
+  fs::create_directory_symlink(root / "sub", root / "internal_link");
 
   // Tolerates OS-level ancestor symlinks above `root` (like /var ->
   // /private/var on macOS), whether candidate uses the alias or real prefix.

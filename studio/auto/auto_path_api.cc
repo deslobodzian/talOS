@@ -1,7 +1,11 @@
 // Trajectory path CRUD handlers (save, delete, rename) for AutoApi.
 
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -262,7 +266,12 @@ Response AutoApi::PostPathDelete(std::string_view body) {
     return *err_res;
   }
 
-  if (::unlink(abs_target.c_str()) != 0) {
+#ifdef _WIN32
+  const int unlink_rc = ::_wunlink(abs_target.c_str());
+#else
+  const int unlink_rc = ::unlink(abs_target.c_str());
+#endif
+  if (unlink_rc != 0) {
     const int err = errno;
     if (toml_sync.needed) {
       (void)internal::WriteFileAtomically(
@@ -361,8 +370,9 @@ Response AutoApi::PostPathRename(std::string_view body) {
 
   const bool path_differs = (from_rel != to_rel);
   if (path_differs) {
-    struct stat to_st {};
-    if (::lstat(to_abs.c_str(), &to_st) == 0) {
+    std::error_code exist_ec;
+    const auto to_st = fs::symlink_status(to_abs, exist_ec);
+    if (!exist_ec && to_st.type() != fs::file_type::not_found) {
       return internal::JsonResponse(
           kHttpStatusConflict,
           {{"ok", false},
@@ -444,11 +454,22 @@ Response AutoApi::PostPathRename(std::string_view body) {
   }
 
   if (auto err_res = internal::WritePendingToml(*state_, toml_sync)) {
-    if (path_differs) (void)::unlink(to_abs.c_str());
+    if (path_differs) {
+#ifdef _WIN32
+      (void)::_wunlink(to_abs.c_str());
+#else
+      (void)::unlink(to_abs.c_str());
+#endif
+    }
     return *err_res;
   }
 
-  if (path_differs && ::unlink(from_abs.c_str()) != 0 && errno != ENOENT) {
+#ifdef _WIN32
+  const int remove_from_rc = path_differs ? ::_wunlink(from_abs.c_str()) : 0;
+#else
+  const int remove_from_rc = path_differs ? ::unlink(from_abs.c_str()) : 0;
+#endif
+  if (path_differs && remove_from_rc != 0 && errno != ENOENT) {
     const int uerr = errno;
     if (toml_sync.needed) {
       (void)internal::WriteFileAtomically(

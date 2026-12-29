@@ -1,9 +1,20 @@
 #include "studio/auto/auto_test_util.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <cstddef>
@@ -275,6 +286,35 @@ studio::http::testing::LoopbackHttpReply SendHttp(std::uint16_t port,
 
 LocalTcpServer::LocalTcpServer(std::string raw_response, Reply reply)
     : response_{std::move(raw_response)}, reply_{reply} {
+#ifdef _WIN32
+  static const bool wsa_ok = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  if (!wsa_ok) throw std::runtime_error("WSAStartup failed");
+  const SOCKET raw = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  if (raw == INVALID_SOCKET) {
+    throw std::runtime_error("socket failed: WSA " +
+                             std::to_string(::WSAGetLastError()));
+  }
+  listen_fd_ = static_cast<std::uintptr_t>(raw);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = 0;
+  int len = sizeof(addr);
+  if (::bind(raw, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+      ::getsockname(raw, reinterpret_cast<sockaddr*>(&addr), &len) != 0 ||
+      ::listen(raw, kListenBacklog) != 0) {
+    const int err = ::WSAGetLastError();
+    ::closesocket(raw);
+    listen_fd_ = kInvalidSocket;
+    throw std::runtime_error("listen on 127.0.0.1 failed: WSA " +
+                             std::to_string(err));
+  }
+  port_ = ntohs(addr.sin_port);
+  thread_ = std::thread{[this] { Serve(); }};
+#else
   listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd_ < 0) ThrowErrno("socket");
   sockaddr_in addr{};
@@ -294,6 +334,7 @@ LocalTcpServer::LocalTcpServer(std::string raw_response, Reply reply)
   }
   port_ = ntohs(addr.sin_port);
   thread_ = std::thread{[this] { Serve(); }};
+#endif
 }
 
 LocalTcpServer::~LocalTcpServer() {
@@ -306,6 +347,20 @@ LocalTcpServer::~LocalTcpServer() {
   // A client that never came leaves accept() waiting; be that client
   // (shutdown() of a listening socket wakes accept() on Linux, not macOS).
   if (!accepted) {
+#ifdef _WIN32
+    const SOCKET wake = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(port_);
+    if (wake == INVALID_SOCKET ||
+        ::connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
+            0) {
+      ::closesocket(static_cast<SOCKET>(listen_fd_));
+      listen_fd_ = kInvalidSocket;
+    }
+    if (wake != INVALID_SOCKET) ::closesocket(wake);
+#else
     const int wake = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -316,9 +371,17 @@ LocalTcpServer::~LocalTcpServer() {
       ::shutdown(listen_fd_, SHUT_RDWR);  // Wakes accept() on Linux at least.
     }
     if (wake >= 0) ::close(wake);
+#endif
   }
   thread_.join();
+#ifdef _WIN32
+  if (listen_fd_ != kInvalidSocket) {
+    ::closesocket(static_cast<SOCKET>(listen_fd_));
+    listen_fd_ = kInvalidSocket;
+  }
+#else
   ::close(listen_fd_);
+#endif
 }
 
 std::string LocalTcpServer::target() const {
@@ -339,6 +402,29 @@ void LocalTcpServer::Release() {
 }
 
 void LocalTcpServer::Serve() {
+#ifdef _WIN32
+  const SOCKET client =
+      ::accept(static_cast<SOCKET>(listen_fd_), nullptr, nullptr);
+  if (client == INVALID_SOCKET) return;
+  char request[kRequestBufferBytes];
+  (void)::recv(client, request, static_cast<int>(sizeof(request)), 0);
+  {
+    const std::lock_guard lock{mutex_};
+    accepted_ = true;
+  }
+  changed_.notify_all();
+  if (reply_ == Reply::kAfterRelease) {
+    std::unique_lock lock{mutex_};
+    changed_.wait(lock, [this] { return released_; });
+  }
+  for (std::size_t sent = 0; sent < response_.size();) {
+    const int n = ::send(client, response_.data() + sent,
+                         static_cast<int>(response_.size() - sent), 0);
+    if (n <= 0) break;
+    sent += static_cast<std::size_t>(n);
+  }
+  ::closesocket(client);
+#else
   const int client = ::accept(listen_fd_, nullptr, nullptr);
   if (client < 0) return;
 #ifdef SO_NOSIGPIPE
@@ -364,6 +450,7 @@ void LocalTcpServer::Serve() {
     sent += static_cast<std::size_t>(n);
   }
   ::close(client);
+#endif
 }
 
 }  // namespace studio::auto_builder::testing

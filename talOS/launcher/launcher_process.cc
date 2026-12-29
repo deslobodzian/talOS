@@ -1,8 +1,18 @@
 // Process launch, restart scheduling, stop-signal management, restart log
 // trimming, and single-node recorded-input replay for Launcher.
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -46,12 +56,24 @@ constexpr int64_t kDefaultPeriodUs = 5000;
 // are async-signal-safe. Clears a stop an earlier session of this process
 // took. StopSignals::Install calls it before a roster-starting launch
 // creates anything.
+#ifdef _WIN32
+BOOL WINAPI OnWinConsoleCtrl(DWORD /*ctrl_type*/) {
+  process::RequestStop(SIGINT);
+  SupervisionWakeup::Wake();
+  return TRUE;
+}
+#endif
+
 void InstallSignals() {
   // The stop pipe exists before a stop can arrive, and a stop an earlier
   // session of this process took is cleared, its byte read out.
   process::StopFd();
   process::stop_requested.store(false);
   process::ConsumeStopWake();
+#ifdef _WIN32
+  process::InstallStopHandlers();
+  ::SetConsoleCtrlHandler(&OnWinConsoleCtrl, TRUE);
+#else
   struct sigaction stop {};
   // The flag and the stop pipe first (process::RequestStop): the wake
   // written next makes the sleeping supervision loop run a pass, which reads
@@ -70,6 +92,18 @@ void InstallSignals() {
   if (::sigaction(SIGHUP, nullptr, &hangup) == 0 &&
       hangup.sa_handler != SIG_IGN)
     ::sigaction(SIGHUP, &stop, nullptr);
+#endif
+}
+
+bool IsExecutableBinary(const std::string& binary) {
+  if (binary.empty()) return false;
+#ifdef _WIN32
+  std::error_code ec;
+  return std::filesystem::is_regular_file(std::filesystem::path{binary}, ec) &&
+         !ec;
+#else
+  return ::access(binary.c_str(), X_OK) == 0;
+#endif
 }
 
 }  // namespace
@@ -78,16 +112,22 @@ namespace internal {
 
 void StopSignals::Install() {
   if (installed_) return;
+#ifndef _WIN32
   for (std::size_t i = 0; i < kSignals.size(); ++i)
     ::sigaction(kSignals[i], nullptr, &saved_[i]);
+#endif
   installed_ = true;
   InstallSignals();
 }
 
 StopSignals::~StopSignals() {
   if (!installed_) return;
+#ifdef _WIN32
+  ::SetConsoleCtrlHandler(&OnWinConsoleCtrl, FALSE);
+#else
   for (std::size_t i = 0; i < kSignals.size(); ++i)
     ::sigaction(kSignals[i], &saved_[i], nullptr);
+#endif
 }
 
 // A run of this member was spawned at `spawned`, or, for every first run,
@@ -315,7 +355,7 @@ void Launcher::SpawnRoster(const std::vector<NodeSpec>& node_specs,
 
     if (launch.traits.studio_bridge) {
       const std::string& binary = launch.args.front();
-      if (binary.empty() || ::access(binary.c_str(), X_OK) != 0) {
+      if (!IsExecutableBinary(binary)) {
         ConsoleLine(std::cerr) << "[launcher] studio_bridge not executable at '"
                                << (binary.empty() ? proc.target : binary)
                                << "'; session runs without Studio\n";
@@ -652,14 +692,16 @@ int Launcher::RunOnRecordedInputs(const std::vector<NodeSpec>& specs) {
     return 1;
   }
   int status = 0;
-  while (::waitpid(pid, &status, 0) < 0) {
+  while (WaitProcess(pid, &status, /*no_hang=*/false) < 0) {
     if (errno != EINTR) return 1;
   }
   FinishProcessGroup(pid);
-  const bool clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  const bool clean =
+      ProcessExitedNormally(status) && ProcessExitCode(status) == 0;
   ConsoleLine(std::cout) << "[launcher] " << spec->name << " finished ("
                          << ExitReason(status) << ")\n";
-  return clean ? 0 : (WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+  return clean ? 0
+               : (ProcessExitedNormally(status) ? ProcessExitCode(status) : 1);
 }
 
 }  // namespace talos::launcher

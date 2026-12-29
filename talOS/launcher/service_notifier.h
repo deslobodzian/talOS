@@ -1,9 +1,11 @@
 #pragma once
 
+#ifndef _WIN32
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 #include <charconv>
 #include <chrono>
@@ -19,9 +21,11 @@ namespace talos::launcher {
 
 // A nonblocking sd_notify transport: a failed or full socket must never stall
 // supervision. Only the supervision thread sends watchdog notifications.
+// On Windows (no systemd sd_notify), this is a silent no-op.
 class ServiceNotifier {
  public:
   ServiceNotifier() {
+#ifndef _WIN32
     // systemd sets WATCHDOG_USEC with WatchdogSec=; without a socket to send
     // WATCHDOG=1 on it goes unused.
     const char* watchdog = std::getenv("WATCHDOG_USEC");
@@ -54,10 +58,13 @@ class ServiceNotifier {
       ::close(fd_);
       fd_ = -1;
     }
+#endif
   }
 
   ~ServiceNotifier() {
+#ifndef _WIN32
     if (fd_ >= 0) ::close(fd_);
+#endif
   }
   ServiceNotifier(const ServiceNotifier&) = delete;
   ServiceNotifier& operator=(const ServiceNotifier&) = delete;
@@ -94,16 +101,22 @@ class ServiceNotifier {
   }
 
   void Send(std::string_view message) const {
+#ifdef _WIN32
+    (void)message;
+#else
     if (fd_ < 0) return;
     (void)::sendto(fd_, message.data(), message.size(), 0,
                    reinterpret_cast<const sockaddr*>(&address_), length_);
+#endif
   }
 
  private:
   int fd_{-1};
   std::optional<std::chrono::microseconds> watchdog_;
+#ifndef _WIN32
   sockaddr_un address_{};
   socklen_t length_{0};
+#endif
 };
 
 }  // namespace talos::launcher

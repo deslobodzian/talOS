@@ -1,5 +1,16 @@
 #include "studio/bridge/sim_ds.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -7,11 +18,13 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +75,20 @@ constexpr std::int64_t kPortFileMtimeSettleWindowNs = 50'000'000LL;
 constexpr std::string_view kVirtualJoystickName = "Studio Virtual DS";
 
 bool MtimeSettled(std::int64_t mtime_sec, std::int64_t mtime_nsec) noexcept {
+#ifdef _WIN32
+  FILETIME now_ft{};
+  ::GetSystemTimeAsFileTime(&now_ft);
+  const std::uint64_t now_100ns =
+      (static_cast<std::uint64_t>(now_ft.dwHighDateTime) << 32) |
+      static_cast<std::uint64_t>(now_ft.dwLowDateTime);
+  const std::uint64_t file_100ns =
+      (static_cast<std::uint64_t>(static_cast<std::uint32_t>(mtime_sec)) << 32) |
+      static_cast<std::uint64_t>(static_cast<std::uint32_t>(mtime_nsec));
+  if (now_100ns < file_100ns) return false;
+  constexpr std::uint64_t kSettle100Ns =
+      static_cast<std::uint64_t>(kPortFileMtimeSettleWindowNs / 100);
+  return (now_100ns - file_100ns) >= kSettle100Ns;
+#else
   struct timespec now {};
   if (::clock_gettime(CLOCK_REALTIME, &now) != 0) return false;
   const std::int64_t dsec = static_cast<std::int64_t>(now.tv_sec) - mtime_sec;
@@ -70,6 +97,7 @@ bool MtimeSettled(std::int64_t mtime_sec, std::int64_t mtime_nsec) noexcept {
   const std::int64_t delta_ns =
       dsec * kNsPerS + (static_cast<std::int64_t>(now.tv_nsec) - mtime_nsec);
   return delta_ns >= kPortFileMtimeSettleWindowNs;
+#endif
 }
 
 ApiResponse JsonError(int status, std::string_view message) {
@@ -271,7 +299,9 @@ bool ParseNonZeroPort(std::string_view text, std::uint16_t& port_out) noexcept {
 
 FieldGlbResult ReadFieldGlb(const std::filesystem::path& path,
                             std::uintmax_t max_bytes) {
-  if (path.empty() || path.native().find('\0') != std::string::npos) {
+  if (path.empty() ||
+      path.native().find(static_cast<std::filesystem::path::value_type>(
+          '\0')) != std::filesystem::path::string_type::npos) {
     return {.status = studio::http::BoundedFileStatus::kNotFound};
   }
   // Follow symlinks so Bazel runfiles (`bazel-bin/.../*.glb`) work cleanly
@@ -294,9 +324,50 @@ FieldGlbResult ReadFieldGlb(const std::filesystem::path& path,
 
 bool FieldGlbAvailable(const std::filesystem::path& path,
                        std::uintmax_t max_bytes) {
-  if (path.empty() || path.native().find('\0') != std::string::npos) {
+  if (path.empty() ||
+      path.native().find(static_cast<std::filesystem::path::value_type>(
+          '\0')) != std::filesystem::path::string_type::npos) {
     return false;
   }
+#ifdef _WIN32
+  HANDLE handle = ::CreateFileW(
+      path.c_str(), GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  if (::GetFileType(handle) != FILE_TYPE_DISK) {
+    ::CloseHandle(handle);
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!::GetFileInformationByHandle(handle, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    ::CloseHandle(handle);
+    return false;
+  }
+  const auto size =
+      (static_cast<std::uintmax_t>(info.nFileSizeHigh) << 32) |
+      static_cast<std::uintmax_t>(info.nFileSizeLow);
+  if (size < kMinFieldGlbBytes || size > max_bytes) {
+    ::CloseHandle(handle);
+    return false;
+  }
+  std::array<char, 4> magic{};
+  std::size_t got_total = 0;
+  while (got_total < magic.size()) {
+    DWORD got = 0;
+    if (!::ReadFile(handle, magic.data() + got_total,
+                    static_cast<DWORD>(magic.size() - got_total), &got,
+                    nullptr) ||
+        got == 0) {
+      ::CloseHandle(handle);
+      return false;
+    }
+    got_total += static_cast<std::size_t>(got);
+  }
+  ::CloseHandle(handle);
+  return std::string_view{magic.data(), magic.size()} == kGlbMagic;
+#else
   int raw_fd = -1;
   do {
     raw_fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -322,6 +393,7 @@ bool FieldGlbAvailable(const std::filesystem::path& path,
     got_total += static_cast<std::size_t>(got);
   }
   return std::string_view{magic.data(), magic.size()} == kGlbMagic;
+#endif
 }
 
 std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
@@ -344,8 +416,27 @@ std::string EnrichCapabilitiesJson(std::string_view base_capabilities_json,
   return doc.dump();
 }
 
+#ifdef _WIN32
+void SimDsClient::CloseSocket() noexcept {
+  if (sock_ != kInvalidWinSocket) {
+    ::closesocket(static_cast<SOCKET>(sock_));
+    sock_ = kInvalidWinSocket;
+  }
+}
+#endif
+
+SimDsClient::~SimDsClient() {
+#ifdef _WIN32
+  CloseSocket();
+#endif
+}
+
 void SimDsClient::Configure(const SimDsOptions& options) {
+#ifdef _WIN32
+  CloseSocket();
+#else
   sock_.reset();
+#endif
   simulation_ = options.simulation;
   fixed_port_ = options.simulation ? options.port : 0;
   port_file_ = options.simulation ? options.port_file : std::string{};
@@ -377,6 +468,41 @@ std::uint16_t SimDsClient::ResolvePort() const {
   if (fixed_port_ > 0) return fixed_port_;
   if (port_file_.empty()) return 0;
 
+  PortFileCache stat_key{};
+#ifdef _WIN32
+  const std::filesystem::path port_path{port_file_};
+  HANDLE handle = ::CreateFileW(
+      port_path.c_str(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  BY_HANDLE_FILE_INFORMATION info{};
+  const bool regular =
+      handle != INVALID_HANDLE_VALUE &&
+      ::GetFileType(handle) == FILE_TYPE_DISK &&
+      ::GetFileInformationByHandle(handle, &info) &&
+      (info.dwFileAttributes &
+       (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+  if (handle != INVALID_HANDLE_VALUE) ::CloseHandle(handle);
+  if (!regular) {
+    port_cache_ = {};
+    return 0;
+  }
+  stat_key.dev = info.dwVolumeSerialNumber;
+  stat_key.ino = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
+                 static_cast<std::uint64_t>(info.nFileIndexLow);
+  stat_key.size = static_cast<std::int64_t>(
+      (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
+      static_cast<std::uint64_t>(info.nFileSizeLow));
+  stat_key.mtime_sec =
+      static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
+  stat_key.mtime_nsec =
+      static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
+  stat_key.ctime_sec =
+      static_cast<std::int64_t>(info.ftCreationTime.dwHighDateTime);
+  stat_key.ctime_nsec =
+      static_cast<std::int64_t>(info.ftCreationTime.dwLowDateTime);
+#else
   // lstat() (no symlink follow) matches ReadBoundedFile's O_NOFOLLOW rule:
   // missing files, symlinks, and non-regular files invalidate the cache and
   // fail closed without opening the path.
@@ -386,7 +512,6 @@ std::uint16_t SimDsClient::ResolvePort() const {
     return 0;
   }
 
-  PortFileCache stat_key{};
   stat_key.dev = static_cast<std::uint64_t>(st.st_dev);
   stat_key.ino = static_cast<std::uint64_t>(st.st_ino);
   stat_key.size = static_cast<std::int64_t>(st.st_size);
@@ -400,6 +525,7 @@ std::uint16_t SimDsClient::ResolvePort() const {
   stat_key.mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
   stat_key.ctime_sec = static_cast<std::int64_t>(st.st_ctim.tv_sec);
   stat_key.ctime_nsec = static_cast<std::int64_t>(st.st_ctim.tv_nsec);
+#endif
 #endif
   const bool metadata_matches = port_cache_.valid && port_cache_.port > 0 &&
                                 port_cache_.dev == stat_key.dev &&
@@ -435,6 +561,24 @@ std::uint16_t SimDsClient::ResolvePort() const {
 
 bool SimDsClient::EnsureSocket() {
   if (!configured_) return false;
+#ifdef _WIN32
+  if (sock_ != kInvalidWinSocket) return true;
+  static const bool wsa_ok = [] {
+    WSADATA data{};
+    return ::WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  if (!wsa_ok) return false;
+  const SOCKET raw = ::WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+                                  WSA_FLAG_NO_HANDLE_INHERIT);
+  if (raw == INVALID_SOCKET) return false;
+  u_long nonblock = 1;
+  if (::ioctlsocket(raw, FIONBIO, &nonblock) != 0) {
+    ::closesocket(raw);
+    return false;
+  }
+  sock_ = static_cast<std::uintptr_t>(raw);
+  return true;
+#else
   if (sock_.valid()) return true;
   const int raw = ::socket(AF_INET, SOCK_DGRAM, 0);
   if (raw < 0) return false;
@@ -446,6 +590,7 @@ bool SimDsClient::EnsureSocket() {
   }
   sock_ = std::move(candidate);
   return true;
+#endif
 }
 
 bool SimDsClient::SendDatagram(std::uint16_t port, const std::uint8_t* data,
@@ -456,12 +601,20 @@ bool SimDsClient::SendDatagram(std::uint16_t port, const std::uint8_t* data,
   // Strictly hardcoded IPv4 loopback; never configurable to another host.
   dest.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   dest.sin_port = htons(port);
+#ifdef _WIN32
+  const int sent =
+      ::sendto(static_cast<SOCKET>(sock_), reinterpret_cast<const char*>(data),
+               static_cast<int>(bytes), 0,
+               reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+  return sent == static_cast<int>(bytes);
+#else
   ssize_t sent = -1;
   do {
     sent = ::sendto(sock_.get(), data, bytes, 0,
                     reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
   } while (sent < 0 && errno == EINTR);
   return sent == static_cast<ssize_t>(bytes);
+#endif
 }
 
 bool SimDsClient::SendWithPortRetry(std::uint16_t initial_port,

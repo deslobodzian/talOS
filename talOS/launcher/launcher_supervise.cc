@@ -1,7 +1,9 @@
 // Supervision event loop, two-phase shutdown, restart dispatch, wake
 // scheduling, and session-file worker plumbing for Launcher.
 
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -52,8 +54,9 @@ bool RosterContinues(const std::vector<NodeProcessInfo>& procs,
 
 std::string_view RunEndReason(std::string_view kill_reason, bool stopping,
                               int status) {
-  const bool clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-  const int signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+  const bool clean =
+      ProcessExitedNormally(status) && ProcessExitCode(status) == 0;
+  const int signal = ProcessSignaled(status) ? ProcessTermSignal(status) : 0;
   if (kill_reason.empty() && !stopping) return clean ? kRunExit : kRunCrash;
   if (!kill_reason.empty() && kill_reason != kRunStop &&
       kill_reason != kRunStopTimeout)
@@ -65,7 +68,7 @@ std::string_view RunEndReason(std::string_view kill_reason, bool stopping,
 
 bool EndedByOwnStopSignal(std::string_view kill_reason, int status) {
   return (kill_reason == kRunStop || kill_reason == kRunStopTimeout) &&
-         WIFSIGNALED(status) && WTERMSIG(status) == kStopSignal;
+         ProcessSignaled(status) && ProcessTermSignal(status) == kStopSignal;
 }
 
 SupervisionTime NextSupervisionWake(const SupervisionWakeInputs& inputs) {
@@ -268,7 +271,7 @@ void Launcher::Supervise(SessionManifest& manifest,
         }
       }
       int status = 0;
-      if (::waitpid(proc.pid, &status, WNOHANG) != proc.pid) continue;
+      if (WaitProcess(proc.pid, &status, /*no_hang=*/true) != proc.pid) continue;
       FinishProcessGroup(proc.pid);
       CheckBridgeProtocol(proc, launch, status_observer);
       // The run's counts as it ended, before EndRun closes the run. Observers
@@ -287,10 +290,13 @@ void Launcher::Supervise(SessionManifest& manifest,
         }
       }
       proc.exited = true;
-      proc.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-      proc.exit_signal = WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+      proc.exit_code =
+          ProcessExitedNormally(status) ? ProcessExitCode(status) : -1;
+      proc.exit_signal =
+          ProcessSignaled(status) ? ProcessTermSignal(status) : 0;
       manifest_changed = true;
-      const bool clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      const bool clean =
+          ProcessExitedNormally(status) && ProcessExitCode(status) == 0;
       // Read only from the launcher's own record of what it sent, never
       // from the stop flag: a stop signal from elsewhere that ended the run
       // first is not the session's (EndedByOwnStopSignal). Recorded in the

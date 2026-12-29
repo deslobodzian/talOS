@@ -1,6 +1,8 @@
 #pragma once
 
+#ifndef _WIN32
 #include <sys/file.h>
+#endif
 
 #include <chrono>
 #include <filesystem>
@@ -14,6 +16,17 @@
 #include "talOS/launcher/session_retention.h"
 
 namespace talos::launcher {
+
+#ifdef _WIN32
+inline constexpr int LOCK_SH = 1;
+inline constexpr int LOCK_EX = 2;
+inline constexpr int LOCK_NB = 4;
+inline constexpr int LOCK_UN = 8;
+
+int DefaultFlock(int fd, int operation);
+#else
+inline int DefaultFlock(int fd, int operation) { return ::flock(fd, operation); }
+#endif
 
 // Logical name keying the per-namespace session lock file
 // (introspect::LockFilePath).
@@ -89,11 +102,11 @@ enum class LogRootLocks {
 // Probes advisory-lock support on `root` via kLockProbeFile; fails closed
 // (kSupported on open failure, kUnavailable on ENOLCK, REQ-OPS-11).
 LogRootLocks ProbeLogRootLocks(const std::filesystem::path& root,
-                               const FlockFunction& lock = ::flock);
+                               const FlockFunction& lock = DefaultFlock);
 
 // True iff ProbeLogRootLocks(root) == kUnsupported (never true for ENOLCK).
 bool LogRootTakesNoLocks(const std::filesystem::path& root,
-                         const FlockFunction& lock = ::flock);
+                         const FlockFunction& lock = DefaultFlock);
 
 // Exclusive per-session-directory advisory flock(2) coordinating launches in
 // distinct shared-memory namespaces and retention sweeps sharing a log root.
@@ -110,19 +123,19 @@ class SessionDirectoryLock {
   // all other errors.
   static std::optional<SessionDirectoryLock> Create(
       const std::filesystem::path& dir, const CreateDirectory& create,
-      std::error_code& error, const FlockFunction& lock = ::flock);
+      std::error_code& error, const FlockFunction& lock = DefaultFlock);
 
   // True if `dir`'s lock is held or cannot be proven absent (fails closed on
   // EACCES/EMFILE/ENOLCK/etc.). Creates nothing.
   static bool Held(const std::filesystem::path& dir, bool root_takes_no_locks,
-                   const FlockFunction& lock = ::flock);
+                   const FlockFunction& lock = DefaultFlock);
 
   // Acquires `dir`'s lock for retention removal, setting `held` if busy/raced
   // or `error` on I/O failure; returns an unlocked handle only when
   // `root_takes_no_locks` and flock reports FlockUnsupported.
   static std::optional<SessionDirectoryLock> TakeIdle(
       const std::filesystem::path& dir, bool root_takes_no_locks, bool& held,
-      std::error_code& error, const FlockFunction& lock = ::flock);
+      std::error_code& error, const FlockFunction& lock = DefaultFlock);
 
   enum class Refreshed {
     kHeld,     // Path still names the locked inode.
@@ -134,7 +147,7 @@ class SessionDirectoryLock {
 
   // Touches the lock file and kSessionQuietFiles (without creating absent
   // files), retrying lock acquisition if the path was replaced.
-  Refreshed Refresh(const FlockFunction& lock = ::flock);
+  Refreshed Refresh(const FlockFunction& lock = DefaultFlock);
 
   const std::string& path() const { return path_; }
   bool held() const { return fd_ >= 0; }

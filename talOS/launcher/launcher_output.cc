@@ -1,8 +1,19 @@
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <io.h>
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -27,9 +38,11 @@
 namespace talos::launcher {
 namespace {
 
+#ifndef _WIN32
 // Lowest descriptor number above stdin/stdout/stderr for duplicated standard
 // stream copies so fd 0/1/2 cannot be reused underneath the descriptor writer.
 constexpr int kMinNonStdFd = 3;
+#endif
 
 }  // namespace
 
@@ -38,7 +51,11 @@ struct LauncherOutput::State {
   // One real descriptor: 1, or 2 unless it is the same file as 1, whose
   // lines then share 1's queue and keep their order.
   struct Descriptor {
+#ifdef _WIN32
+    HANDLE handle{INVALID_HANDLE_VALUE};
+#else
     int fd{-1};           // A close-on-exec copy; -1 when unusable.
+#endif
     std::size_t chunk{};  // Bytes per write (PIPE_BUF for a pipe or socket).
     const char* name{""};
     // Under mutex:
@@ -52,10 +69,19 @@ struct LauncherOutput::State {
   // Only once no thread holds it: a writer left inside a write() keeps its
   // descriptor open, so the number is never reused under it.
   ~State() {
+#ifdef _WIN32
+    for (Descriptor& descriptor : descriptors) {
+      if (descriptor.handle != INVALID_HANDLE_VALUE &&
+          descriptor.handle != nullptr) {
+        ::CloseHandle(descriptor.handle);
+      }
+    }
+#else
     for (Descriptor& descriptor : descriptors)
       if (descriptor.fd >= 0) ::close(descriptor.fd);
     for (const int fd : wake)
       if (fd >= 0) ::close(fd);
+#endif
   }
   State(const State&) = delete;
   State& operator=(const State&) = delete;
@@ -72,7 +98,13 @@ struct LauncherOutput::State {
                             std::size_t size);
 
   // A full wake pipe already holds a wakeup.
-  void Wake() const { detail::WakeUp(wake); }
+  void Wake() {
+#ifdef _WIN32
+    desc_wake.notify_one();
+#else
+    detail::WakeUp(wake);
+#endif
+  }
 
   // Under mutex: puts in talos.log's buffer how many bytes each descriptor
   // never took.
@@ -104,6 +136,9 @@ struct LauncherOutput::State {
   std::size_t target[2]{0, 1};
   int wake[2]{-1, -1};
   std::mutex mutex;
+#ifdef _WIN32
+  std::condition_variable desc_wake;
+#endif
   std::condition_variable file_wake;
   std::condition_variable writer_ended;
   // Guarded by mutex:
@@ -139,6 +174,33 @@ std::streamsize LauncherOutput::Sink::xsputn(const char* data,
 LauncherOutput::LauncherOutput()
     : state_{std::make_shared<State>()}, out_{*state_, 1}, err_{*state_, 2} {
   State& state = *state_;
+#ifdef _WIN32
+  constexpr DWORD kStdHandles[2] = {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+  HANDLE raw_handles[2]{INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+  for (std::size_t i = 0; i < 2; ++i) {
+    State::Descriptor& descriptor = state.descriptors[i];
+    descriptor.name = i == 0 ? "stdout" : "stderr";
+    raw_handles[i] = ::GetStdHandle(kStdHandles[i]);
+    if (raw_handles[i] != INVALID_HANDLE_VALUE && raw_handles[i] != nullptr) {
+      HANDLE dup = INVALID_HANDLE_VALUE;
+      if (::DuplicateHandle(::GetCurrentProcess(), raw_handles[i],
+                            ::GetCurrentProcess(), &dup, 0, FALSE,
+                            DUPLICATE_SAME_ACCESS)) {
+        descriptor.handle = dup;
+      }
+    }
+    descriptor.closed = descriptor.handle == INVALID_HANDLE_VALUE ||
+                        descriptor.handle == nullptr;
+    descriptor.chunk = std::numeric_limits<std::size_t>::max();
+  }
+  if (!state.descriptors[0].closed && !state.descriptors[1].closed &&
+      raw_handles[0] == raw_handles[1]) {
+    state.target[1] = 0;
+    ::CloseHandle(state.descriptors[1].handle);
+    state.descriptors[1].handle = INVALID_HANDLE_VALUE;
+    state.descriptors[1].closed = true;
+  }
+#else
   // Probe and duplicate standard descriptors before opening the wake pipe so
   // closed fd 0/1/2 can never be hijacked as stdout or stderr.
   struct stat seen[2]{};
@@ -171,6 +233,7 @@ LauncherOutput::LauncherOutput()
     state.descriptors[1].closed = true;
   }
   detail::WakePipe(state.wake, "launcher output wake pipe");
+#endif
   try {
     const process::SignalsBlocked blocked;
     descriptor_writer_ =
@@ -317,6 +380,104 @@ void LauncherOutput::Stop(std::chrono::milliseconds linger) {
 }
 
 void LauncherOutput::State::DescriptorLoop() {
+#ifdef _WIN32
+  std::string batch[2];
+  std::size_t written[2]{0, 0};
+  for (;;) {
+    bool any = false;
+    bool stopped = false;
+    bool noted = false;
+    Clock::time_point until;
+    {
+      std::unique_lock lock{mutex};
+      for (;;) {
+        any = false;
+        for (std::size_t i = 0; i < 2; ++i) {
+          Descriptor& descriptor = descriptors[i];
+          if (descriptor.closed) continue;
+          if (written[i] == batch[i].size() &&
+              (!descriptor.pending.empty() || descriptor.dropped != 0)) {
+            batch[i] = std::move(descriptor.pending);
+            descriptor.pending.clear();
+            written[i] = 0;
+            if (descriptor.dropped != 0) {
+              batch[i] += detail::DropNote(batch[i], descriptor.dropped,
+                                           std::string{"the launcher's "} +
+                                               descriptor.name +
+                                               " fell behind");
+              if (!file_path.empty() && !abandoned) {
+                NoteInFile("[launcher] " + std::to_string(descriptor.dropped) +
+                           " bytes for the launcher's " + descriptor.name +
+                           " were not written: its reader fell behind\n");
+                noted = true;
+              }
+              descriptor.dropped = 0;
+            }
+          }
+          descriptor.taken = batch[i].size() - written[i];
+          if (descriptor.taken != 0) any = true;
+        }
+        stopped = stopping;
+        until = give_up;
+        if (any || stopped) break;
+        desc_wake.wait(lock);
+      }
+    }
+    if (noted) file_wake.notify_one();
+    if (stopped && !any) break;
+    if (stopped && Clock::now() >= until) break;
+    for (std::size_t i = 0; i < 2; ++i) {
+      if (written[i] >= batch[i].size()) continue;
+      Descriptor& descriptor = descriptors[i];
+      const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(
+          batch[i].size() - written[i], std::numeric_limits<DWORD>::max()));
+      DWORD wrote = 0;
+      if (::WriteFile(descriptor.handle, batch[i].data() + written[i], chunk,
+                      &wrote, nullptr) &&
+          wrote > 0) {
+        written[i] += static_cast<std::size_t>(wrote);
+        const std::lock_guard lock{mutex};
+        descriptor.taken = batch[i].size() - written[i];
+        continue;
+      }
+      const DWORD win_err = ::GetLastError();
+      bool left_behind = false;
+      {
+        const std::lock_guard lock{mutex};
+        descriptor.closed = true;
+        descriptor.pending.clear();
+        descriptor.dropped = 0;
+        descriptor.taken = 0;
+        left_behind = abandoned;
+      }
+      batch[i].clear();
+      written[i] = 0;
+      if (left_behind) continue;
+      const std::string line = std::string{"[launcher] "} + descriptor.name +
+                               ": Win32 error " + std::to_string(win_err) +
+                               "; the launcher no longer writes to it (its "
+                               "lines are in talos.log, node output in each "
+                               "<name>.log)\n";
+      {
+        const std::lock_guard lock{mutex};
+        Descriptor& other = descriptors[i == 0 ? target[1] : 0];
+        if (!other.closed)
+          other.dropped += Append(other.pending, line.data(), line.size());
+        NoteInFile(line);
+      }
+      file_wake.notify_one();
+      Wake();
+    }
+  }
+  {
+    const std::lock_guard lock{mutex};
+    for (std::size_t i = 0; i < 2; ++i)
+      descriptors[i].taken = batch[i].size() - written[i];
+    if (!abandoned) NoteUnwritten();
+    descriptors_ended = true;
+  }
+  writer_ended.notify_all();
+#else
   // What each descriptor's writer has taken, and how much of it is written.
   std::string batch[2];
   std::size_t written[2]{0, 0};
@@ -445,6 +606,7 @@ void LauncherOutput::State::DescriptorLoop() {
     descriptors_ended = true;
   }
   writer_ended.notify_all();
+#endif
 }
 
 void LauncherOutput::State::FileLoop() {
@@ -468,7 +630,13 @@ void LauncherOutput::State::FileLoop() {
     lock.lock();
   }
   lock.unlock();
-  if (file.fd >= 0) ::close(file.fd);
+  if (file.fd >= 0) {
+#ifdef _WIN32
+    ::_close(file.fd);
+#else
+    ::close(file.fd);
+#endif
+  }
 }
 
 }  // namespace talos::launcher

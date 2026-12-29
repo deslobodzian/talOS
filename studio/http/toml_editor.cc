@@ -1,6 +1,16 @@
 #include "studio/http/toml_editor.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -544,6 +554,33 @@ OptimisticReadResult ReadRegularFileWithSha256Check(
     const std::function<std::string(std::string_view)>& sha256_fn,
     const OptimisticReadOptions& options) {
   OptimisticReadResult out;
+#ifdef _WIN32
+  const DWORD attrs = ::GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      if (expected_sha256.empty() &&
+          options.allow_missing_when_expected_empty) {
+        out.status = OptimisticReadStatus::kMissingOk;
+        return out;
+      }
+      out.status = OptimisticReadStatus::kConflictMissing;
+      out.error = "file was removed on disk since it was loaded";
+      return out;
+    }
+    out.status = (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION)
+                     ? OptimisticReadStatus::kPermissionDenied
+                     : OptimisticReadStatus::kIoError;
+    out.error = "cannot inspect file (Win32 error " + std::to_string(err) + ")";
+    return out;
+  }
+  if ((attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+                FILE_ATTRIBUTE_DEVICE)) != 0) {
+    out.status = OptimisticReadStatus::kNotRegularFile;
+    out.error = "path is not a regular file";
+    return out;
+  }
+#else
   struct stat st {};
   if (::lstat(path.c_str(), &st) != 0) {
     const int err = errno;
@@ -568,6 +605,7 @@ OptimisticReadResult ReadRegularFileWithSha256Check(
     out.error = "path is not a regular file";
     return out;
   }
+#endif
 
   BoundedFileResult read_res = ReadBoundedFile(
       path, options.max_bytes, {.follow_symlinks = false, .allow_empty = true});

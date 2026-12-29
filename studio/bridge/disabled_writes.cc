@@ -1,9 +1,19 @@
 #include "studio/bridge/disabled_writes.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -48,6 +58,7 @@ constexpr int kMaxObserverReadsPerPass = 64;
 constexpr int kMaxLatestReadAttempts = 4;
 constexpr int kMaxWakeArmAttempts = 3;
 
+#ifndef _WIN32
 int OpenShmRo(const std::string& segment) {
   int fd = -1;
   do {
@@ -55,9 +66,25 @@ int OpenShmRo(const std::string& segment) {
   } while (fd < 0 && errno == EINTR);
   return fd;
 }
+#endif
 
 template <class Fn>
 void WithMappedRtmsHeader(const std::string& segment, Fn&& fn) {
+#ifdef _WIN32
+  const std::string win_name = talos::memory::Win32ShmObjectName(segment);
+  HANDLE mapping = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
+  if (mapping == nullptr) return;
+  void* mapped = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0,
+                                 sizeof(RTMSHeader));
+  if (mapped != nullptr) {
+    const auto* header = static_cast<const RTMSHeader*>(mapped);
+    if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) {
+      fn(*header);
+    }
+    ::UnmapViewOfFile(mapped);
+  }
+  ::CloseHandle(mapping);
+#else
   const studio::http::ScopedFd opened{OpenShmRo(segment)};
   if (!opened.valid()) return;
   struct stat status {};
@@ -71,6 +98,7 @@ void WithMappedRtmsHeader(const std::string& segment, Fn&& fn) {
   const auto* header = static_cast<const RTMSHeader*>(mapped);
   if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) fn(*header);
   ::munmap(mapped, sizeof(RTMSHeader));
+#endif
 }
 
 std::optional<std::uint64_t> ProbeSegmentId(const std::string& segment) {

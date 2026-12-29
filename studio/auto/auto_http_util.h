@@ -2,7 +2,9 @@
 
 // Internal HTTP/filesystem/formatting utilities for `//studio/auto:auto_api`.
 
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>

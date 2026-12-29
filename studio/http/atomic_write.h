@@ -10,7 +10,9 @@
 // target fails with EEXIST without TOCTOU races), and unlinks the temp file on
 // any error path.
 
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
 
 #include <filesystem>
 #include <string>
@@ -18,14 +20,20 @@
 
 namespace studio::http {
 
-inline constexpr mode_t kDefaultRegularFileMode = 0644;
+#ifdef _WIN32
+using FileMode = unsigned int;
+#else
+using FileMode = mode_t;
+#endif
+
+inline constexpr FileMode kDefaultRegularFileMode = 0644;
 
 struct AtomicWriteOptions {
   // Prefix for the temporary sibling file name (`<prefix>_<pid>_<seq>.tmp`).
   std::string_view temp_prefix = ".talos_atomic";
   // File mode when creating a new file or when `preserve_existing_mode` is
   // false.
-  mode_t default_mode = kDefaultRegularFileMode;
+  FileMode default_mode = kDefaultRegularFileMode;
   // When true, `lstat(target)` must succeed and identify a non-symlink regular
   // file before writing.
   bool require_existing_regular_file = false;

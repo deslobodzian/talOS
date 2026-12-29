@@ -1,6 +1,16 @@
 #include "studio/auto/auto_actions_scan.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -73,6 +83,16 @@ void MergeDiscoveredAction(std::vector<LoadedAction>& actions,
 void DiscoverActionManifest(const fs::path& manifest_path,
                             std::vector<LoadedAction>& actions,
                             std::vector<std::string>& warnings) {
+#ifdef _WIN32
+  const DWORD attrs = ::GetFileAttributesW(manifest_path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) return;
+    warnings.push_back(manifest_path.filename().string() + ": Win32 error " +
+                       std::to_string(err));
+    return;
+  }
+#else
   struct stat st {};
   if (::lstat(manifest_path.c_str(), &st) != 0) {
     if (errno == ENOENT) return;
@@ -80,6 +100,7 @@ void DiscoverActionManifest(const fs::path& manifest_path,
                        std::strerror(errno));
     return;
   }
+#endif
   std::string read_err;
   const auto text =
       ReadRegularFileBounded(manifest_path, kMaxActionManifestBytes, read_err);

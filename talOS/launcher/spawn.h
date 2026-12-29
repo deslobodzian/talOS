@@ -4,12 +4,23 @@
 // own with a guardian that kills the group if the launcher dies, the child's
 // reports of a failed setup step, and the supervision loop's wakeups.
 
+#ifndef _WIN32
 #include <limits.h>
 #include <signal.h>
 #include <sys/types.h>
+#else
+#include <csignal>
+#ifndef SIGKILL
+#define SIGKILL 9
+#endif
+#ifndef SIGHUP
+#define SIGHUP 1
+#endif
+#endif
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <mutex>
 #include <optional>
 #include <ostream>
@@ -19,6 +30,13 @@
 #include <vector>
 
 namespace talos::launcher {
+
+#ifdef _WIN32
+using pid_t = int;
+inline constexpr std::size_t kChildReportMaxBytes = 512;
+#else
+inline constexpr std::size_t kChildReportMaxBytes = PIPE_BUF;
+#endif
 
 // Held by every thread that spawns (DescribeGraph probes in parallel) from
 // the creation of a spawn's pipes to the parent's close of the child's ends,
@@ -85,7 +103,7 @@ struct ChildReport {
   pid_t sid{0};
   pid_t ppid{0};
 };
-static_assert(sizeof(ChildReport) <= PIPE_BUF,
+static_assert(sizeof(ChildReport) <= kChildReportMaxBytes,
               "one write of a ChildReport must be atomic");
 static_assert(std::is_trivially_copyable_v<ChildReport>,
               "a ChildReport crosses the error pipe as bytes");
@@ -171,8 +189,17 @@ pid_t SpawnProcess(std::vector<std::string> args, std::string& error,
 // for some signals, and its name where it has a portable one.
 std::string SignalText(int signal);
 
-// "exit code N" or "signal N SIGNAME", from a waitpid status.
+// "exit code N" or "signal N SIGNAME", from a WaitProcess/waitpid status.
 std::string ExitReason(int status);
+
+// Reaps child `pid` (non-blocking when `no_hang` is true). Returns `pid` if
+// exited (with encoded status in `*status` when non-null), 0 if still running
+// (`no_hang`), or -1 on error (errno set).
+pid_t WaitProcess(pid_t pid, int* status, bool no_hang);
+bool ProcessExitedNormally(int status) noexcept;
+int ProcessExitCode(int status) noexcept;
+bool ProcessSignaled(int status) noexcept;
+int ProcessTermSignal(int status) noexcept;
 
 // What the supervision loop sleeps on between passes: while it lives, a
 // SIGCHLD wakes Wait(), so the loop reaps an exit as it happens, and so does
@@ -205,6 +232,10 @@ class SupervisionWakeup {
   static constexpr std::chrono::milliseconds kUnwokenWait{20};
 
  private:
+#ifdef _WIN32
+  static inline std::atomic<void*> wake_event_{nullptr};
+  bool installed_{false};
+#else
   static void OnSignal(int /*signal*/);
 
   static inline std::atomic<int> read_end_{-1};
@@ -213,6 +244,7 @@ class SupervisionWakeup {
   static_assert(std::atomic<int>::is_always_lock_free);
   struct sigaction previous_ {};
   bool installed_{false};
+#endif
 };
 
 }  // namespace talos::launcher

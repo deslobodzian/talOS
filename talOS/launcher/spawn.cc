@@ -435,6 +435,18 @@ std::string ExitReason(int status) {
          std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 }
 
+pid_t WaitProcess(pid_t pid, int* status, bool no_hang) {
+  return ::waitpid(pid, status, no_hang ? WNOHANG : 0);
+}
+
+bool ProcessExitedNormally(int status) noexcept { return WIFEXITED(status); }
+
+int ProcessExitCode(int status) noexcept { return WEXITSTATUS(status); }
+
+bool ProcessSignaled(int status) noexcept { return WIFSIGNALED(status); }
+
+int ProcessTermSignal(int status) noexcept { return WTERMSIG(status); }
+
 SupervisionWakeup::SupervisionWakeup() {
   {
     const std::lock_guard lock{SpawnMutex()};

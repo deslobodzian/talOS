@@ -1,6 +1,8 @@
 #include "talOS/launcher/launcher.h"
 
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <csignal>
@@ -100,7 +102,10 @@ class NamespaceNames {
     // Still held, so no other launch's: removed before the lock is released
     // (SessionLock's destructor, after this one). Not when the path names
     // another file (Refresh false): that may be another launch's.
-    if (session_lock_->Refresh()) ::unlink(session_lock_->path().c_str());
+    if (session_lock_->Refresh()) {
+      std::error_code ec;
+      std::filesystem::remove(session_lock_->path(), ec);
+    }
   }
 
  private:
@@ -160,8 +165,15 @@ bool ResolveMaxRestarts(const config::RobotConfig& robot_config,
 
 Launcher::Launcher(LauncherOptions options) : options_{std::move(options)} {
   if (options_.session_id == 0) options_.session_id = GenerateSessionId();
+#ifdef _WIN32
+  const std::filesystem::path default_root =
+      std::filesystem::temp_directory_path() / "talos_logs";
+#else
+  const std::filesystem::path default_root{"/tmp/talos_logs"};
+#endif
   const std::filesystem::path root =
-      options_.output_dir.empty() ? "/tmp/talos_logs" : options_.output_dir;
+      options_.output_dir.empty() ? default_root
+                                  : std::filesystem::path{options_.output_dir};
   log_root_ = root.string();
   options_.output_dir = (root / std::to_string(options_.session_id)).string();
 }
@@ -192,7 +204,9 @@ int Launcher::Run() {
   // in a write to a stdout or stderr nobody reads (it detaches it after its
   // grace), and that write failing with EPIPE after Run returns must not
   // end the process.
+#ifdef SIGPIPE
   std::signal(SIGPIPE, SIG_IGN);
+#endif
   // From here no launcher thread writes to descriptors 1 and 2 itself.
   try {
     launcher_output_.emplace();

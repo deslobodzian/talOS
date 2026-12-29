@@ -1,6 +1,16 @@
 #include "studio/http/path_confinement.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/stat.h>
+#endif
 
 #include <cerrno>
 #include <string>
@@ -12,7 +22,36 @@ namespace {
 namespace fs = std::filesystem;
 
 bool HasEmbeddedNul(const fs::path& path) {
-  return path.native().find('\0') != std::string::npos;
+  return path.native().find(static_cast<fs::path::value_type>('\0')) !=
+         fs::path::string_type::npos;
+}
+
+enum class LstatKind { kRegular, kSymlink, kOther, kNotFound, kError };
+
+LstatKind InspectNoFollow(const fs::path& path) {
+#ifdef _WIN32
+  const DWORD attrs = ::GetFileAttributesW(path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES) {
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      return LstatKind::kNotFound;
+    }
+    return LstatKind::kError;
+  }
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return LstatKind::kSymlink;
+  if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) == 0) {
+    return LstatKind::kRegular;
+  }
+  return LstatKind::kOther;
+#else
+  struct stat st {};
+  if (::lstat(path.c_str(), &st) != 0) {
+    return errno == ENOENT ? LstatKind::kNotFound : LstatKind::kError;
+  }
+  if (S_ISLNK(st.st_mode)) return LstatKind::kSymlink;
+  if (S_ISREG(st.st_mode)) return LstatKind::kRegular;
+  return LstatKind::kOther;
+#endif
 }
 
 // Removes any trailing empty component from a normalized path (except root
@@ -67,9 +106,7 @@ std::optional<fs::path> ConfinePathUnderDir(const fs::path& root,
       candidate.is_absolute() ? candidate : (abs_root / candidate);
 
   if (options.require_existing_regular_file) {
-    struct stat leaf_st {};
-    if (::lstat(path.c_str(), &leaf_st) != 0 || S_ISLNK(leaf_st.st_mode) ||
-        !S_ISREG(leaf_st.st_mode)) {
+    if (InspectNoFollow(path) != LstatKind::kRegular) {
       return std::nullopt;
     }
   }
@@ -90,10 +127,10 @@ std::optional<fs::path> ConfinePathUnderDir(const fs::path& root,
   fs::path cur = check_base;
   for (const fs::path& part : check_rel) {
     cur /= part;
-    struct stat st {};
-    if (::lstat(cur.c_str(), &st) == 0) {
-      if (S_ISLNK(st.st_mode)) return std::nullopt;
-    } else if (options.require_existing_regular_file || errno != ENOENT) {
+    const LstatKind kind = InspectNoFollow(cur);
+    if (kind == LstatKind::kSymlink) return std::nullopt;
+    if (kind == LstatKind::kError) return std::nullopt;
+    if (kind == LstatKind::kNotFound && options.require_existing_regular_file) {
       return std::nullopt;
     }
   }

@@ -3,7 +3,9 @@
 // A session's records: its id, manifest.json and the per-member run history
 // it holds, the atomic writes that keep them, and the event-log budget.
 
+#ifndef _WIN32
 #include <sys/types.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +21,10 @@
 #include "talOS/protocol/types.h"
 
 namespace talos::launcher {
+
+#ifdef _WIN32
+using pid_t = int;
+#endif
 
 uint64_t GenerateSessionId();
 

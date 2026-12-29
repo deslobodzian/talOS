@@ -3,7 +3,11 @@
 // Move-only RAII wrapper for a POSIX file descriptor (zero talOS dependencies,
 // REQ-SAFE-35).
 
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace studio::http {
 
@@ -25,7 +29,13 @@ class ScopedFd {
   bool valid() const noexcept { return fd_ >= 0; }
 
   void reset(int next = -1) noexcept {
-    if (fd_ >= 0) ::close(fd_);
+    if (fd_ >= 0) {
+#ifdef _WIN32
+      ::_close(fd_);
+#else
+      ::close(fd_);
+#endif
+    }
     fd_ = next;
   }
 

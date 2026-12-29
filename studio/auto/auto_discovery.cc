@@ -1,5 +1,14 @@
 #include "studio/auto/auto_discovery.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -11,6 +20,7 @@
 #include <crt_externs.h>
 #else
 extern char** environ;
+#endif
 #endif
 
 #include <algorithm>
@@ -69,6 +79,91 @@ constexpr std::size_t kPipeReadBufBytes = 256;
 constexpr int kConfigHashTimeoutMs = 5000;
 constexpr int kChildReapPollMs = 5;
 
+#ifdef _WIN32
+
+std::wstring Utf8ToWide(std::string_view text) {
+  if (text.empty()) return {};
+  const int needed = ::MultiByteToWideChar(
+      CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+  if (needed <= 0) return {};
+  std::wstring out(static_cast<std::size_t>(needed), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                        out.data(), needed);
+  return out;
+}
+
+std::wstring QuoteWinArg(std::string_view arg) {
+  const std::wstring w = Utf8ToWide(arg);
+  if (!w.empty() && w.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+    return w;
+  }
+  std::wstring out;
+  out.push_back(L'"');
+  for (std::size_t i = 0; i < w.size(); ++i) {
+    std::size_t backslashes = 0;
+    while (i < w.size() && w[i] == L'\\') {
+      ++backslashes;
+      ++i;
+    }
+    if (i == w.size()) {
+      out.append(backslashes * 2, L'\\');
+      break;
+    }
+    if (w[i] == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+    } else {
+      out.append(backslashes, L'\\');
+      out.push_back(w[i]);
+    }
+  }
+  out.push_back(L'"');
+  return out;
+}
+
+std::wstring BuildWinCommandLine(const std::vector<std::string>& args) {
+  std::wstring cmd;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) cmd.push_back(L' ');
+    cmd += QuoteWinArg(args[i]);
+  }
+  return cmd;
+}
+
+std::wstring BuildWinEnvBlock(
+    const std::vector<std::pair<std::string, std::string>>& overrides) {
+  auto ci_less = [](const std::wstring& a, const std::wstring& b) {
+    return ::_wcsicmp(a.c_str(), b.c_str()) < 0;
+  };
+  std::map<std::wstring, std::wstring, decltype(ci_less)> merged(ci_less);
+  LPWCH raw = ::GetEnvironmentStringsW();
+  if (raw != nullptr) {
+    for (const wchar_t* p = raw; *p != L'\0'; p += std::wcslen(p) + 1) {
+      const std::wstring_view entry{p};
+      const std::size_t eq = entry.find(L'=');
+      if (eq == std::wstring_view::npos || eq == 0) continue;
+      merged[std::wstring{entry.substr(0, eq)}] =
+          std::wstring{entry.substr(eq + 1)};
+    }
+    ::FreeEnvironmentStringsW(raw);
+  }
+  for (const auto& [k, v] : overrides) {
+    if (k.empty() || k.find('=') != std::string::npos) continue;
+    merged[Utf8ToWide(k)] = Utf8ToWide(v);
+  }
+  std::wstring block;
+  for (const auto& [k, v] : merged) {
+    block += k;
+    block.push_back(L'=');
+    block += v;
+    block.push_back(L'\0');
+  }
+  block.push_back(L'\0');
+  return block;
+}
+
+#else
+
 struct ScopedSpawnFileActions {
   posix_spawn_file_actions_t actions{};
   bool initialized = false;
@@ -113,6 +208,8 @@ std::vector<std::string> BuildSpawnEnvironment(
   }
   return out;
 }
+
+#endif
 
 fs::path DiscoverConfigPath(const fs::path& robot_dir,
                             const fs::path& explicit_config) {
@@ -456,6 +553,70 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
       argv_storage.push_back(cf.string());
     }
   }
+#ifdef _WIN32
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE rd_handle = nullptr;
+  HANDLE wr_handle = nullptr;
+  if (!::CreatePipe(&rd_handle, &wr_handle, &sa, 0)) return {};
+  ::SetHandleInformation(rd_handle, HANDLE_FLAG_INHERIT, 0);
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+  si.hStdOutput = wr_handle;
+  si.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+
+  std::wstring cmdline = BuildWinCommandLine(argv_storage);
+  std::wstring env_block = BuildWinEnvBlock(state.options.bundle_builder_env);
+  PROCESS_INFORMATION pi{};
+  const BOOL ok = ::CreateProcessW(
+      nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+      CREATE_UNICODE_ENVIRONMENT, env_block.data(), nullptr, &si, &pi);
+  ::CloseHandle(wr_handle);
+  if (!ok) {
+    ::CloseHandle(rd_handle);
+    return {};
+  }
+  ::CloseHandle(pi.hThread);
+
+  std::string out;
+  bool truncated = false;
+  std::thread reader([&] {
+    char buf[kPipeReadBufBytes];
+    for (;;) {
+      DWORD got = 0;
+      if (!::ReadFile(rd_handle, buf, static_cast<DWORD>(sizeof(buf)), &got,
+                      nullptr) ||
+          got == 0) {
+        break;
+      }
+      if (out.size() + static_cast<std::size_t>(got) > kBundleStdoutCapBytes) {
+        truncated = true;
+        break;
+      }
+      out.append(buf, static_cast<std::size_t>(got));
+    }
+  });
+
+  const DWORD wait_rc =
+      ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>(kConfigHashTimeoutMs));
+  bool timed_out = (wait_rc != WAIT_OBJECT_0);
+  if (timed_out) {
+    ::TerminateProcess(pi.hProcess, 1);
+    ::WaitForSingleObject(pi.hProcess, INFINITE);
+  }
+  reader.join();
+  ::CloseHandle(rd_handle);
+  DWORD exit_code = 1;
+  ::GetExitCodeProcess(pi.hProcess, &exit_code);
+  ::CloseHandle(pi.hProcess);
+  if (timed_out || truncated || exit_code != 0) return {};
+  std::string trimmed = TrimCopy(out);
+  return trimmed.size() == kSha256HexLen ? trimmed : std::string{};
+#else
   std::vector<char*> argv;
   argv.reserve(argv_storage.size() + 1);
   for (std::string& s : argv_storage) argv.push_back(s.data());
@@ -587,6 +748,7 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return {};
   std::string trimmed = TrimCopy(out);
   return trimmed.size() == kSha256HexLen ? trimmed : std::string{};
+#endif
 }
 
 }  // namespace studio::auto_builder::internal
