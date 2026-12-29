@@ -14,7 +14,6 @@ import collections
 import datetime
 import json
 import os
-import pwd
 import re
 import shutil
 import signal
@@ -25,6 +24,11 @@ import tempfile
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+if sys.platform != "win32":
+    import pwd
+else:
+    pwd = None  # type: ignore[assignment]
 
 DEFAULT_WARM_UP_TIMEOUT_S = 60.0
 STDERR_TAIL_BYTES = 4096
@@ -38,7 +42,10 @@ SHA_DISPLAY_LEN = 16
 LOGS_DIR_MODE = 0o755
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+STOP_SIGNALS = tuple(
+    s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None))
+    if s is not None
+)
 WARM_UP_STRIPPED_ENV_VARS = (
     "BUILD_WORKSPACE_DIRECTORY", "RUNFILES_DIR", "RUNFILES_MANIFEST_FILE",
     "JAVA_RUNFILES", "PYTHON_RUNFILES", "PYTHONPATH", "VIRTUAL_ENV", "PYTHONHOME",
@@ -76,7 +83,10 @@ def select_bundle(target: str, link: str) -> int:
     """Atomically replace symlink `link` so it points to `target`."""
     temporary = link + ".tmp." + uuid.uuid4().hex
     try:
-        os.symlink(target, temporary)
+        is_dir = os.path.isdir(os.path.join(os.path.dirname(link), target))
+        os.symlink(target, temporary, target_is_directory=is_dir)
+        if os.name == "nt" and os.path.lexists(link):
+            os.unlink(link)
         os.replace(temporary, link)
     finally:
         if os.path.lexists(temporary):
@@ -248,8 +258,11 @@ def run_warm_up(
         try:
             if proc.poll() is None:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    if os.name == "nt":
+                        proc.kill()
+                    else:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                except (OSError, ProcessLookupError):
                     pass
             proc.wait()
         finally:
@@ -268,10 +281,18 @@ def run_warm_up(
         state["defer_interrupt"] = True
         try:
             try:
+                popen_kw: Dict[str, Any] = {
+                    "cwd": bundle, "env": env, "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL, "stderr": err_file,
+                }
+                if os.name == "nt":
+                    popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                else:
+                    popen_kw["pass_fds"] = passed
+                    popen_kw["start_new_session"] = True
                 proc = subprocess.Popen(
                     [os.path.join(bundle, binary)] + args + [str(fd) for fd in passed],
-                    cwd=bundle, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=err_file, pass_fds=passed, start_new_session=True,
+                    **popen_kw,
                 )
             except OSError as exc:
                 _warm_up_warn(f"{label}: cannot run {binary}: {exc}")
