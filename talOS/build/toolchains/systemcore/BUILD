@@ -27,6 +27,14 @@ platform(
         "@platforms//cpu:aarch64",
         ":systemcore",
     ],
+    flags = [
+        "--copt=-Wno-psabi",
+        "--cxxopt=-std=c++23",
+        "--cxxopt=-O3",
+        "--linkopt=-pthread",
+        "--per_file_copt=external/(?:.*[+~])?(mujoco|ccd|miniz)[+]?/.*[.]c$@-O2",
+        "--per_file_copt=external/(?:.*[+~])?tomlplusplus[+]?/.*[.]cc$@-O1",
+    ],
 )
 
 toolchain(

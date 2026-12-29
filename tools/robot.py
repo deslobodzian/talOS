@@ -21,6 +21,9 @@ Verbs:
   review [dir]       Open Studio review over recorded sessions (./logs or /tmp/talos_logs)
   auto [dir]         Open the Autonomous & Spatial Path Builder locally (app window)
   controls           Print operator controls map by joystick port and check for collisions
+  lint               Run no-Bazel source, link, layer, trace, and commissioning lints
+  prepush            Run commissioning check or install git pre-push hook (--install)
+  setup              Check/install developer prerequisites and the `robot` CLI package
 
 Implementation is organized into cohesive, acyclic modules under
 `tools/robot_cli/`:
@@ -60,7 +63,9 @@ from tools.robot_cli import (
     controls as _controls,
     deploy as _deploy,
     diagnose as _diagnose,
+    lint as _lint,
     ops as _ops,
+    prepush as _prepush,
     provision as _provision,
     systemcore as _systemcore,
 )
@@ -78,7 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov.add_argument("host", nargs="?", default=None, help="Override host address")
     p_prov.add_argument("--companion", action="store_true", default=argparse.SUPPRESS, help="Target [companion] host from deploy.toml")
     p_prov.add_argument("--dry-run", action="store_true")
-    p_prov.add_argument("--build-host", action="store_true", help="Install Bazel/C++/Python toolchain via setup.sh")
+    p_prov.add_argument("--build-host", action="store_true", help="Install Bazel/C++/Python toolchain via setup.py")
     p_prov.add_argument("--network", action="store_true", help="Apply static Ethernet IP/hostname from deploy.toml (45s rollback)")
     p_prov.add_argument("--radios-off", action="store_true", help="Disable competition radios (Wi-Fi/BT)")
     p_prov.add_argument("--cameras", action="store_true", help="Print camera inventory and TCC reminder")
@@ -239,6 +244,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctrl = sub.add_parser("controls", help="Print operator controls map grouped by joystick port and detect collisions")
     p_ctrl.add_argument("--config", default=None, help="Path to robot.toml (defaults to deploy.toml bundle or workspace discovery)")
 
+    p_lint = sub.add_parser("lint", help="Run no-Bazel source, link, layer, trace, and commissioning lints")
+    p_lint.add_argument("--repo-root", default=None, help="Repository root directory (defaults to git root or cwd)")
+    p_lint.add_argument("--base", default=None, help="Git base revision for diff-scoped lints (default: origin/main)")
+    p_lint.add_argument("--allowlist", default=None, help="Path to lint_test_time allowlist file")
+    p_lint.add_argument("--file-sizes-baseline", default=None, help="Path to check_file_sizes baseline file")
+    p_lint.add_argument("--node-matrix-path", action="append", default=[], help="Path(s) to scan for check_node_matrix")
+    p_lint.add_argument("--node-matrix-baseline", default=None, help="Path to check_node_matrix baseline file")
+
+    p_pp = sub.add_parser("prepush", help="Run commissioning check on commits or install git pre-push hook")
+    p_pp.add_argument("--repo-root", default=None, help="Repository root directory (defaults to git root or cwd)")
+    p_pp.add_argument("--base", default=None, help="Git base revision for manual run (default: origin/main)")
+    p_pp.add_argument("--install", action="store_true", help="Install pure-Python git pre-push hook")
+    p_pp.add_argument("--hook", action="store_true", help="Git pre-push hook entry point (reads pushed refs from stdin)")
+    p_pp.add_argument("hook_args", nargs="*", help="Optional [REMOTE [URL]] arguments passed by git pre-push hook")
+
+    p_setup = sub.add_parser("setup", help="Check/install developer prerequisites and install the robot CLI onto PATH")
+    p_setup.add_argument("--check", action="store_true", help="Report component status without installing anything")
+    p_setup.add_argument("--yes", "-y", action="store_true", help="Accept prompts non-interactively")
+    p_setup.add_argument("--no-studio", action="store_true", help="Skip Node 22 + pnpm checks/install")
+    p_setup.add_argument("--no-lint", action="store_true", help="Skip clang-format/clang-tidy 18 and buildifier")
+    p_setup.add_argument("--no-cli", action="store_true", help="Skip checking/installing talos-cli package")
+    p_setup.add_argument("--verify", action="store_true", help="Build launcher + bench nodes and run --describe-only")
+
     return p
 
 
@@ -279,6 +307,15 @@ def _parse_args(parser: argparse.ArgumentParser, argv: Optional[List[str]]) -> a
     return parser.parse_args(raw)
 
 
+def _cmd_setup(args: argparse.Namespace, repo_dir: str) -> int:
+    from tools import setup as _setup
+
+    own_talos = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    cand = os.path.join(repo_dir, "talos")
+    talos_root = cand if os.path.isfile(os.path.join(cand, "pyproject.toml")) else own_talos
+    return _setup.SetupRunner(talos_root, args).execute()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = _parse_args(parser, argv)
@@ -299,6 +336,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         "review": _ops.cmd_review,
         "auto": _auto.cmd_auto,
         "controls": _controls.cmd_controls,
+        "lint": _lint.cmd_lint,
+        "prepush": _prepush.cmd_prepush,
+        "setup": _cmd_setup,
     }
     try:
         return handlers[args.verb](args, repo_dir)

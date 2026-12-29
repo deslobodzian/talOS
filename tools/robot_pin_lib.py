@@ -21,6 +21,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import unittest
@@ -327,6 +328,29 @@ def check_workspace_status_commands(
                 raw = args[i + 1]
                 i += 1
             if raw is not None:
+                is_bare_cmd = (
+                    "/" not in raw
+                    and "\\" not in raw
+                    and "%workspace%" not in raw
+                )
+                if is_bare_cmd:
+                    if shutil.which(raw) is not None:
+                        i += 1
+                        continue
+                    # Under Bazel's --incompatible_strict_action_env, test PATH
+                    # excludes user/venv Python script dirs. Accept the canonical
+                    # `talos-workspace-status` entry point when talOS ships its
+                    # backing `tools/workspace_status.py` (installed via pyproject.toml).
+                    if raw == "talos-workspace-status":
+                        tools_dir = os.path.dirname(os.path.realpath(__file__))
+                        if (
+                            os.path.isfile(os.path.join(tools_dir, "workspace_status.py"))
+                            or os.path.isfile(os.path.join(workspace, "talos", "tools", "workspace_status.py"))
+                            or os.path.isfile(os.path.join(workspace, "tools", "workspace_status.py"))
+                        ):
+                            i += 1
+                            continue
+                    return f"{arg}: {raw!r} is not an executable on PATH"
                 command = resolve_rc_path(workspace, raw)
                 is_exec = os.path.isfile(command) and (
                     os.name == "nt" or os.access(command, os.X_OK)

@@ -121,7 +121,8 @@ def run_stdin_framed(verb: str, req: Any, agent_source: str = "") -> int:
                 temp_dirs.append(td)
                 tdir = os.path.join(td, "tools")
                 os.mkdir(tdir, 0o755)
-                sp = os.path.join(tdir, "setup.sh")
+                is_py = ("python" in setup_src.splitlines()[0].lower()) if setup_src.splitlines() else True
+                sp = os.path.join(tdir, "setup.py" if is_py else "setup.sh")
                 with open(sp, "w", encoding="utf-8") as f:
                     f.write(setup_src)
                 os.chmod(sp, 0o755)

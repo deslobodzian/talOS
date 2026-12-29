@@ -524,7 +524,7 @@ studio_web(
 FIXTURE_BAZELRC = '''# talOS's flags.
 import %workspace%/../../talos.bazelrc
 
-build:release --workspace_status_command=../../tools/workspace_status.sh
+build:release --workspace_status_command=talos-workspace-status
 '''
 
 FIXTURE_ROBOT = '''[robot]
@@ -635,8 +635,7 @@ class RobotRepositoryTest(unittest.TestCase):
             imported, script = re_bazelrc_paths(files[".bazelrc"])
             self.assertEqual(os.path.normpath(imported.replace("%workspace%", target)),
                              os.path.join(talos, "talos.bazelrc"))
-            self.assertEqual(os.path.normpath(os.path.join(target, script)),
-                             os.path.join(talos, "tools", "workspace_status.sh"))
+            self.assertEqual(script, "talos-workspace-status")
             self.assertIn('name = "my_robot"', files["robot.toml"])
             for gone in ("roller", "gate"):
                 self.assertNotIn(gone, files["robot.toml"])
@@ -728,7 +727,7 @@ class RobotRepositoryTest(unittest.TestCase):
         self.assertEqual(
             re_bazelrc_paths(new_robot.substitute(
                 ".bazelrc", FIXTURE_BAZELRC, "my_robot", "/home/a/talos")),
-            ("/home/a/talos/talos.bazelrc", "/home/a/talos/tools/workspace_status.sh"))
+            ("/home/a/talos/talos.bazelrc", "talos-workspace-status"))
 
     # REQ-DEV-23
     def test_a_write_that_fails_leaves_nothing_at_the_directory(self):

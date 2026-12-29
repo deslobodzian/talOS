@@ -24,7 +24,7 @@ IMAGE_NAME="${CI_IMAGE_FAMILY}-${STAMP}"
 BUILDER_MACHINE="${BUILDER_MACHINE:-c2d-standard-8}"
 BUILDER_DISK_GB="${BUILDER_DISK_GB:-50}"
 
-eval "$(grep -E '^(BAZELISK_VERSION|BAZELISK_SHA256_amd64|BUILDIFIER_VERSION|BUILDIFIER_SHA256_amd64|PNPM_VERSION|NODE_MAJOR)=' "$REPO_ROOT/tools/setup.sh")"
+eval "$(grep -E '^(BAZELISK_VERSION|BAZELISK_SHA256_amd64|BUILDIFIER_VERSION|BUILDIFIER_SHA256_amd64|PNPM_VERSION|NODE_MAJOR) =' "$REPO_ROOT/tools/setup.py" | sed 's/ = /=/')"
 GCC_MAJOR="$(sed -n 's/^SYSTEMCORE_GCC_MAJOR = "\([0-9]*\)"$/\1/p' "$REPO_ROOT/talOS/build/toolchains/systemcore/versions.bzl")"
 [ -n "$GCC_MAJOR" ] || { echo "error: no SYSTEMCORE_GCC_MAJOR in versions.bzl" >&2; exit 1; }
 BAZEL_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/.bazelversion")"

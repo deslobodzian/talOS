@@ -13,12 +13,11 @@ exports_files([
     "deploy_vision_sign.py",
     "remote_agent.py",
     "robot.py",
-    "robot_prepush.sh",
-    "robot_source_lints.sh",
+    "setup.py",
     "sync_manifest.bzl",
     "sync_manifest.py",
     "trace.py",
-    "workspace_status.sh",
+    "workspace_status.py",
 ])
 
 # Modular implementation of //tools:new_subsystem (templates, workspace layout,
@@ -1357,7 +1356,7 @@ py_test(
     ],
     data = [
         "prepush.sh",
-        "setup.sh",
+        "setup.py",
         "//:.github/actions/gcp-spot-run/action.yml",
         "//:.github/workflows/ci-cd.yml",
         "//:.github/workflows/code-proofs.yaml",
@@ -1461,8 +1460,8 @@ py_test(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# tools/setup.sh --check (REQ-DEV-12): syntax check and component detection
-# (passing, missing, wrong-version, --no-studio/--no-lint) with a
+# tools/setup.py --check (REQ-DEV-12): syntax check and component detection
+# (passing, missing, wrong-version, --no-studio/--no-lint/--no-cli) with a
 # stubbed PATH so nothing installs or depends on host tools.
 py_test(
     name = "setup_test",
@@ -1470,7 +1469,7 @@ py_test(
     srcs = ["setup_test.py"],
     data = [
         "clang18.sh",
-        "setup.sh",
+        "setup.py",
     ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],
@@ -1497,6 +1496,7 @@ py_library(
     name = "robot_cli_lib",
     srcs = [
         "robot_cli/__init__.py",
+        "robot_cli/askpass.py",
         "robot_cli/auto.py",
         "robot_cli/config.py",
         "robot_cli/controls.py",
@@ -1504,12 +1504,15 @@ py_library(
         "robot_cli/deploy_ui.py",
         "robot_cli/diagnose.py",
         "robot_cli/discovery.py",
+        "robot_cli/lint.py",
         "robot_cli/ops.py",
+        "robot_cli/prepush.py",
         "robot_cli/provision.py",
         "robot_cli/systemcore.py",
         "robot_cli/systemcore_health.py",
         "robot_cli/transport.py",
         "robot_cli/workspace.py",
+        "setup.py",
     ],
     deps = [
         ":remote_agent_lib",
@@ -1518,7 +1521,7 @@ py_library(
 )
 
 # Universal talOS robot provisioning, deployment, and operations front door
-# (REQ-OPS-56). Invoked from any robot repository via `./robot <goal>` or
+# (REQ-OPS-56). Invoked from any robot repository via `robot <goal>` or
 # `bazel run @talos//tools:robot -- <goal>`.
 py_binary(
     name = "robot",
@@ -1528,7 +1531,7 @@ py_binary(
         "deploy.sh",
         "deploy_helper.py",
         "deploy_vision_sign.py",
-        "setup.sh",
+        "setup.py",
         "//talOS/launcher:log_dump",
         "//talOS/launcher:session_report",
     ],
@@ -1584,7 +1587,7 @@ py_test(
         "deploy_vision_sign.py",
         "remote_agent.py",
         "robot.py",
-        "setup.sh",
+        "setup.py",
         "//studio/bridge:webroot_stamp.py",
     ],
     legacy_create_init = False,
@@ -1607,6 +1610,23 @@ py_test(
     legacy_create_init = False,
     main = "robot_deploy_ui_test.py",
     deps = [
+        ":robot_cli_lib",
+    ],
+)
+
+# Zero-dep pyproject PEP 517 backend, talos-ssh-askpass, robot lint, and robot prepush (REQ-OPS-56, REQ-DEV-33).
+py_test(
+    name = "robot_cli_pkg_test",
+    size = "small",
+    srcs = [
+        "_pep517.py",
+        "robot.py",
+        "robot_cli_pkg_test.py",
+    ],
+    legacy_create_init = False,
+    main = "robot_cli_pkg_test.py",
+    deps = [
+        ":remote_agent_lib",
         ":robot_cli_lib",
     ],
 )
@@ -1674,7 +1694,7 @@ py_test(
         "deploy_vision_sign.py",
         "remote_agent.py",
         "robot.py",
-        "setup.sh",
+        "setup.py",
     ],
     legacy_create_init = False,
     main = "robot_pit_test.py",
@@ -1739,6 +1759,7 @@ py_test(
 py_library(
     name = "robot_pin_lib",
     srcs = ["robot_pin_lib.py"],
+    data = ["workspace_status.py"],
     visibility = ["//visibility:public"],
     deps = ["@rules_python//python/runfiles"],
 )

@@ -357,16 +357,16 @@ class SshSession:
         return out
 
     def _stage_user_setup_scripts(self) -> str:
-        """Stage setup.sh (+ clang18.sh) in user cache solely for non-sudo interactive TTY setup."""
+        """Stage setup.py (+ clang18.sh) in user cache solely for non-sudo interactive TTY setup."""
         cache_rel = ".cache/talos"
         tools_rel = f"{cache_rel}/tools"
         self.run_const(["mkdir", "-p", tools_rel], check=True)
         self.run_const(["chmod", "700", cache_rel], check=True)
-        for name, mode in (("setup.sh", "755"), ("clang18.sh", "644")):
+        for name, mode in (("setup.py", "755"), ("clang18.sh", "644")):
             try:
                 lp = config.find_tool_file(name)
             except FileNotFoundError:
-                if name == "setup.sh":
+                if name == "setup.py":
                     raise
                 continue
             with open(lp, "rb") as f:
@@ -376,7 +376,7 @@ class SshSession:
                 stdin_data=raw,
                 check=True,
             )
-        return f"{tools_rel}/setup.sh"
+        return f"{tools_rel}/setup.py"
 
     def _run_interactive_user_tty(self, verb: str, request: Dict[str, Any],
                                   timeout: Optional[float]) -> Dict[str, Any]:
@@ -390,9 +390,9 @@ class SshSession:
             setup_rel = self._stage_user_setup_scripts()
             remote_argv = [
                 "sh", "-c", path_wrap, "_",
-                "bash", "--", setup_rel, "--yes", "--no-studio", "--no-lint",
+                "python3", "--", setup_rel, "--yes", "--no-studio", "--no-lint", "--no-cli",
             ]
-            label = "setup.sh"
+            label = "setup.py"
         elif verb == "qualify":
             talos_rel = str(request.get("talos_rel") or ".cache/talos-remote-build/talos")
             if (not config.SAFE_PATH_RE.match(talos_rel) or talos_rel.startswith("/")
@@ -443,7 +443,7 @@ class SshSession:
                 except FileNotFoundError:
                     pass
         if need_setup_sh and "setup_sh" not in req_payload and "setup_sh_source" not in req_payload:
-            with open(config.find_tool_file("setup.sh"), encoding="utf-8") as f:
+            with open(config.find_tool_file("setup.py"), encoding="utf-8") as f:
                 req_payload["setup_sh_source"] = f.read()
             try:
                 with open(config.find_tool_file("clang18.sh"), encoding="utf-8") as f:

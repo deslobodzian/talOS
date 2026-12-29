@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any, Dict, List, Tuple
 
@@ -541,16 +542,17 @@ def verb_clean(req: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def verb_setup_build_host(req: Dict[str, Any]) -> Dict[str, Any]:
-    """Run tools/setup.sh in the invoking user's own session, streaming live output."""
-    setup_sh = str(req.get("setup_sh") or "")
-    if not setup_sh or not os.path.isfile(setup_sh):
-        return {"ok": False, "error": f"setup.sh not found at {setup_sh!r}"}
+    """Run tools/setup.py in the invoking user's own session, streaming live output."""
+    setup_path = str(req.get("setup_sh") or "")
+    if not setup_path or not os.path.isfile(setup_path):
+        return {"ok": False, "error": f"setup.py not found at {setup_path!r}"}
     env = common._with_brew_path()
-    p = subprocess.run(["bash", setup_sh, "--yes", "--no-studio", "--no-lint"], env=env)
+    cmd = [sys.executable, setup_path, "--yes", "--no-studio", "--no-lint", "--no-cli"] if setup_path.endswith(".py") else ["bash", setup_path, "--yes", "--no-studio", "--no-lint"]
+    p = subprocess.run(cmd, env=env)
     return {
         "ok": p.returncode == 0,
         "returncode": p.returncode,
-        "error": "" if p.returncode == 0 else f"setup.sh failed (exit {p.returncode})",
+        "error": "" if p.returncode == 0 else f"setup failed (exit {p.returncode})",
     }
 
 

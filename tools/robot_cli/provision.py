@@ -61,7 +61,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
         plan.append(f"Discovery: {disc_note}")
     plan.append("Stage 0: constant-command preflight (OS, arch, SystemCore/macOS probes)")
     if build_host:
-        plan.append("Stage 1 [user TTY, streaming]: install build toolchain via tools/setup.sh --yes")
+        plan.append("Stage 1 [user TTY, streaming]: install build toolchain via tools/setup.py --yes")
     plan.append(
         "Stage 2 [sudo]: append SSH public key, harden power/OS/storage"
         + (" + disable competition radios" if args.radios_off else "")
@@ -138,7 +138,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
         # Stage 1: build-host toolchain in the user's own TTY session (streams live;
         # Homebrew needs non-root user + own sudo -v, and must run before SoftwareUpdate off).
         if build_host:
-            config.say("installing/checking build toolchain via tools/setup.sh (user session)...")
+            config.say("installing/checking build toolchain via tools/setup.py (user session)...")
             bh_res = ssh.call_agent(
                 "setup-build-host",
                 {},
@@ -148,7 +148,7 @@ def cmd_provision(args: argparse.Namespace, repo_dir: str) -> int:
                 tty_if_interactive=True,
             )
             if not bh_res.get("ok"):
-                config.fail(bh_res.get("error") or "tools/setup.sh failed")
+                config.fail(bh_res.get("error") or "tools/setup.py failed")
                 return 1
 
         key_path, pubkey = workspace._find_local_ssh_pubkey()

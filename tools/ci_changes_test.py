@@ -331,7 +331,7 @@ class ClassifyChangesTest(unittest.TestCase):
             ".github/actions/other/action.yml",
             "sim.sh",
             "tools/clang18.sh",
-            "tools/setup.sh",
+            "tools/setup.py",
             "tools/unknown_new_tool.py",
             "tools/unknown_new_tool.sh",
             "scripts/build-ci-image.sh",
@@ -1114,13 +1114,13 @@ class ContractParityTest(unittest.TestCase):
             line[8:] if line.startswith("        ") else line
             for line in m.group(1).splitlines()
         )
-        with open(_runfile("tools/setup.sh"), encoding="utf-8") as f:
-            real_setup_sh = f.read()
+        with open(_runfile("tools/setup.py"), encoding="utf-8") as f:
+            real_setup_py = f.read()
 
         def run_parser(setup_content: str) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
             with tempfile.TemporaryDirectory() as tmp:
                 os.makedirs(os.path.join(tmp, "tools"), exist_ok=True)
-                with open(os.path.join(tmp, "tools", "setup.sh"), "w", encoding="utf-8") as f:
+                with open(os.path.join(tmp, "tools", "setup.py"), "w", encoding="utf-8") as f:
                     f.write(setup_content)
                 gh_env = os.path.join(tmp, "gh_env")
                 proc = subprocess.run(
@@ -1140,7 +1140,7 @@ class ContractParityTest(unittest.TestCase):
                                 parsed[k] = v
                 return proc, parsed
 
-        proc, parsed = run_parser(real_setup_sh)
+        proc, parsed = run_parser(real_setup_py)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertRegex(parsed.get("BUILDIFIER_VERSION", ""), r"^[0-9]+\.[0-9]+\.[0-9]+$")
         self.assertRegex(parsed.get("BUILDIFIER_SHA256_amd64", ""), r"^[0-9a-f]{64}$")

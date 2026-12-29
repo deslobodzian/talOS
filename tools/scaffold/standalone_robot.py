@@ -190,16 +190,16 @@ still passes while `studio_test` checks the 503 response.
 made from, `@TALOS@`, with
 `local_path_override`, and `studio_web` at the pages that checkout builds
 (`@TALOS@/bazel-bin/studio/dist`); `.bazelrc` imports that checkout's
-`talos.bazelrc` and runs its `tools/workspace_status.sh` for
-`--config=release`. Moving one directory without the other breaks these
-paths, and `talos_pin_test` fails when `.bazelrc` imports another
-checkout's flags than `MODULE.bazel` builds. Two other ways to hold talOS:
+`talos.bazelrc` and runs `talos-workspace-status` (installed via talOS's
+`pyproject.toml`) for `--config=release`. Moving one directory without the
+other breaks these paths, and `talos_pin_test` fails when `.bazelrc` imports
+another checkout's flags than `MODULE.bazel` builds. Two other ways to hold talOS:
 
 - **A git submodule** (what a team's robot repository does): `git submodule
   add <talOS URL> talos`, then `path = "talos"` in `local_path_override`,
   `path = "talos/bazel-bin/studio/dist"` in `studio_web`, and in
   `.bazelrc` `import %workspace%/talos/talos.bazelrc` and
-  `--workspace_status_command=talos/tools/workspace_status.sh`. The
+  `--workspace_status_command=talos-workspace-status`. The
   repository records the talOS commit it builds against, and a clone with
   `--recurse-submodules` builds anywhere; Studio's pages are built with
   `(cd talos && bazel build //studio:web_dist)`. `.bazelignore` already
@@ -212,8 +212,7 @@ checkout's flags than `MODULE.bazel` builds. Two other ways to hold talOS:
   refuses a fetched talOS. Nor is there a `talos.bazelrc` on disk to
   import: copy that commit's `talos.bazelrc` into this repository and
   import `%workspace%/talos.bazelrc` (`talos_pin_test` then requires the
-  copy to match the fetched talOS's), and copy or replace
-  `tools/workspace_status.sh` the same way.
+  copy to match the fetched talOS's).
 
 `MODULE.bazel.lock` records the resolved module graph. While `@talos` is a
 `local_path_override` to a checkout that you update, it changes whenever
@@ -322,16 +321,11 @@ def substitute(path, text, name, talos):
     talOS's checkout at `talos` relative to it."""
     if path == ".bazelrc":
         # An import names %workspace%, the repository's root, or an
-        # absolute path; the status command is relative to that root.
+        # absolute path; the status command (`talos-workspace-status`) is OS-agnostic.
         root = talos if os.path.isabs(talos) else f"%workspace%/{talos}"
-        text = replace_once(path, text,
+        return replace_once(path, text,
                             "\nimport %workspace%/../../talos.bazelrc\n",
                             f"\nimport {root}/talos.bazelrc\n")
-        return replace_once(
-            path, text,
-            "--workspace_status_command=../../tools/workspace_status.sh\n",
-            f"--workspace_status_command={talos}/tools/"
-            "workspace_status.sh\n")
     if path == "MODULE.bazel":
         text = replace_once(path, text, 'module(\n    name = "robot",\n',
                             f'module(\n    name = "{name}",\n')

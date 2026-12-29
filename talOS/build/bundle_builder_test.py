@@ -171,13 +171,13 @@ class BundleBuilderTest(BundleBuilderTestCase):
             self.assertIn('talos_git_revision = "3333cccc"', manifest)
             self.assertIn("talos_git_dirty = false", manifest)
 
-    # REQ-OPS-25: workspace_status.sh stamps both the
+    # REQ-OPS-25: workspace_status.py stamps both the
     # robot repo and talOS when invoked from a separate robot repository,
     # omits STABLE_TALOS_GIT_* in a single repo or vendored tree, and still
     # stamps talOS when the robot directory is outside git.
     def test_workspace_status_stamps_separate_robot_and_talos_repos(self):
         status_src = os.path.abspath(
-            runfiles.Create().Rlocation("_main/tools/workspace_status.sh"))
+            runfiles.Create().Rlocation("_main/tools/workspace_status.py"))
 
         def git(repo, *args):
             env = dict(os.environ,
@@ -207,7 +207,7 @@ class BundleBuilderTest(BundleBuilderTestCase):
         def run_status(script, cwd):
             env = {k: v for k, v in os.environ.items()
                    if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
-            proc = subprocess.run(["bash", script], cwd=cwd,
+            proc = subprocess.run([sys.executable, script], cwd=cwd,
                                   capture_output=True, text=True, env=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             parsed = {}
@@ -221,9 +221,9 @@ class BundleBuilderTest(BundleBuilderTestCase):
                 script_body = f.read()
             talos_dir = os.path.join(tmp, "talos")
             talos_rev = init_repo(
-                talos_dir, {"tools/workspace_status.sh": script_body},
-                executable=("tools/workspace_status.sh",))
-            talos_script = os.path.join(talos_dir, "tools", "workspace_status.sh")
+                talos_dir, {"tools/workspace_status.py": script_body},
+                executable=("tools/workspace_status.py",))
+            talos_script = os.path.join(talos_dir, "tools", "workspace_status.py")
 
             # 1. Single repo (inside talOS): emits only STABLE_GIT_*.
             self.assertEqual(run_status(talos_script, talos_dir), {
@@ -262,7 +262,7 @@ class BundleBuilderTest(BundleBuilderTestCase):
             # 5. Vendored copy inside robot repo (no separate talOS .git):
             # toplevel != TALOS_DIR, so STABLE_TALOS_GIT_* is not emitted.
             vendored = os.path.join(
-                robot_dir, "vendor", "talos", "tools", "workspace_status.sh")
+                robot_dir, "vendor", "talos", "tools", "workspace_status.py")
             put(vendored, script_body)
             os.chmod(vendored, 0o755)
             self.assertEqual(run_status(vendored, robot_dir), {

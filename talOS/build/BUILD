@@ -278,7 +278,7 @@ py_library(
     deps = ["@rules_python//python/runfiles"],
 )
 
-# Integration lane: executes bundle_builder.py, workspace_status.sh,
+# Integration lane: executes bundle_builder.py, workspace_status.py,
 # deploy.sh, and real git subprocesses across temporary repositories.
 py_test(
     name = "bundle_builder_test",
@@ -291,7 +291,7 @@ py_test(
         "//tools:deploy.sh",
         "//tools:deploy_helper.py",
         "//tools:deploy_vision_sign.py",
-        "//tools:workspace_status.sh",
+        "//tools:workspace_status.py",
     ],
     legacy_create_init = False,
     tags = ["integration"],

@@ -179,8 +179,8 @@ reset_copy() {
     die "cannot rewrite $module"
   # .bazelrc takes talOS's flags from the same checkout (talos_pin_test).
   local rc="$copy/.bazelrc" status
-  grep -qF -- '--workspace_status_command=../../tools/workspace_status.sh' "$rc" ||
-    die "$fixture/.bazelrc no longer runs talOS's status script from ../..; update this script"
+  grep -qF -- '--workspace_status_command=talos-workspace-status' "$rc" ||
+    die "$fixture/.bazelrc no longer uses --workspace_status_command=talos-workspace-status; update this script"
   status=0
   point_rc_at_talos "$rc" ../.. "$talos" || status=$?
   if [ "$status" = 2 ]; then
@@ -464,7 +464,6 @@ as_submodule() {
     grep -qxF '    path = "talos/bazel-bin/studio/dist",' MODULE.bazel ||
     { echo "MODULE.bazel: no override to point at talos/" >&2; return 1; }
   sed -e 's|^import .*/talos\.bazelrc$|import %workspace%/talos/talos.bazelrc|' \
-    -e 's|--workspace_status_command=.*/tools/workspace_status\.sh$|--workspace_status_command=talos/tools/workspace_status.sh|' \
     .bazelrc > .bazelrc.new && mv .bazelrc.new .bazelrc || return 1
   grep -qxF 'import %workspace%/talos/talos.bazelrc' .bazelrc ||
     { echo ".bazelrc: no import of talos.bazelrc to point at talos/" >&2; return 1; }

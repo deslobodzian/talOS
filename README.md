@@ -3,9 +3,9 @@
 FRC robot framework: C++/Python nodes on a main processor over shared-memory topics, with a thin RoboRIO UDP hardware bridge.
 
 ```sh
-./tools/setup.sh
+python3 tools/setup.py
 bazel test --config=fast //...
-./sim.sh --sim-gateway --no-studio
+robot sim --headless
 ```
 
 - Requirements & backlog: [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md), [TODO.md](TODO.md)

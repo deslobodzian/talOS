@@ -468,7 +468,7 @@ def source_revision(path):
     """The bundle_manifest.toml lines naming the source revision (and, when a
     separate robot repository builds against a talOS git checkout, talOS's
     revision), from a --stamp build's stable status file
-    (tools/workspace_status.sh); none when neither commit key is present."""
+    (`talos-workspace-status` / `tools/workspace_status.py`); none when neither commit key is present."""
     status = {}
     with open(path, encoding="utf-8") as f:
         for line in f:

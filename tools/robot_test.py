@@ -235,7 +235,7 @@ class RobotCliTest(unittest.TestCase):
         payload = launcher_bytes if launcher_bytes is not None else make_arm64_macho()
 
         bazel_script = f"""#!{real_python}
-# BAZELISK_SKIP_WRAPPER (recognized by tools/setup.sh detect_bazel)
+# BAZELISK_SKIP_WRAPPER (recognized by tools/setup.py _is_bazelisk)
 import os, sys
 with open({bazel_log!r}, "a", encoding="utf-8") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")

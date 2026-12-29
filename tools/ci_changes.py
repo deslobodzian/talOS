@@ -23,7 +23,7 @@ Classification semantics (REQ-DEV-52):
    (`can_skip_<key>`): a key emits `false` ONLY when every changed path is
    explicitly proved unable to affect that job. Any unknown top-level file,
    unknown directory, new `.github/workflows/*.yaml`, `sim.sh`, `tools/clang18.sh`,
-   `tools/setup.sh`, `scripts/build-ci-image.sh`, malformed/traversal path, or
+   `tools/setup.py`, `scripts/build-ci-image.sh`, malformed/traversal path, or
    file under `tools/prepush.sh`'s matching path lists or the workflow's
    `buildifier`/`clang-format` globs fails closed and emits `true`.
 """
@@ -300,7 +300,7 @@ def can_skip_buildifier(path: str) -> bool:
     if (
         not _is_clean_relative(p)
         or p in WORKFLOW_SELF
-        or p == "tools/setup.sh"
+        or p == "tools/setup.py"
         or is_buildifier_target(p)
     ):
         return False

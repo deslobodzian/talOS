@@ -8,5 +8,5 @@ import %workspace%/../../talos.bazelrc
 # This repository's own flags follow.
 
 # `bazel build --config=release //:robot_bundle` records this repository's
-# git revision in the bundle (talOS's status script, run from here).
-build:release --workspace_status_command=../../tools/workspace_status.sh
+# git revision in the bundle via the cross-platform `talos-workspace-status` CLI.
+build:release --workspace_status_command=talos-workspace-status

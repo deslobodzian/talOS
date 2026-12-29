@@ -92,9 +92,9 @@ build:macos --host_cxxopt=-fexperimental-library --host_linkopt=-fexperimental-l
 build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 
 # Native Windows 11 builds (clang-cl registered automatically by
-# @talos_windows_clang_cl_toolchains). MSVC-style /std:c++latest, /EHsc, and
-# /O* flags are stripped automatically by SystemCore's Windows GCC wrapper when
-# cross-compiling with --config=systemcore.
+# @talos_windows_clang_cl_toolchains). Cross-compiling with --config=systemcore
+# resets target --copt/--cxxopt/--linkopt/--per_file_copt via
+# linux_aarch64_systemcore's platform flags so host OS flags never leak to GCC.
 build:windows --enable_runfiles
 build:windows --cxxopt=/std:c++latest --cxxopt=/EHsc --cxxopt=/O1
 build:windows --host_cxxopt=/std:c++latest --host_cxxopt=/EHsc --host_cxxopt=/O1
@@ -132,8 +132,8 @@ test:tsan --test_tag_filters=-no_tsan,-perf
 # bundle_manifest.toml, and from there in every session manifest. Unstamped
 # builds never read the status, so they stay cached across commits. The
 # revision comes from the workspace's --workspace_status_command, which each
-# workspace sets beside its import (a path from its own root): talOS's
-# tools/workspace_status.sh prints the revision of the git checkout Bazel
+# workspace sets beside its import (`talos-workspace-status`, installed via
+# talOS's pyproject.toml): it prints the revision of the git checkout Bazel
 # runs in. Without one, the bundle records no revision.
 build:release --stamp --compilation_mode=opt --cxxopt=-O3
 build:opt --compilation_mode=opt --cxxopt=-O3

@@ -54,8 +54,8 @@ def _impl(ctx):
 
     if is_windows:
         tool_paths = [
-            tool_path(name = "gcc", path = "wrappers/gcc_wrapper.cmd"),
-            tool_path(name = "cpp", path = "wrappers/cpp_wrapper.cmd"),
+            tool_path(name = "gcc", path = "bin/" + prefix + "gcc.exe"),
+            tool_path(name = "cpp", path = "bin/" + prefix + "cpp.exe"),
             tool_path(name = "ar", path = "bin/" + prefix + "ar.exe"),
             tool_path(name = "ld", path = "bin/" + prefix + "ld.exe"),
             tool_path(name = "nm", path = "bin/" + prefix + "nm.exe"),
@@ -66,8 +66,8 @@ def _impl(ctx):
         ]
     else:
         tool_paths = [
-            tool_path(name = "gcc", path = "wrappers/gcc_wrapper.sh"),
-            tool_path(name = "cpp", path = "wrappers/cpp_wrapper.sh"),
+            tool_path(name = "gcc", path = "bin/" + prefix + "gcc"),
+            tool_path(name = "cpp", path = "bin/" + prefix + "cpp"),
             tool_path(name = "ar", path = "bin/" + prefix + "ar"),
             tool_path(name = "ld", path = "bin/" + prefix + "ld"),
             tool_path(name = "nm", path = "bin/" + prefix + "nm"),
@@ -136,7 +136,7 @@ def _impl(ctx):
                 flag_groups = [
                     flag_group(
                         flags = [
-                            "-no-canonical-prefixes",
+                            "-fno-use-linker-plugin",
                             "-pthread",
                             "-lstdc++",
                             "-lm",

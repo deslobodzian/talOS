@@ -787,7 +787,7 @@ Mini between sessions.
    These are not an agent's edits (`AGENTS.md#hard-boundaries`).
 2. **The revision.** On that commit, pushed, checked out on the Mini:
    `git status --porcelain` prints nothing (an untracked file counts as
-   dirty, [`tools/workspace_status.sh`](../tools/workspace_status.sh)), and
+   dirty, [`tools/workspace_status.py`](../tools/workspace_status.py)), and
    after `git fetch` the first line of `git status -sb` shows no `ahead` or
    `behind`. Record `git rev-parse HEAD`.
 3. **The bundle, stamped, and the report tools**, on the Mini:

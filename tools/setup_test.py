@@ -1,14 +1,12 @@
-"""Tests for tools/setup.sh syntax and --check component detection.
+"""Tests for tools/setup.py syntax and --check component detection (REQ-DEV-12).
 
-tools/setup.sh installs a working dev environment on Linux, macOS and Windows
-inside WSL2.
-
-Runs tools/setup.sh from a scratch repository copy against a controlled PATH
+Runs tools/setup.py from a scratch repository copy against a controlled PATH
 containing only minimal POSIX utilities plus per-tool stubs, so every passing,
-missing, wrong-version and --no-{studio,lint} path is exercised without
+missing, wrong-version, and --no-{studio,lint,cli} path is exercised without
 installing anything or depending on host-installed dev tools.
 """
 
+import ast
 import os
 import re
 import shutil
@@ -21,7 +19,6 @@ from python.runfiles import runfiles
 
 IS_MACOS = sys.platform == "darwin"
 
-# Basic POSIX utilities setup.sh invokes while running --check.
 POSIX_TOOLS = (
     "basename",
     "bash",
@@ -43,10 +40,10 @@ def put(path, text, mode=None):
         os.chmod(path, mode)
 
 
-class SetupShTest(unittest.TestCase):
+class SetupPyTest(unittest.TestCase):
     def setUp(self):
         r = runfiles.Create()
-        self.setup_src = r.Rlocation("_main/tools/setup.sh")
+        self.setup_src = r.Rlocation("_main/tools/setup.py")
         self.clang18_src = r.Rlocation("_main/tools/clang18.sh")
 
         tmp = tempfile.TemporaryDirectory()
@@ -55,9 +52,8 @@ class SetupShTest(unittest.TestCase):
 
         self.repo = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(self.repo, "tools"))
-        shutil.copy(self.setup_src, os.path.join(self.repo, "tools", "setup.sh"))
-        shutil.copy(self.clang18_src,
-                    os.path.join(self.repo, "tools", "clang18.sh"))
+        shutil.copy(self.setup_src, os.path.join(self.repo, "tools", "setup.py"))
+        shutil.copy(self.clang18_src, os.path.join(self.repo, "tools", "clang18.sh"))
         put(os.path.join(self.repo, ".bazelversion"), "8.6.0\n")
 
         self.home = os.path.join(self.tmp, "home")
@@ -112,11 +108,14 @@ class SetupShTest(unittest.TestCase):
             'esac\n'
             'exit 0\n',
         )
-        # is_bazelisk matches BAZELISK_SKIP_WRAPPER inside the executable.
+        # _is_bazelisk matches BAZELISK_SKIP_WRAPPER inside the executable.
         self._stub("bazel", "# BAZELISK_SKIP_WRAPPER\nexit 0\n")
         self._stub("node", 'echo "v22.14.0"\n')
         self._stub("pnpm", 'echo "9.15.9"\n')
         self._stub("buildifier", 'echo "buildifier version: 8.2.1"\n')
+        self._stub("robot", "exit 0\n")
+        self._stub("talos-workspace-status", "exit 0\n")
+        self._stub("talos-ssh-askpass", "exit 0\n")
 
         self.clang_home = os.path.join(self.cache, "talos", "clang-18")
         for tool in ("clang-format", "clang-tidy"):
@@ -134,7 +133,7 @@ class SetupShTest(unittest.TestCase):
             "PATH": self.bin_dir + os.pathsep + self.sys_bin,
         }
         return subprocess.run(
-            ["bash", os.path.join(self.repo, "tools", "setup.sh"), *args],
+            [sys.executable, os.path.join(self.repo, "tools", "setup.py"), *args],
             cwd=self.repo,
             env=env,
             capture_output=True,
@@ -144,15 +143,10 @@ class SetupShTest(unittest.TestCase):
         )
 
     # REQ-DEV-12
-    def test_bash_syntax_is_valid(self):
-        r = subprocess.run(
-            ["bash", "-n", os.path.join(self.repo, "tools", "setup.sh")],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    def test_python_39_syntax_is_valid(self):
+        with open(self.setup_src, encoding="utf-8") as fh:
+            src = fh.read()
+        ast.parse(src, filename=self.setup_src, feature_version=(3, 9))
 
     # REQ-DEV-12
     def test_check_passes_when_all_components_match(self):
@@ -160,8 +154,15 @@ class SetupShTest(unittest.TestCase):
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("check only", out)
-        for name in ("python3", "bazel (bazelisk)", "node 22", "pnpm 9.15.9",
-                     "clang-format/tidy 18", "buildifier"):
+        for name in (
+            "python3",
+            "bazel (bazelisk)",
+            "node 22",
+            "pnpm 9.15.9",
+            "clang-format/tidy 18",
+            "buildifier",
+            "robot cli",
+        ):
             self.assertRegex(out, rf"(?m)^{re.escape(name)}\s+ok\b", out)
 
     # REQ-DEV-12
@@ -169,6 +170,7 @@ class SetupShTest(unittest.TestCase):
         self._remove_stub("bazel")
         self._remove_stub("pnpm")
         self._remove_stub("buildifier")
+        self._remove_stub("robot")
         os.remove(os.path.join(self.clang_home, "version"))
         if IS_MACOS:
             self._stub("xcode-select", "exit 1\n")
@@ -183,6 +185,7 @@ class SetupShTest(unittest.TestCase):
         self.assertRegex(out, r"(?m)^pnpm 9\.15\.9\s+missing\b", out)
         self.assertRegex(out, r"(?m)^clang-format/tidy 18\s+missing\b", out)
         self.assertRegex(out, r"(?m)^buildifier\s+missing\b", out)
+        self.assertRegex(out, r"(?m)^robot cli\s+missing\b", out)
         if IS_MACOS:
             self.assertRegex(out, r"(?m)^xcode clt\s+missing\b", out)
         else:
@@ -221,31 +224,26 @@ class SetupShTest(unittest.TestCase):
             self.assertRegex(out, r"(?m)^c\+\+ compiler\s+wrong-version\b", out)
 
     # REQ-DEV-12
-    def test_no_studio_and_no_lint_skip_optional_groups(self):
+    def test_no_studio_no_lint_and_no_cli_skip_optional_groups(self):
         self._remove_stub("node")
         self._remove_stub("pnpm")
         self._remove_stub("buildifier")
+        self._remove_stub("robot")
         os.remove(os.path.join(self.clang_home, "version"))
 
-        # Without the skip flags, --check fails.
         failed = self._run_setup("--check")
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
 
-        # With --no-studio and --no-lint, both groups are skipped
-        # and --check exits 0.
-        skipped = self._run_setup("--check", "--no-studio", "--no-lint")
+        skipped = self._run_setup("--check", "--no-studio", "--no-lint", "--no-cli")
         out = skipped.stdout + skipped.stderr
         self.assertEqual(skipped.returncode, 0, out)
-        self.assertRegex(out, r"(?m)^studio node/pnpm\s+skipped\s+--no-studio\b",
-                         out)
+        self.assertRegex(out, r"(?m)^studio node/pnpm\s+skipped\s+--no-studio\b", out)
         self.assertRegex(out, r"(?m)^lint tools\s+skipped\s+--no-lint\b", out)
+        self.assertRegex(out, r"(?m)^robot cli\s+skipped\s+--no-cli\b", out)
 
-        # Each individual skip flag skips only its own group.
-        only_studio = self._run_setup("--check", "--no-studio")
-        self.assertEqual(only_studio.returncode, 1,
-                         only_studio.stdout + only_studio.stderr)
-        self.assertRegex(only_studio.stdout,
-                         r"(?m)^studio node/pnpm\s+skipped\s+--no-studio\b")
+        only_studio = self._run_setup("--check", "--no-studio", "--no-cli")
+        self.assertEqual(only_studio.returncode, 1, only_studio.stdout + only_studio.stderr)
+        self.assertRegex(only_studio.stdout, r"(?m)^studio node/pnpm\s+skipped\s+--no-studio\b")
         self.assertRegex(only_studio.stdout, r"(?m)^buildifier\s+missing\b")
 
     # REQ-DEV-12
@@ -254,15 +252,13 @@ class SetupShTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("unknown argument: --no-such-flag", r.stderr)
 
-    # REQ-OPS-15: single quotes and shell metacharacters in $ROOT must not
+    # REQ-OPS-15: single quotes and shell metacharacters in repo root must not
     # inject commands when install_llvm invokes clang18_setup.
     def test_install_llvm_does_not_inject_commands_from_quoted_root(self):
         pwned = os.path.join(self.tmp, "pwned")
-        # Directory name containing single quote and shell command payload.
         evil_repo = os.path.join(self.tmp, "repo';touch pwned;#")
         os.makedirs(os.path.join(evil_repo, "tools"))
-        shutil.copy(self.setup_src,
-                    os.path.join(evil_repo, "tools", "setup.sh"))
+        shutil.copy(self.setup_src, os.path.join(evil_repo, "tools", "setup.py"))
         put(
             os.path.join(evil_repo, "tools", "clang18.sh"),
             'CLANG18_VERSION="18.1.8"\n'
@@ -279,7 +275,6 @@ class SetupShTest(unittest.TestCase):
         put(os.path.join(evil_repo, ".bazelversion"), "8.6.0\n")
         os.remove(os.path.join(self.clang_home, "version"))
 
-        # Ensure mkdir, chmod, touch are available on PATH for the test.
         for tool in ("mkdir", "chmod", "touch"):
             dst = os.path.join(self.sys_bin, tool)
             if not os.path.exists(dst):
@@ -293,8 +288,8 @@ class SetupShTest(unittest.TestCase):
             "PATH": self.bin_dir + os.pathsep + self.sys_bin,
         }
         r = subprocess.run(
-            ["bash", os.path.join(evil_repo, "tools", "setup.sh"),
-             "--yes", "--no-studio"],
+            [sys.executable, os.path.join(evil_repo, "tools", "setup.py"),
+             "--yes", "--no-studio", "--no-cli"],
             cwd=self.tmp,
             env=env,
             capture_output=True,
@@ -303,8 +298,10 @@ class SetupShTest(unittest.TestCase):
             timeout=30,
         )
         out = r.stdout + r.stderr
-        self.assertFalse(os.path.exists(pwned),
-                         f"shell injection via quoted $ROOT created {pwned}:\n{out}")
+        self.assertFalse(
+            os.path.exists(pwned),
+            f"shell injection via quoted root created {pwned}:\n{out}",
+        )
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("clang18_setup_invoked", out)
 

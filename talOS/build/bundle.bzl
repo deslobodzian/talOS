@@ -576,7 +576,7 @@ def talos_bundle(name, config, **kwargs):
 
     bundle_manifest.toml records each node binary's SHA-256 and, in a --stamp
     build (--config=release), the source revision and dirty flag that
-    tools/workspace_status.sh reports. A testonly bundle's manifest says
+    `talos-workspace-status` (`tools/workspace_status.py`) reports. A testonly bundle's manifest says
     `testonly = true`, and tools/deploy.sh install refuses it outside a
     Bazel test.
 

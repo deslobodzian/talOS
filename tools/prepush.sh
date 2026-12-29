@@ -431,9 +431,9 @@ run_buildifier_check() {
 if command -v buildifier >/dev/null 2>&1; then
   run_step buildifier run_buildifier_check "${diff_base[@]}" || true
 elif [ "$require_buildifier" = 1 ]; then
-  skip buildifier "buildifier not found in PATH (--require-buildifier; install via tools/setup.sh)"
+  skip buildifier "buildifier not found in PATH (--require-buildifier; install via tools/setup.py)"
 else
-  report "buildifier NOT RUN (buildifier not in PATH; install via tools/setup.sh or pass --require-buildifier)"
+  report "buildifier NOT RUN (buildifier not in PATH; install via tools/setup.py or pass --require-buildifier)"
 fi
 
 bazel_started=1

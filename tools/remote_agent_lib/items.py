@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import sys
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from . import common, host, parsers
@@ -569,15 +570,16 @@ def _apply_storage(req: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
 def _probe_build_host(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
     if not req.get("build_host"):
         return _item_res("build_host.toolchain", "info", "not requested")
-    setup_sh = req.get("setup_sh") or ""
-    if not setup_sh or not os.path.isfile(setup_sh):
-        return _item_res("build_host.toolchain", "fail", f"setup.sh missing at {setup_sh!r}")
-    p = host.run_as_user(ctx["user"], ["bash", setup_sh, "--check", "--no-studio", "--no-lint"])
+    setup_path = req.get("setup_sh") or ""
+    if not setup_path or not os.path.isfile(setup_path):
+        return _item_res("build_host.toolchain", "fail", f"setup.py missing at {setup_path!r}")
+    runner = [sys.executable, setup_path, "--check", "--no-studio", "--no-lint", "--no-cli"] if setup_path.endswith(".py") else ["bash", setup_path, "--check", "--no-studio", "--no-lint"]
+    p = host.run_as_user(ctx["user"], runner)
     if p.returncode == 0:
-        return _item_res("build_host.toolchain", "ok", "toolchain ready", "setup.sh --check ok")
-    return _item_res("build_host.toolchain", "fail", "incomplete", "setup.sh --check ok",
+        return _item_res("build_host.toolchain", "ok", "toolchain ready", "setup.py --check ok")
+    return _item_res("build_host.toolchain", "fail", "incomplete", "setup.py --check ok",
                      (p.stdout + p.stderr).strip()[:BUILD_HOST_DETAIL_MAX_CHARS],
-                     "run: ./robot provision --build-host")
+                     "run: robot provision --build-host")
 
 
 def _mac_probe_cameras(req: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:

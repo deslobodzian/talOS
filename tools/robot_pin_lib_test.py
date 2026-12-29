@@ -269,6 +269,23 @@ python.toolchain(python_version = "3.12", is_default = True)
                 pin.check_workspace_status_commands(bazelrc, ws),
             )
 
+            # Bare `talos-workspace-status` passes when talOS ships workspace_status.py.
+            with open(bazelrc, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "build:release --workspace_status_command=talos-workspace-status\n"
+                )
+            self.assertIsNone(pin.check_workspace_status_commands(bazelrc, ws))
+
+            # Unknown bare command not on PATH fails closed.
+            with open(bazelrc, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "build:release --workspace_status_command=definitely-not-a-real-talos-cmd-xyz\n"
+                )
+            self.assertIn(
+                "not an executable on PATH",
+                pin.check_workspace_status_commands(bazelrc, ws),
+            )
+
     # REQ-DEV-30
     def test_talos_pin_fixture_and_default_python_match_checks(self):
         with tempfile.TemporaryDirectory() as tmp:

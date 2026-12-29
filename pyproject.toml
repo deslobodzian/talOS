@@ -1,0 +1,16 @@
+[build-system]
+requires = []
+build-backend = "_pep517"
+backend-path = ["tools"]
+
+[project]
+name = "talos-cli"
+version = "0.1.0"
+description = "Universal cross-platform talOS robot CLI, workspace status, and SSH askpass tools"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+robot = "tools.robot:main"
+talos-workspace-status = "tools.workspace_status:main"
+talos-ssh-askpass = "tools.robot_cli.askpass:main"

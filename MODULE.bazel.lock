@@ -396,7 +396,7 @@
   "moduleExtensions": {
     "//talOS/build/toolchains/systemcore:extension.bzl%systemcore_toolchain_ext": {
       "general": {
-        "bzlTransitiveDigest": "/8YkLHg65diHWvApY9cLXwBzzdWwUheqGdKAnPPjXHg=",
+        "bzlTransitiveDigest": "MyQHDGpq2LHWXjjsw2ym8jNqA9F7j84VlQ4o5sItBdY=",
         "usagesDigest": "0iKY4Px+jK0+/PsJgcwPfRiH2TOG0rt7g5zcWeIGFsA=",
         "recordedFileInputs": {},
         "recordedDirentsInputs": {},

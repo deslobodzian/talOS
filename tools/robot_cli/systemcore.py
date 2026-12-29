@@ -33,7 +33,7 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import config, deploy_ui, discovery, transport, workspace
+from . import askpass as _askpass, config, deploy_ui, discovery, transport, workspace
 
 TARGET_OS = "Linux"
 TARGET_ARCH = "aarch64"
@@ -49,7 +49,7 @@ SYSTEMCORE_SSH_PORT = discovery.SSH_PORT
 DISCOVERY_PROBE_TIMEOUT_S = discovery.DISCOVERY_PROBE_TIMEOUT_S
 PASSWORD_ENV_VAR = "TALOS_SYSTEMCORE_PASSWORD"
 COMPANION_PASSWORD_ENV_VAR = "TALOS_COMPANION_PASSWORD"
-ASKPASS_SECRET_ENV_VAR = "_TALOS_SSH_ASKPASS_SECRET"
+ASKPASS_SECRET_ENV_VAR = _askpass.ASKPASS_SECRET_ENV_VAR
 SYSTEMCORE_BAZEL_FLAGS: Tuple[str, ...] = ("--config=release", "--config=systemcore")
 SYSTEMCORE_NO_HOST_KEY_SSH_OPTS: Tuple[str, ...] = (
     "-o", "StrictHostKeyChecking=no",
@@ -138,31 +138,6 @@ _CLEANUP_SCRIPT = (
     "  systemctl restart robot.service\n"
     "fi\n"
 )
-
-_ASKPASS_SCRIPT = (
-    "#!/bin/sh\n"
-    "prompt=$(printf '%s' \"${1:-}\" | tr '[:upper:]' '[:lower:]')\n"
-    "case \"$prompt\" in\n"
-    "  *password*)\n"
-    "    printf '%s\\n' \"${" + ASKPASS_SECRET_ENV_VAR + "}\"\n"
-    "    exit 0\n"
-    "    ;;\n"
-    "  *)\n"
-    "    exit 1\n"
-    "    ;;\n"
-    "esac\n"
-)
-
-_WINDOWS_ASKPASS_CMD = (
-    "@echo off\r\n"
-    "echo %* | findstr /I \"password\" >nul\r\n"
-    "if %errorlevel%==0 (\r\n"
-    "  echo %" + ASKPASS_SECRET_ENV_VAR + "%\r\n"
-    "  exit /b 0\r\n"
-    ")\r\n"
-    "exit /b 1\r\n"
-)
-
 
 def is_systemcore_config(cfg: Dict[str, Any], explicit_flag: bool = False) -> bool:
     """Return True when config/flags clearly indicate a WPILib SystemCore target."""
@@ -294,23 +269,49 @@ def resolve_ssh_password(
     return None
 
 
+def _resolve_askpass_executable() -> str:
+    """Locate the cross-platform `talos-ssh-askpass` executable (zero .cmd/.sh scripts)."""
+    found = shutil.which("talos-ssh-askpass")
+    if found:
+        return found
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    if sys.platform == "win32":
+        for cand in (
+            os.path.join(exe_dir, "talos-ssh-askpass.exe"),
+            os.path.join(exe_dir, "Scripts", "talos-ssh-askpass.exe"),
+        ):
+            if os.path.isfile(cand):
+                return cand
+        raise RuntimeError(
+            "talos-ssh-askpass not found on PATH; run `python talos\\tools\\setup.py` "
+            "or `python -m pip install --no-build-isolation --no-deps -e talos`"
+        )
+    for cand in (
+        os.path.join(exe_dir, "talos-ssh-askpass"),
+        os.path.realpath(_askpass.__file__),
+    ):
+        if os.path.isfile(cand):
+            if not os.access(cand, os.X_OK):
+                try:
+                    os.chmod(cand, os.stat(cand).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                except OSError:
+                    pass
+            if os.access(cand, os.X_OK):
+                return cand
+    raise RuntimeError(
+        "talos-ssh-askpass not found on PATH; run `python3 talos/tools/setup.py` "
+        "or `python3 -m pip install --no-build-isolation --no-deps -e talos`"
+    )
+
+
 @contextmanager
 def ssh_askpass_env(password: Optional[str]) -> Iterator[Optional[str]]:
-    """Temporarily configure OpenSSH SSH_ASKPASS for non-interactive password auth."""
+    """Temporarily configure OpenSSH SSH_ASKPASS via `talos-ssh-askpass`."""
     if password is None:
         yield None
         return
 
-    askpass_dir = tempfile.mkdtemp(prefix="talos-askpass-")
-    is_win = (sys.platform == "win32")
-    if not is_win:
-        os.chmod(askpass_dir, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-    askpass_path = os.path.join(askpass_dir, "askpass.cmd" if is_win else "askpass.sh")
-    with open(askpass_path, "w", encoding="utf-8") as fh:
-        fh.write(_WINDOWS_ASKPASS_CMD if is_win else _ASKPASS_SCRIPT)
-    if not is_win:
-        os.chmod(askpass_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-
+    askpass_path = _resolve_askpass_executable()
     updates = {
         "SSH_ASKPASS": askpass_path,
         "SSH_ASKPASS_REQUIRE": "force",
@@ -327,7 +328,6 @@ def ssh_askpass_env(password: Optional[str]) -> Iterator[Optional[str]]:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = old_val
-        shutil.rmtree(askpass_dir, ignore_errors=True)
 
 
 def open_systemcore_ssh(
