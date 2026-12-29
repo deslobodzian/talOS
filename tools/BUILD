@@ -14,6 +14,7 @@ exports_files([
     "remote_agent.py",
     "robot.py",
     "setup.py",
+    "setup_win.py",
     "sync_manifest.bzl",
     "sync_manifest.py",
     "trace.py",
@@ -1470,6 +1471,7 @@ py_test(
     data = [
         "clang18.sh",
         "setup.py",
+        "setup_win.py",
     ],
     legacy_create_init = False,
     deps = ["@rules_python//python/runfiles"],

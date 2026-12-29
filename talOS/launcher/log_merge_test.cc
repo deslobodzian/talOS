@@ -1,7 +1,11 @@
 #include "talOS/launcher/log_merge.h"
 
 #include <gtest/gtest.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -32,7 +36,14 @@ struct Row {
 class LogMergeTest : public testing::Test {
  protected:
   void SetUp() override {
-    directory_ = testing::TempDir() + "/log_merge_" + std::to_string(getpid());
+#if defined(_WIN32)
+    const int pid = ::_getpid();
+#else
+    const auto pid = ::getpid();
+#endif
+    directory_ = (std::filesystem::path{testing::TempDir()} /
+                  ("log_merge_" + std::to_string(pid)))
+                     .string();
     std::filesystem::remove_all(directory_);
     std::filesystem::create_directories(directory_);
   }

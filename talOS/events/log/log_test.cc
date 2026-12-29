@@ -1,6 +1,18 @@
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// Must follow <windows.h>.
+#include <psapi.h>
+#else
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -376,7 +388,7 @@ TEST_F(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
   const std::size_t last = FixtureRecordOffset(expected, expected.size() - 1);
   constexpr std::size_t kCut = 20;
   ASSERT_GT(full_size - last, kCut);
-  ASSERT_EQ(0, ::truncate(path.c_str(), static_cast<off_t>(full_size - kCut)));
+  std::filesystem::resize_file(path, full_size - kCut);
 
   LogReader reader{path};
   std::vector<ExpectedRecord> prefix(expected.begin(), expected.end() - 1);
@@ -426,7 +438,8 @@ TEST_F(LogFormatErrors, ReadsVersionsSevenAndEightAndRejectsOthers) {
     WriteUncompressedFixture(path);
     SetVersion(path, version);
     if (version == 4) {
-      ASSERT_EQ(0, ::truncate(path.c_str(), 112));
+      constexpr std::uintmax_t kLegacyV4HeaderBytes = 112;
+      std::filesystem::resize_file(path, kLegacyV4HeaderBytes);
     }
     EXPECT_TRUE(ThrowsContaining<std::runtime_error>(
         [&] { LogReader reader{path}; },
@@ -436,6 +449,9 @@ TEST_F(LogFormatErrors, ReadsVersionsSevenAndEightAndRejectsOthers) {
 
 // REQ-OPS-15
 TEST_F(WindowedLogReaderLimits, MoreReadersThanTheDescriptorLimit) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "RLIMIT_NOFILE descriptor limit test is POSIX-only";
+#else
   const std::string source = Path("fd_limit_source");
   const std::vector<ExpectedRecord> expected = WriteFixture(source);
   constexpr std::size_t kSpare = 4;
@@ -486,6 +502,7 @@ TEST_F(WindowedLogReaderLimits, MoreReadersThanTheDescriptorLimit) {
       ExpectRecordEquals(expected[r], got[i][r].view());
     }
   }
+#endif
 }
 
 namespace {
@@ -595,6 +612,9 @@ TEST_F(WindowedLogReaderLimits,
 // DescriptorCache::open() fails cleanly with EMFILE instead of looping forever.
 TEST_F(WindowedLogReaderLimits,
        PinnedEntriesUnderDescriptorExhaustionFailCleanlyWithoutHanging) {
+#if defined(_WIN32)
+  GTEST_SKIP() << "RLIMIT_NOFILE descriptor exhaustion test is POSIX-only";
+#else
   const std::string base = Path("pinned_exhaust_");
   const std::string extra = Path("extra_unpinned");
   const std::vector<ExpectedRecord> expected = WriteFixture(extra);
@@ -682,6 +702,7 @@ TEST_F(WindowedLogReaderLimits,
       ExpectRecordEquals(expected[r], got[i][r].view());
     }
   }
+#endif
 }
 
 // REQ-OPS-41
@@ -867,8 +888,8 @@ TEST_F(LogSummaryTest, MatchesTheReaderAndRejectsTheSameCorruption) {
   EXPECT_EQ(summary.record_count, expected.size());
   EXPECT_FALSE(summary.truncated);
 
-  ASSERT_EQ(0,
-            ::truncate(path.c_str(), static_cast<off_t>(FileSize(path) - 20)));
+  constexpr std::size_t kTailCutBytes = 20;
+  std::filesystem::resize_file(path, FileSize(path) - kTailCutBytes);
   summary = SummarizeLog(path);
   LogReader reader{path};
   LogReader::Record record;
@@ -1194,12 +1215,22 @@ TEST_F(LogResume, OffsetThatIsNotARecordIsRefused) {
 }
 
 long PeakRssKiB() {
+  constexpr std::size_t kBytesPerKiB = 1024;
+#if defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (::K32GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof(pmc)) ==
+      0) {
+    return 0;
+  }
+  return static_cast<long>(pmc.PeakWorkingSetSize / kBytesPerKiB);
+#else
   rusage usage{};
   ::getrusage(RUSAGE_SELF, &usage);
 #ifdef __APPLE__
-  return usage.ru_maxrss / 1024;
+  return usage.ru_maxrss / static_cast<long>(kBytesPerKiB);
 #else
   return usage.ru_maxrss;
+#endif
 #endif
 }
 

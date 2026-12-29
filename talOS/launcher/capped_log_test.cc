@@ -3,7 +3,11 @@
 // records; only one too small to rotate stops.
 
 #include <gtest/gtest.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -30,8 +34,15 @@ using event::log::LogWriter;
 constexpr std::uint32_t kMessageBytes = 16;
 
 std::string TempPath(std::string_view name) {
-  return ::testing::TempDir() + "/talos_capped_log_" +
-         std::to_string(::getpid()) + "_" + std::string{name} + ".tlog";
+#if defined(_WIN32)
+  const int pid = ::_getpid();
+#else
+  const auto pid = ::getpid();
+#endif
+  return (std::filesystem::path{::testing::TempDir()} /
+          ("talos_capped_log_" + std::to_string(pid) + "_" + std::string{name} +
+           ".tlog"))
+      .string();
 }
 
 event::Manifest OneSource() {
@@ -97,21 +108,23 @@ TEST(CappedLog, RotatingLogRecordsOnAndOneThatCannotRotateStopped) {
     const std::string path = TempPath(row.name);
     RemoveLog(path);
     // Synchronous, so each rotation is on disk when dispatch returns.
-    LogWriter writer{
-        path, "capped",
-        LogWriter::Options{256, 4, /*background=*/false, row.max_bytes}};
-    writer.start(OneSource(), {});
-    for (std::uint64_t i = 1; !writer.capped() && i <= 1000; ++i) {
-      event::Context context{};
-      context.dispatch_index = i;
-      writer.dispatch(context, payload);
+    {
+      LogWriter writer{
+          path, "capped",
+          LogWriter::Options{256, 4, /*background=*/false, row.max_bytes}};
+      writer.start(OneSource(), {});
+      for (std::uint64_t i = 1; !writer.capped() && i <= 1000; ++i) {
+        event::Context context{};
+        context.dispatch_index = i;
+        writer.dispatch(context, payload);
+      }
+      ASSERT_TRUE(writer.capped()) << "max_bytes " << row.max_bytes;
+      EXPECT_EQ(CappedLogStopped(path), row.stopped)
+          << "max_bytes " << row.max_bytes << ", files "
+          << event::log::LogSegmentFiles(path).size();
+      EXPECT_EQ(writer.capture_stopped(), row.stopped);
+      writer.flush();
     }
-    ASSERT_TRUE(writer.capped()) << "max_bytes " << row.max_bytes;
-    EXPECT_EQ(CappedLogStopped(path), row.stopped)
-        << "max_bytes " << row.max_bytes << ", files "
-        << event::log::LogSegmentFiles(path).size();
-    EXPECT_EQ(writer.capture_stopped(), row.stopped);
-    writer.flush();
     RemoveLog(path);
   }
 }

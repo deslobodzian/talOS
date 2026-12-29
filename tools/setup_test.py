@@ -44,6 +44,7 @@ class SetupPyTest(unittest.TestCase):
     def setUp(self):
         r = runfiles.Create()
         self.setup_src = r.Rlocation("_main/tools/setup.py")
+        self.setup_win_src = r.Rlocation("_main/tools/setup_win.py")
         self.clang18_src = r.Rlocation("_main/tools/clang18.sh")
 
         tmp = tempfile.TemporaryDirectory()
@@ -53,6 +54,7 @@ class SetupPyTest(unittest.TestCase):
         self.repo = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(self.repo, "tools"))
         shutil.copy(self.setup_src, os.path.join(self.repo, "tools", "setup.py"))
+        shutil.copy(self.setup_win_src, os.path.join(self.repo, "tools", "setup_win.py"))
         shutil.copy(self.clang18_src, os.path.join(self.repo, "tools", "clang18.sh"))
         put(os.path.join(self.repo, ".bazelversion"), "8.6.0\n")
 

@@ -32,6 +32,8 @@ namespace {
 #if defined(_WIN32)
 constexpr int kWriteCreateFlags =
     _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT;
+constexpr int kWriteAppendFlags =
+    _O_WRONLY | _O_APPEND | _O_BINARY | _O_NOINHERIT;
 constexpr FileMode kDefaultFileMode = _S_IREAD | _S_IWRITE;
 #else
 constexpr int kWriteCreateFlags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
@@ -294,8 +296,7 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
   };
 
   const std::string staged = path_ + ".next";
-  const int next_fd =
-      sys_open(staged.c_str(), kWriteCreateFlags, kDefaultFileMode);
+  int next_fd = sys_open(staged.c_str(), kWriteCreateFlags, kDefaultFileMode);
   if (next_fd < 0) return fail("open", staged);
   try {
     write_all_to(next_fd, prefix_.data(), prefix_.size());
@@ -303,7 +304,10 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
     set_error(e.what());
   }
   const auto cleanup_staged = [&] {
-    sys_close(next_fd);
+    if (next_fd >= 0) {
+      sys_close(next_fd);
+      next_fd = -1;
+    }
     if (sys_unlink(staged.c_str()) != 0 && errno != ENOENT) {
       fail("unlink", staged);
     }
@@ -313,6 +317,19 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
     cleanup_staged();
     return;
   }
+#if defined(_WIN32)
+  // Windows CRT _open() does not grant FILE_SHARE_DELETE, so MoveFileExA
+  // fails with ERROR_SHARING_VIOLATION while `next_fd` holds `staged` open.
+  // Close the synced staging descriptor before renaming and reopen `path_`
+  // for append once in place.
+  if (sys_close(next_fd) != 0) {
+    next_fd = -1;
+    fail("close", staged);
+    cleanup_staged();
+    return;
+  }
+  next_fd = -1;
+#endif
 
   // At most segment_count_ segments, the new one included: those the last
   // rotation kept that now fall out are deleted, after the marker that says
@@ -338,6 +355,10 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
     cleanup_staged();
     return;
   }
+#if defined(_WIN32)
+  next_fd = sys_open(path_.c_str(), kWriteAppendFlags, kDefaultFileMode);
+  if (next_fd < 0) return fail("open", path_);
+#endif
   fd_ = next_fd;
   file_segment_ = next;
   segment_bytes_written_.store(prefix_.size(), std::memory_order_release);

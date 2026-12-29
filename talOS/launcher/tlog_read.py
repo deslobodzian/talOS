@@ -37,6 +37,8 @@ TIMER, SEND = 1, 4
 
 def node_clock_ns():
     """The clock a node stamps its event log with (talOS/events Poller)."""
+    if sys.platform == "win32":
+        return time.monotonic_ns()
     clock = time.CLOCK_MONOTONIC_RAW if sys.platform == "darwin" else time.CLOCK_MONOTONIC
     return time.clock_gettime_ns(clock)
 

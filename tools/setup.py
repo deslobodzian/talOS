@@ -16,6 +16,7 @@ Strictly Python 3.9+ stdlib syntax.
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -93,6 +94,16 @@ def _is_bazelisk(path: str) -> bool:
         return b"BAZELISK_SKIP_WRAPPER" in data
     except OSError:
         return False
+
+
+def _load_win_module():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "setup_win.py")
+    spec = importlib.util.spec_from_file_location("_talos_setup_win", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _read_clang18_version(root: str) -> str:
@@ -367,7 +378,7 @@ class SetupRunner:
         for d in self._python_scripts_dirs():
             if os.path.isfile(os.path.join(d, "robot.exe" if os.name == "nt" else "robot")):
                 if os.name == "nt":
-                    self._win_add_user_path(d)
+                    _load_win_module().add_user_path(self, d)
                 elif d not in os.environ.get("PATH", "").split(os.pathsep):
                     os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
                     self.hint(f"Add '{d}' to your shell PATH so `robot` and `talos-workspace-status` are available")
@@ -684,293 +695,6 @@ class SetupRunner:
         )
         return self.download_bin(url, _release_sha("buildifier", self.arch), "/usr/local/bin/buildifier")
 
-    # --- Windows components --------------------------------------------------
-
-    def _win_is_admin(self) -> bool:
-        try:
-            import ctypes
-            return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
-        except Exception:
-            return False
-
-    def _win_reg_dword(self, subkey: str, value_name: str) -> Optional[int]:
-        import winreg  # type: ignore[import-not-found]
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as key:
-                val, _ = winreg.QueryValueEx(key, value_name)
-                return int(val)
-        except OSError:
-            return None
-
-    def _win_set_hklm_dword(self, subkey: str, value_name: str, value: int) -> bool:
-        import winreg  # type: ignore[import-not-found]
-        try:
-            with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, subkey) as key:
-                winreg.SetValueEx(key, value_name, 0, winreg.REG_DWORD, value)
-            return True
-        except OSError:
-            return False
-
-    def _win_set_user_env(self, name: str, value: str) -> None:
-        import winreg  # type: ignore[import-not-found]
-        os.environ[name] = value
-        try:
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
-        except OSError as exc:
-            self.warn(f"could not persist User env {name}: {exc}")
-
-    def _win_add_user_path(self, directory: str) -> None:
-        import winreg  # type: ignore[import-not-found]
-        try:
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-                try:
-                    current, reg_type = winreg.QueryValueEx(key, "Path")
-                except OSError:
-                    current, reg_type = "", winreg.REG_EXPAND_SZ
-                parts = [p for p in str(current).split(";") if p]
-                if not any(os.path.normcase(p) == os.path.normcase(directory) for p in parts):
-                    parts.append(directory)
-                    winreg.SetValueEx(key, "Path", 0, reg_type, ";".join(parts))
-        except OSError as exc:
-            self.warn(f"could not persist User PATH entry {directory}: {exc}")
-        cur_env = os.environ.get("PATH", "").split(";")
-        if not any(os.path.normcase(p) == os.path.normcase(directory) for p in cur_env if p):
-            os.environ["PATH"] = directory + ";" + os.environ.get("PATH", "")
-
-    def _win_install_winget(self, pkg_id: str, override: str = "") -> bool:
-        if not shutil.which("winget"):
-            self.warn(f"winget not found; install {pkg_id} manually.")
-            return False
-        cmd = [
-            "winget", "install", "--id", pkg_id, "-e", "--source", "winget",
-            "--accept-package-agreements", "--accept-source-agreements",
-        ]
-        if self.yes:
-            cmd.append("--silent")
-        if override:
-            cmd.extend(["--override", override])
-        return self.run(cmd) == 0
-
-    def detect_win_dev_mode(self) -> Tuple[str, str]:
-        val = self._win_reg_dword(
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
-            "AllowDevelopmentWithoutDevLicense",
-        )
-        if val == 1:
-            return "ok", "AllowDevelopmentWithoutDevLicense=1"
-        return "missing", "Developer Mode disabled (required for Bazel/rules_python symlinks)"
-
-    def install_win_dev_mode(self) -> bool:
-        if not self._win_is_admin():
-            self.hint(
-                "Enable Developer Mode: Settings -> System -> For developers -> Developer Mode "
-                "(or re-run `python talos\\tools\\setup.py` as Administrator), then reboot."
-            )
-            return False
-        ok = self._win_set_hklm_dword(
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
-            "AllowDevelopmentWithoutDevLicense",
-            1,
-        )
-        if ok:
-            self.hint("Developer Mode was newly enabled; reboot Windows once before running Bazel.")
-        return ok
-
-    def detect_win_long_paths(self) -> Tuple[str, str]:
-        val = self._win_reg_dword(
-            r"SYSTEM\CurrentControlSet\Control\FileSystem",
-            "LongPathsEnabled",
-        )
-        if val == 1:
-            return "ok", "LongPathsEnabled=1"
-        return "missing", "LongPathsEnabled is not 1"
-
-    def install_win_long_paths(self) -> bool:
-        if not self._win_is_admin():
-            self.hint(
-                r"Enable Win32 Long Paths (as Admin): reg add "
-                r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1 /f"
-            )
-            return False
-        return self._win_set_hklm_dword(
-            r"SYSTEM\CurrentControlSet\Control\FileSystem",
-            "LongPathsEnabled",
-            1,
-        )
-
-    def _win_find_git_bash(self) -> Optional[str]:
-        candidates = [
-            os.environ.get("BAZEL_SH", ""),
-            r"C:\Program Files\Git\usr\bin\bash.exe",
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Program Files (x86)\Git\usr\bin\bash.exe",
-        ]
-        for cand in candidates:
-            if cand and os.path.isfile(cand):
-                return cand
-        return None
-
-    def detect_win_git(self) -> Tuple[str, str]:
-        if not shutil.which("git"):
-            return "missing", "git not on PATH"
-        _, out, _ = _capture(["git", "--version"])
-        ver = out.strip().removeprefix("git version ")
-        bash = self._win_find_git_bash()
-        if not bash:
-            return "missing", f"git {ver} found, but Git Bash (bash.exe) not found"
-        if not os.environ.get("BAZEL_SH") or not os.path.isfile(os.environ.get("BAZEL_SH", "")):
-            if not self.check:
-                self._win_set_user_env("BAZEL_SH", bash)
-            else:
-                self.hint(f"Set User environment variable BAZEL_SH={bash}")
-                return "warn", f"git {ver}; BAZEL_SH unset (found {bash})"
-        return "ok", f"git {ver} (BAZEL_SH={bash})"
-
-    def install_win_git(self) -> bool:
-        if not self._win_install_winget("Git.Git"):
-            return False
-        bash = self._win_find_git_bash()
-        if bash:
-            self._win_set_user_env("BAZEL_SH", bash)
-        self._win_add_user_path(r"C:\Program Files\Git\cmd")
-        return True
-
-    def detect_win_python(self) -> Tuple[str, str]:
-        ver = "%d.%d.%d" % sys.version_info[:3]
-        if sys.version_info >= MIN_PYTHON_VERSION:
-            return "ok", f"{sys.executable} ({ver})"
-        return "wrong-version", f"Python {ver} (need >= {MIN_PYTHON_VERSION[0]}.{MIN_PYTHON_VERSION[1]})"
-
-    def detect_win_bazel(self) -> Tuple[str, str]:
-        p = shutil.which("bazel")
-        if p:
-            return "ok", p
-        p2 = shutil.which("bazelisk")
-        if p2:
-            self.hint(f"bazelisk is at {p2}; ensure 'bazel.exe' is on PATH")
-            return "warn", f"bazelisk at {p2} (no 'bazel' shim)"
-        return "missing", "bazel / bazelisk not on PATH"
-
-    def install_win_bazel(self) -> bool:
-        tools_dir = r"C:\tools"
-        os.makedirs(tools_dir, exist_ok=True)
-        dest = os.path.join(tools_dir, "bazel.exe")
-        url = f"https://github.com/bazelbuild/bazelisk/releases/download/{BAZELISK_VERSION}/bazelisk-windows-{self.arch}.exe"
-        self.say(f"downloading {url} -> {dest}")
-        try:
-            urllib.request.urlretrieve(url, dest)
-        except OSError as exc:
-            self.warn(f"failed to download bazelisk: {exc}")
-            return False
-        self._win_add_user_path(tools_dir)
-        return os.path.isfile(dest)
-
-    def detect_win_bazel_root(self) -> Tuple[str, str]:
-        rc_path = os.path.join(os.path.expanduser("~"), ".bazelrc")
-        if os.path.isfile(rc_path):
-            try:
-                with open(rc_path, encoding="utf-8") as fh:
-                    text = fh.read()
-                if re.search(r"(?m)^\s*startup\s+--output_user_root=", text):
-                    return "ok", f"configured in {rc_path}"
-            except OSError:
-                pass
-        return "missing", f"no short --output_user_root in {rc_path} (required for Win32 260-char DLL paths)"
-
-    def install_win_bazel_root(self) -> bool:
-        rc_path = os.path.join(os.path.expanduser("~"), ".bazelrc")
-        snippet = "\n# Keep Bazel execroot/runfiles paths under Win32 LoadLibrary 260-char MAX_PATH\nstartup --output_user_root=C:/_b\n"
-        with open(rc_path, "a", encoding="utf-8") as fh:
-            fh.write(snippet)
-        return True
-
-    def _win_find_llvm_root(self) -> Optional[str]:
-        sub = "ARM64" if self.arch == "arm64" else "x64"
-        candidates = [
-            os.environ.get("BAZEL_LLVM", ""),
-            rf"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\{sub}",
-            rf"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\{sub}",
-            rf"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\{sub}",
-            rf"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\{sub}",
-            r"C:\Program Files\LLVM",
-        ]
-        for cand in candidates:
-            if cand and os.path.isfile(os.path.join(cand, "bin", "clang-cl.exe")):
-                return cand
-        return None
-
-    def detect_win_clang_cl(self) -> Tuple[str, str]:
-        vswhere = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
-        vs_path = ""
-        if os.path.isfile(vswhere):
-            for comp in ("Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "Microsoft.VisualStudio.Component.VC.Tools.ARM64"):
-                rc, out, _ = _capture([vswhere, "-products", "*", "-requires", comp, "-property", "installationPath"])
-                if rc == 0 and out.strip():
-                    vs_path = out.splitlines()[0].strip()
-                    break
-        llvm = self._win_find_llvm_root()
-        if not vs_path or not llvm:
-            why = []
-            if not vs_path:
-                why.append("VS 2022 Build Tools (C++ MSVC + Win11 SDK)")
-            if not llvm:
-                why.append("LLVM clang-cl + lld-link")
-            return "missing", "missing: " + ", ".join(why)
-        for tool in ("clang-cl.exe", "lld-link.exe", "llvm-lib.exe"):
-            if not os.path.isfile(os.path.join(llvm, "bin", tool)):
-                return "missing", f"{tool} not found under {llvm}\\bin"
-        env_llvm = os.environ.get("BAZEL_LLVM", "")
-        if not env_llvm or not os.path.isfile(os.path.join(env_llvm, "bin", "clang-cl.exe")):
-            if not self.check:
-                self._win_set_user_env("BAZEL_LLVM", llvm)
-            else:
-                self.hint(f"Set User environment variable BAZEL_LLVM={llvm}")
-                return "warn", f"clang-cl at {llvm}, but BAZEL_LLVM is unset"
-        return "ok", f"VS Build Tools + clang-cl (BAZEL_LLVM={llvm})"
-
-    def install_win_clang_cl(self) -> bool:
-        vc_comp = (
-            "--add Microsoft.VisualStudio.Component.VC.Tools.ARM64 "
-            "--add Microsoft.VisualStudio.Component.VC.Llvm.Clang "
-            "--add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset"
-            if self.arch == "arm64"
-            else "--add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 "
-            "--add Microsoft.VisualStudio.Component.VC.Llvm.Clang "
-            "--add Microsoft.VisualStudio.Component.VC.Llvm.ClangToolset"
-        )
-        override = f"--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended {vc_comp}"
-        if not self._win_install_winget("Microsoft.VisualStudio.2022.BuildTools", override=override):
-            self.hint("Install Visual Studio 2022 Build Tools with 'Desktop development with C++' and 'C++ Clang Compiler for Windows'.")
-            return False
-        llvm = self._win_find_llvm_root()
-        if llvm:
-            self._win_set_user_env("BAZEL_LLVM", llvm)
-        return bool(llvm)
-
-    def detect_win_node_pnpm(self) -> Tuple[str, str]:
-        if not shutil.which("node"):
-            return "missing", f"node >= {NODE_MAJOR} not found"
-        _, out, _ = _capture(["node", "--version"])
-        ver = out.strip().lstrip("v")
-        major_str = ver.split(".", 1)[0]
-        if not (major_str.isdigit() and int(major_str) >= NODE_MAJOR):
-            return "wrong-version", f"node v{ver} (need >= {NODE_MAJOR})"
-        if not shutil.which("pnpm"):
-            return "missing", f"node v{ver} found, pnpm {PNPM_VERSION} missing"
-        _, pout, _ = _capture(["pnpm", "--version"])
-        return "ok", f"node v{ver}, pnpm {pout.strip()}"
-
-    def install_win_node_pnpm(self) -> bool:
-        if not shutil.which("node"):
-            if not self._win_install_winget("OpenJS.NodeJS.LTS"):
-                return False
-        if shutil.which("corepack"):
-            self.run(["corepack", "enable"])
-            env = dict(os.environ, COREPACK_ENABLE_DOWNLOAD_PROMPT="0")
-            return self.run(["corepack", "prepare", f"pnpm@{PNPM_VERSION}", "--activate"], env=env) == 0
-        return False
-
     # --- Verify & summary ----------------------------------------------------
 
     def verify_build(self) -> bool:
@@ -1037,21 +761,13 @@ class SetupRunner:
         self.say(f"{self.distro} ({self.os_kind}/{self.arch}, {self.pm}){check_suffix}")
 
         if self.os_kind == "windows":
-            self.component("Developer Mode", self.detect_win_dev_mode, self.install_win_dev_mode)
-            self.component("Long Paths", self.detect_win_long_paths, self.install_win_long_paths)
-            self.component("Git + BAZEL_SH", self.detect_win_git, self.install_win_git)
-            self.component("Python 3.9+", self.detect_win_python, lambda: False)
-            self.component("Bazelisk", self.detect_win_bazel, self.install_win_bazel)
-            self.component("Bazel Root", self.detect_win_bazel_root, self.install_win_bazel_root)
-            self.component("VS + clang-cl", self.detect_win_clang_cl, self.install_win_clang_cl)
-            if self.studio:
-                self.component("Node + pnpm", self.detect_win_node_pnpm, self.install_win_node_pnpm)
-            else:
-                self.record("Node + pnpm", "skipped", "--no-studio")
-            if self.cli:
-                self.component("robot cli", self.detect_cli, self.install_cli)
-            else:
-                self.record("robot cli", "skipped", "--no-cli")
+            _load_win_module().run_windows_setup(
+                self,
+                min_python_version=MIN_PYTHON_VERSION,
+                bazelisk_version=BAZELISK_VERSION,
+                node_major=NODE_MAJOR,
+                pnpm_version=PNPM_VERSION,
+            )
         else:
             if self.os_kind == "linux":
                 try:

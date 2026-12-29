@@ -9,8 +9,12 @@
 // the writer's thread.
 
 #include <gtest/gtest.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -37,8 +41,15 @@
 namespace talos::event::log::log_test {
 
 inline std::string TempPath(std::string_view suffix) {
-  return ::testing::TempDir() + "/talos_log_test_" +
-         std::to_string(::getpid()) + "_" + std::string{suffix} + ".tlog";
+#if defined(_WIN32)
+  const int pid = ::_getpid();
+#else
+  const auto pid = ::getpid();
+#endif
+  return (std::filesystem::path{::testing::TempDir()} /
+          ("talos_log_test_" + std::to_string(pid) + "_" + std::string{suffix} +
+           ".tlog"))
+      .string();
 }
 
 inline Manifest MakeManifest() {
@@ -137,6 +148,7 @@ inline ReadBack ReadAll(const std::string& path, bool windowed) {
   return back;
 }
 
+#if !defined(_WIN32)
 // Invalidate only this writer's descriptor once its header is written
 // (after start() and, for a background writer, a flush()). No descriptors
 // may be opened until the writer is destroyed, since it still owns the
@@ -154,6 +166,7 @@ inline bool CloseLogDescriptor(const std::string& path) {
   }
   return false;
 }
+#endif
 
 // Holds a background writer in LogWriterOptions::before_write, standing for a
 // disk that does not return: while closed, each write waits for a permit.

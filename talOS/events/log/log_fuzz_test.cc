@@ -1,11 +1,18 @@
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -31,19 +38,34 @@
 namespace talos::event::log {
 namespace {
 
+int CurrentProcessId() noexcept {
+#if defined(_WIN32)
+  return ::_getpid();
+#else
+  return static_cast<int>(::getpid());
+#endif
+}
+
 class TempLogFile {
  public:
   TempLogFile() {
-    path_ = ::testing::TempDir() + "/talos_log_fuzz_test_" +
-            std::to_string(::getpid()) + ".tlog";
+    path_ = (std::filesystem::path{::testing::TempDir()} /
+             ("talos_log_fuzz_test_" + std::to_string(CurrentProcessId()) +
+              ".tlog"))
+                .string();
+#if !defined(_WIN32)
     fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd_ < 0) {
       ADD_FAILURE() << "open failed for " << path_;
     }
+#endif
   }
   ~TempLogFile() {
+#if !defined(_WIN32)
     if (fd_ >= 0) ::close(fd_);
-    ::unlink(path_.c_str());
+#endif
+    std::error_code ec;
+    std::filesystem::remove(path_, ec);
   }
   TempLogFile(const TempLogFile&) = delete;
   TempLogFile& operator=(const TempLogFile&) = delete;
@@ -51,6 +73,15 @@ class TempLogFile {
   const std::string& path() const noexcept { return path_; }
 
   void Write(std::span<const std::uint8_t> bytes) const {
+#if defined(_WIN32)
+    std::ofstream out{path_, std::ios::binary | std::ios::trunc};
+    ASSERT_TRUE(out.is_open());
+    if (!bytes.empty()) {
+      out.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+    ASSERT_TRUE(out.good());
+#else
     ASSERT_GE(fd_, 0);
     ASSERT_EQ(::ftruncate(fd_, 0), 0);
     std::size_t written = 0;
@@ -61,11 +92,14 @@ class TempLogFile {
       ASSERT_GT(n, 0);
       written += static_cast<std::size_t>(n);
     }
+#endif
   }
 
  private:
   std::string path_;
+#if !defined(_WIN32)
   int fd_{-1};
+#endif
 };
 
 void AppendBytes(std::vector<std::uint8_t>& out, const void* ptr,
@@ -478,8 +512,9 @@ TEST(LogFuzzTest, SessionManifestReadTextEnforcesSizeBoundAndRegularFiles) {
   constexpr std::size_t kExpectedMaxManifestBytes = std::size_t{4} << 20;
   static_assert(session_manifest::kMaxManifestBytes ==
                 kExpectedMaxManifestBytes);
-  const fs::path base = fs::path{::testing::TempDir()} /
-                        ("talos_manifest_bound_" + std::to_string(::getpid()));
+  const fs::path base =
+      fs::path{::testing::TempDir()} /
+      ("talos_manifest_bound_" + std::to_string(CurrentProcessId()));
   std::error_code ec;
   fs::remove_all(base, ec);
   ASSERT_TRUE(fs::create_directories(base, ec)) << ec.message();
@@ -525,10 +560,12 @@ TEST(LogFuzzTest, SessionManifestReadTextEnforcesSizeBoundAndRegularFiles) {
   ASSERT_TRUE(fs::create_directory(base / session_manifest::kFileName, ec));
   EXPECT_FALSE(session_manifest::ReadText(base).has_value());
 
+#if !defined(_WIN32)
   // FIFO named manifest.json -> rejected (nullopt) without blocking.
   fs::remove(base / session_manifest::kFileName, ec);
   ASSERT_EQ(::mkfifo((base / session_manifest::kFileName).c_str(), 0600), 0);
   EXPECT_FALSE(session_manifest::ReadText(base).has_value());
+#endif
 
   fs::remove_all(base, ec);
 }
@@ -750,8 +787,9 @@ TEST(LogFuzzTest, OversizedHeaderManifestAndSchemaRejectedByBothReaders) {
 // unlinking `<path>.next`, keeping `<path>` intact on disk.
 TEST(LogFuzzTest, RotateToDurableSyncEioSkipsOpeningNext) {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::path{::testing::TempDir()} /
-                       ("talos_rotate_eio_" + std::to_string(::getpid()));
+  const fs::path dir =
+      fs::path{::testing::TempDir()} /
+      ("talos_rotate_eio_" + std::to_string(CurrentProcessId()));
   std::error_code ec;
   fs::remove_all(dir, ec);
   ASSERT_TRUE(fs::create_directories(dir, ec)) << ec.message();
@@ -766,18 +804,27 @@ TEST(LogFuzzTest, RotateToDurableSyncEioSkipsOpeningNext) {
   int path_sync_calls = 0;
 
   LogFileSinkOps ops;
-  ops.open = [&](const char* target, int flags, mode_t mode) {
+  ops.open = [&](const char* target, int flags, FileMode mode) {
     if (std::string_view{target} == staged) {
       ++next_open_calls;
     }
+#if defined(_WIN32)
+    const int fd = (flags & _O_CREAT) != 0 ? ::_open(target, flags, mode)
+                                           : ::_open(target, flags);
+#else
     const int fd = (flags & O_CREAT) != 0 ? ::open(target, flags, mode)
                                           : ::open(target, flags);
+#endif
     if (fd >= 0) fd_paths[fd] = target;
     return fd;
   };
   ops.close = [&](int fd) {
     fd_paths.erase(fd);
+#if defined(_WIN32)
+    return ::_close(fd);
+#else
     return ::close(fd);
+#endif
   };
   ops.durable_sync = [&](int fd) {
     const auto it = fd_paths.find(fd);
@@ -786,15 +833,23 @@ TEST(LogFuzzTest, RotateToDurableSyncEioSkipsOpeningNext) {
       errno = EIO;
       return -1;
     }
+#if defined(_WIN32)
+    return ::_commit(fd);
+#else
     return ::fsync(fd);
+#endif
   };
   ops.rename = [&](const char* from, const char* to) {
     ++rename_calls;
-    return ::rename(from, to);
+    return std::rename(from, to);
   };
   ops.unlink = [&](const char* target) {
     ++unlink_calls;
+#if defined(_WIN32)
+    return ::_unlink(target);
+#else
     return ::unlink(target);
+#endif
   };
 
   const std::vector<std::byte> prefix(128, std::byte{0x5a});
