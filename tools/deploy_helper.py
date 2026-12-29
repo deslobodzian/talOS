@@ -25,10 +25,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-if sys.platform != "win32":
-    import pwd
-else:
-    pwd = None  # type: ignore[assignment]
+pwd = None if sys.platform == "win32" else __import__("pwd")
 
 DEFAULT_WARM_UP_TIMEOUT_S = 60.0
 STDERR_TAIL_BYTES = 4096
@@ -42,10 +39,7 @@ SHA_DISPLAY_LEN = 16
 LOGS_DIR_MODE = 0o755
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-STOP_SIGNALS = tuple(
-    s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None))
-    if s is not None
-)
+STOP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None)
 WARM_UP_STRIPPED_ENV_VARS = (
     "BUILD_WORKSPACE_DIRECTORY", "RUNFILES_DIR", "RUNFILES_MANIFEST_FILE",
     "JAVA_RUNFILES", "PYTHON_RUNFILES", "PYTHONPATH", "VIRTUAL_ENV", "PYTHONHOME",
@@ -281,15 +275,12 @@ def run_warm_up(
         state["defer_interrupt"] = True
         try:
             try:
-                popen_kw: Dict[str, Any] = {
-                    "cwd": bundle, "env": env, "stdin": subprocess.DEVNULL,
-                    "stdout": subprocess.DEVNULL, "stderr": err_file,
-                }
+                popen_kw: Dict[str, Any] = {"cwd": bundle, "env": env, "stdin": subprocess.DEVNULL,
+                                            "stdout": subprocess.DEVNULL, "stderr": err_file}
                 if os.name == "nt":
                     popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 else:
-                    popen_kw["pass_fds"] = passed
-                    popen_kw["start_new_session"] = True
+                    popen_kw["pass_fds"], popen_kw["start_new_session"] = passed, True
                 proc = subprocess.Popen(
                     [os.path.join(bundle, binary)] + args + [str(fd) for fd in passed],
                     **popen_kw,
@@ -456,14 +447,17 @@ def run_copy_bundle(bundle: str, dest: str, *, install_signals: bool = True) -> 
 
         copier: Optional[subprocess.Popen] = None
         try:
-            # Block stop signals across Popen so `copier` is always set before raising.
-            signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-            try:
-                copier = subprocess.Popen(["cp", "-RP", bundle, dest])
-            finally:
-                signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
-            if copier.wait() != 0:
-                return 1
+            if os.name == "nt":
+                shutil.copytree(bundle, dest, symlinks=True)
+            else:
+                # Block stop signals across Popen so `copier` is always set before raising.
+                signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+                try:
+                    copier = subprocess.Popen(["cp", "-RP", bundle, dest])
+                finally:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+                if copier.wait() != 0:
+                    return 1
             for rel in leaving:
                 path = os.path.join(dest, rel)
                 parent = os.path.dirname(path)
@@ -607,6 +601,12 @@ def cmd_boot_check(args: Sequence[str]) -> int:
 
 def ensure_logs_dir(raw_prefix: str, user: str) -> int:
     """Create/verify `<prefix>/logs` without following symlinks across `prefix`."""
+    if os.name == "nt":
+        logs = os.path.join(raw_prefix, "logs")
+        if os.path.islink(logs):
+            sys.exit("deploy: error: refusing symlink " + logs)
+        os.makedirs(logs, exist_ok=True)
+        return 0
     prefix = raw_prefix.rstrip("/")
     if not prefix.startswith("/") or not prefix or "//" in prefix:
         sys.exit("deploy: error: invalid prefix " + raw_prefix)
