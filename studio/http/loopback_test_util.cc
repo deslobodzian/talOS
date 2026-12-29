@@ -473,6 +473,20 @@ bool ScopedServerProcess::Start(const ServerProcessOptions& options) {
   si.hStdError =
       stderr_wr != nullptr ? stderr_wr : ::GetStdHandle(STD_ERROR_HANDLE);
 
+  std::wstring app_name;
+  LPCWSTR app_name_ptr = nullptr;
+  {
+    std::error_code ec;
+    std::filesystem::path p{options.args.front()};
+    if (!std::filesystem::is_regular_file(p, ec)) {
+      std::filesystem::path with_exe{options.args.front() + ".exe"};
+      if (std::filesystem::is_regular_file(with_exe, ec)) p = with_exe;
+    }
+    if (std::filesystem::is_regular_file(p, ec)) {
+      app_name = p.make_preferred().wstring();
+      app_name_ptr = app_name.c_str();
+    }
+  }
   std::wstring cmdline = BuildCommandLine(options.args);
   std::wstring env_block;
   LPVOID env_ptr = nullptr;
@@ -484,9 +498,9 @@ bool ScopedServerProcess::Start(const ServerProcessOptions& options) {
   }
 
   PROCESS_INFORMATION pi{};
-  const BOOL ok = ::CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr,
-                                   TRUE, creation_flags, env_ptr, nullptr, &si,
-                                   &pi);
+  const BOOL ok = ::CreateProcessW(app_name_ptr, cmdline.data(), nullptr,
+                                   nullptr, TRUE, creation_flags, env_ptr,
+                                   nullptr, &si, &pi);
   ::CloseHandle(stdout_wr);
   if (stderr_wr != nullptr) ::CloseHandle(stderr_wr);
   if (!ok) {

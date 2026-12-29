@@ -253,8 +253,9 @@ std::string MaybeAppendExeSuffix(std::string path) {
 #ifdef _WIN32
   if (path.empty() || path.ends_with(".exe")) return path;
   std::error_code ec;
-  if (!std::filesystem::exists(std::filesystem::path{path}, ec) &&
-      std::filesystem::exists(std::filesystem::path{path + ".exe"}, ec)) {
+  if (!std::filesystem::is_regular_file(std::filesystem::path{path}, ec) &&
+      std::filesystem::is_regular_file(std::filesystem::path{path + ".exe"},
+                                       ec)) {
     path += ".exe";
   }
 #endif
@@ -586,7 +587,9 @@ std::string ResolveBinary(const std::string& target_or_path,
                           const RepoMapping& repo_mapping) {
   const std::string want = NormalizeTargetKey(target_or_path, repo_mapping);
   for (const auto& [key, path] : overrides) {
-    if (NormalizeTargetKey(key, repo_mapping) == want) return path;
+    if (NormalizeTargetKey(key, repo_mapping) == want) {
+      return MaybeAppendExeSuffix(path);
+    }
   }
   if (target_or_path.starts_with("@")) {
     const bool canonical = target_or_path.starts_with("@@");

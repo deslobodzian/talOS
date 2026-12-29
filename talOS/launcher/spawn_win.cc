@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -277,7 +278,30 @@ pid_t SpawnProcess(std::vector<std::string> args, std::string& error,
     return fail("SetInformationJobObject", code);
   }
 
-  std::wstring cmdline = BuildCommandLine(args);
+  std::string program = args.front();
+  std::wstring app_name;
+  LPCWSTR app_name_ptr = nullptr;
+  if (!HasBatchExtension(program)) {
+    std::error_code ec;
+    std::filesystem::path p{program};
+    if (!std::filesystem::is_regular_file(p, ec)) {
+      std::filesystem::path with_exe{program + ".exe"};
+      if (std::filesystem::is_regular_file(with_exe, ec)) {
+        p = std::move(with_exe);
+        program = p.string();
+      }
+    }
+    if (std::filesystem::is_regular_file(p, ec)) {
+      // Passing lpApplicationName explicitly lets CreateProcessW execute
+      // extensionless PE binaries (such as talos_node outputs) without
+      // implicitly appending ".exe".
+      app_name = p.make_preferred().wstring();
+      app_name_ptr = app_name.c_str();
+    }
+  }
+  std::vector<std::string> launch_args = args;
+  launch_args.front() = program;
+  std::wstring cmdline = BuildCommandLine(launch_args);
   HANDLE pipe_read = nullptr;
   HANDLE pipe_write = nullptr;
   PROCESS_INFORMATION pi{};
@@ -312,7 +336,7 @@ pid_t SpawnProcess(std::vector<std::string> args, std::string& error,
     }
 
     created = ::CreateProcessW(
-                  nullptr, cmdline.data(), nullptr, nullptr, inherit,
+                  app_name_ptr, cmdline.data(), nullptr, nullptr, inherit,
                   CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr,
                   &si, &pi) != 0;
     if (!created) create_err = ::GetLastError();

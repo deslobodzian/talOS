@@ -569,11 +569,13 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
   si.hStdOutput = wr_handle;
   si.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
 
+  std::wstring app_name =
+      fs::path{argv_storage.front()}.make_preferred().wstring();
   std::wstring cmdline = BuildWinCommandLine(argv_storage);
   std::wstring env_block = BuildWinEnvBlock(state.options.bundle_builder_env);
   PROCESS_INFORMATION pi{};
   const BOOL ok = ::CreateProcessW(
-      nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+      app_name.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
       CREATE_UNICODE_ENVIRONMENT, env_block.data(), nullptr, &si, &pi);
   ::CloseHandle(wr_handle);
   if (!ok) {
