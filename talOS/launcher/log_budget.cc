@@ -208,7 +208,7 @@ uint64_t SmallestRotatingShare(const introspect::Description& declared) {
     largest = std::max<uint64_t>(
         largest, sizeof(event::log::RecordHeader) + source.message_bytes);
   }
-  return 2 * (prefix + largest);
+  return 2 * (prefix + sizeof(event::log::BlockHeader) + largest);
 }
 
 LogSplit SplitLogBudget(uint64_t budget, const std::vector<bool>& logs,

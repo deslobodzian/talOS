@@ -36,6 +36,7 @@ struct LogDamage {
   std::size_t spans{0};
   std::uint64_t skipped_bytes{0};  // in those stretches
   std::uint64_t first_offset{0};   // where the first one starts
+  std::uint64_t last_offset{0};    // where the most recent one starts
   // Bytes after the last intact record that hold no intact record: a record
   // cut mid-write, or a garbage or zero-filled tail.
   std::uint64_t tail_bytes{0};

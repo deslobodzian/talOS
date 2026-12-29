@@ -1,5 +1,7 @@
 #include "talOS/events/log/log_reader.h"
 
+#include "talOS/events/log/block_codec.h"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -415,10 +417,12 @@ bool fold(FileSource& source, std::uint64_t offset, std::uint64_t size,
   return true;
 }
 
-// The offset of the first RECORD_MAGIC at or after `from`; size() if none.
-std::uint64_t find_magic(FileSource& source, std::uint64_t from) {
-  std::array<std::byte, sizeof(RECORD_MAGIC)> magic{};
-  std::memcpy(magic.data(), &RECORD_MAGIC, magic.size());
+// The offset of the first `target_magic` (4-byte little-endian) at or after
+// `from`; size() if none.
+std::uint64_t find_magic_word(FileSource& source, std::uint64_t from,
+                              std::uint32_t target_magic) {
+  std::array<std::byte, sizeof(target_magic)> magic{};
+  std::memcpy(magic.data(), &target_magic, magic.size());
   while (from < source.size() && source.size() - from >= magic.size()) {
     const std::span<const std::byte> bytes =
         source.view_at_least(from, magic.size(), FileSource::kChunk);
@@ -432,6 +436,16 @@ std::uint64_t find_magic(FileSource& source, std::uint64_t from) {
     from += bytes.size() - (magic.size() - 1);
   }
   return source.size();
+}
+
+// The offset of the first RECORD_MAGIC at or after `from`; size() if none.
+std::uint64_t find_magic(FileSource& source, std::uint64_t from) {
+  return find_magic_word(source, from, RECORD_MAGIC);
+}
+
+// The offset of the first BLOCK_MAGIC at or after `from`; size() if none.
+std::uint64_t find_block_magic(FileSource& source, std::uint64_t from) {
+  return find_magic_word(source, from, BLOCK_MAGIC);
 }
 
 // Whether an intact record -- magic, lengths and checksum -- starts at
@@ -499,6 +513,7 @@ std::optional<RecordHeader> locate(FileSource& source, std::uint64_t& cursor,
        at = find_magic(source, at + 1)) {
     if (intact_at(source, at, bounds, header) && can_follow(header, last)) {
       if (damage.spans == 0) damage.first_offset = start;
+      damage.last_offset = start;
       ++damage.spans;
       damage.skipped_bytes += at - start;
       cursor = at;
@@ -510,6 +525,90 @@ std::optional<RecordHeader> locate(FileSource& source, std::uint64_t& cursor,
   damage.tail_bytes = source.size() - start;
   cursor = source.size();
   return std::nullopt;
+}
+
+// Whether an intact version-9 block -- magic, header bounds, CRC-32, and full
+// decode -- starts at `offset` and ends within `source`.
+bool intact_block_at(FileSource& source, std::uint64_t offset,
+                     const detail::PayloadBounds& bounds, BlockDecoder& decoder,
+                     std::vector<std::byte>& body_buf, BlockHeader& header,
+                     DecodedBlock& decoded) {
+  const std::span<const std::byte> header_bytes =
+      source.view(offset, sizeof(BlockHeader));
+  if (header_bytes.size() < sizeof(BlockHeader)) return false;
+  std::memcpy(&header, header_bytes.data(), sizeof(header));
+  if (header.magic != BLOCK_MAGIC || header.flags != 0 ||
+      header.reserved != 0 ||
+      header.codec >
+          static_cast<std::uint8_t>(BlockCodec::kColumnarXorDeflate) ||
+      header.record_count == 0 || header.record_count > kMaxBlockRecords ||
+      header.uncompressed_bytes == 0 ||
+      header.uncompressed_bytes > kMaxBlockUncompressedBytes ||
+      header.compressed_bytes == 0 ||
+      header.compressed_bytes > kMaxBlockUncompressedBytes) {
+    return false;
+  }
+  const std::uint64_t body_offset = offset + sizeof(BlockHeader);
+  if (source.size() - body_offset < header.compressed_bytes) return false;
+
+  body_buf.resize(header.compressed_bytes);
+  BlockHeader zero_crc_header = header;
+  zero_crc_header.crc32 = 0;
+  std::uint32_t crc = crc32(std::span<const std::byte>{
+      reinterpret_cast<const std::byte*>(&zero_crc_header),
+      sizeof(zero_crc_header)});
+  for (std::size_t at = 0; at < header.compressed_bytes;) {
+    const std::size_t want =
+        std::min<std::size_t>(header.compressed_bytes - at, FileSource::kChunk);
+    const std::span<const std::byte> chunk =
+        source.view(body_offset + at, want);
+    if (chunk.size() < want) return false;
+    std::memcpy(body_buf.data() + at, chunk.data(), chunk.size());
+    crc = crc32(chunk, crc);
+    at += chunk.size();
+  }
+  if (crc != header.crc32) return false;
+  return decoder.Decode(header, body_buf, bounds, decoded) &&
+         !decoded.headers.empty();
+}
+
+// Loads the intact v9 block at `cursor`, or resynchronizes forward to the next
+// intact block whose first record can follow `last`, recording any skipped
+// bytes or trailing garbage in `damage`.
+bool locate_block(FileSource& source, std::uint64_t& cursor,
+                  const detail::PayloadBounds& bounds, BlockDecoder& decoder,
+                  std::vector<std::byte>& body_buf, LogDamage& damage,
+                  const std::optional<RecordHeader>& last,
+                  std::uint64_t& block_offset, DecodedBlock& decoded) {
+  if (cursor >= source.size()) return false;
+  BlockHeader header{};
+  if (intact_block_at(source, cursor, bounds, decoder, body_buf, header,
+                      decoded)) {
+    block_offset = cursor;
+    cursor += sizeof(BlockHeader) + header.compressed_bytes;
+    return true;
+  }
+
+  const std::uint64_t start = cursor;
+  for (std::uint64_t at = find_block_magic(source, start + 1);
+       at < source.size(); at = find_block_magic(source, at + 1)) {
+    if (intact_block_at(source, at, bounds, decoder, body_buf, header,
+                        decoded) &&
+        can_follow(decoded.headers.front(), last)) {
+      if (damage.spans == 0) damage.first_offset = start;
+      damage.last_offset = start;
+      ++damage.spans;
+      damage.skipped_bytes += at - start;
+      block_offset = at;
+      cursor = at + sizeof(BlockHeader) + header.compressed_bytes;
+      return true;
+    }
+  }
+  damage.tail_offset = start;
+  damage.tail_bytes = source.size() - start;
+  cursor = source.size();
+  decoded.clear();
+  return false;
 }
 
 // The source `entry` describes, its schema name and bfbs at `schema`.
@@ -617,36 +716,6 @@ class LogStream {
 
 }  // namespace
 
-void detail::PayloadBounds::add(const ManifestEntry& entry) {
-  const std::uint64_t bytes =
-      std::min<std::uint64_t>(entry.message_bytes, kMaxRecordPayloadBytes);
-  other_ = std::max(other_, bytes);
-  const auto kind = static_cast<SourceKind>(entry.kind);
-  EventKind carries{};
-  if (kind == SourceKind::WATCHER || kind == SourceKind::FETCHER) {
-    carries = EventKind::MESSAGE;
-  } else if (kind == SourceKind::SENDER) {
-    carries = EventKind::SEND;
-  } else {
-    return;
-  }
-  if (topic_.size() <= entry.id) topic_.resize(std::size_t{entry.id} + 1);
-  topic_[entry.id] = Topic{carries, bytes};
-}
-
-std::uint64_t detail::PayloadBounds::operator()(
-    const RecordHeader& header) const noexcept {
-  if (header.source_id < topic_.size()) {
-    const std::optional<Topic>& topic = topic_[header.source_id];
-    if (topic && header.kind == static_cast<std::uint16_t>(topic->carries)) {
-      return topic->bytes;
-    }
-  }
-  return other_;
-}
-
-LogSummary SummarizeLog(std::string_view path) { return VisitLog(path, {}); }
-
 struct WindowedLogReader::State {
   explicit State(std::string_view path) : path{path} {}
   std::string path;
@@ -666,6 +735,16 @@ struct WindowedLogReader::State {
   std::vector<std::byte> payload;
   std::size_t record_count{0};
   std::size_t gaps{0};
+
+  // Version-9 block streaming state (unused for v7/v8 raw-record logs).
+  bool is_compressed() const noexcept {
+    return format_version >= FORMAT_VERSION;
+  }
+  BlockDecoder decoder;
+  DecodedBlock current_block;
+  std::uint64_t current_block_offset{0};
+  std::size_t current_block_index{0};
+  std::vector<std::byte> block_body_buf;
 };
 
 WindowedLogReader::WindowedLogReader(std::string_view path)
@@ -791,6 +870,9 @@ void WindowedLogReader::rewind() noexcept {
   state.last.reset();
   state.record_count = 0;
   state.gaps = 0;
+  state.current_block.clear();
+  state.current_block_offset = 0;
+  state.current_block_index = 0;
 }
 
 bool WindowedLogReader::next(Record& out) {
@@ -798,6 +880,34 @@ bool WindowedLogReader::next(Record& out) {
   // The constructor's last step makes the source; a reader always has one.
   if (!state.source.has_value()) return false;
   FileSource& source = *state.source;
+
+  if (state.is_compressed()) {
+    if (state.current_block_index >= state.current_block.headers.size()) {
+      state.current_block_index = 0;
+      if (!locate_block(source, state.cursor, state.bounds, state.decoder,
+                        state.block_body_buf, state.damage, state.last,
+                        state.current_block_offset, state.current_block)) {
+        return false;
+      }
+    }
+    const std::size_t idx = state.current_block_index++;
+    const RecordHeader& rec = state.current_block.headers[idx];
+    const std::span<const std::byte> stored =
+        state.current_block.stored_of(idx);
+    state.last = rec;
+    ++state.record_count;
+    if (IsGap(rec)) ++state.gaps;
+    state.payload.assign(rec.payload_bytes, std::byte{0});
+    if (!stored.empty()) {
+      std::memcpy(state.payload.data(), stored.data(), stored.size());
+    }
+    out.header = rec;
+    out.payload = state.payload;
+    out.offset = EncodeBlockRecordOffset(state.current_block_offset,
+                                         static_cast<std::uint32_t>(idx));
+    return true;
+  }
+
   const std::optional<RecordHeader> record =
       locate(source, state.cursor, state.bounds, state.damage, state.last);
   if (!record.has_value()) return false;
@@ -823,6 +933,32 @@ bool WindowedLogReader::next(Record& out) {
 
 void WindowedLogReader::seek(std::uint64_t offset) {
   State& state = *state_;
+  if (state.is_compressed()) {
+    const std::uint64_t block_offset = BlockFileOffsetOf(offset);
+    const std::uint32_t rec_index = BlockRecordIndexOf(offset);
+    BlockHeader header{};
+    DecodedBlock decoded;
+    if (!state.source.has_value() || block_offset < state.records_offset ||
+        block_offset >= state.source->size() ||
+        !intact_block_at(*state.source, block_offset, state.bounds,
+                         state.decoder, state.block_body_buf, header,
+                         decoded) ||
+        rec_index >= decoded.headers.size()) {
+      throw std::invalid_argument(
+          "LogReader: " + state.path + ": no intact record starts at offset " +
+          std::to_string(offset) +
+          "; resume only at an offset a reader of this file returned");
+    }
+    state.current_block = std::move(decoded);
+    state.current_block_offset = block_offset;
+    state.current_block_index = rec_index;
+    state.cursor = block_offset + sizeof(BlockHeader) + header.compressed_bytes;
+    state.damage = LogDamage{};
+    state.last.reset();
+    state.record_count = 0;
+    state.gaps = 0;
+    return;
+  }
   // The fast path of locate(): a record next() would accept without a scan.
   RecordHeader header{};
   if (!state.source.has_value() || offset < state.records_offset ||
@@ -840,149 +976,6 @@ void WindowedLogReader::seek(std::uint64_t offset) {
   state.last.reset();
   state.record_count = 0;
   state.gaps = 0;
-}
-
-LogSummary VisitLog(std::string_view path, const LogVisitor& visitor,
-                    const VisitOptions& options) {
-  WindowedLogReader reader{path};
-  if (options.start_offset != 0) reader.seek(options.start_offset);
-  LogSummary summary;
-  if (visitor.manifest && !visitor.manifest(reader.manifest_entries())) {
-    return summary;
-  }
-  LogReader::Record record;
-  while (reader.next(record)) {
-    if (visitor.record && !visitor.record(record)) break;
-  }
-  summary.record_count = reader.record_count();
-  summary.gaps = reader.gaps();
-  summary.damage = reader.damage();
-  summary.truncated = reader.truncated();
-  return summary;
-}
-
-std::string DescribeDamage(const LogDamage& damage) {
-  std::string text;
-  if (damage.spans != 0) {
-    text = std::to_string(damage.spans) + " damaged span(s) skipped (" +
-           std::to_string(damage.skipped_bytes) + " bytes, first at byte " +
-           std::to_string(damage.first_offset) + ")";
-  }
-  if (damage.tail_bytes != 0) {
-    if (!text.empty()) text += "; ";
-    text += "no intact record in the last " +
-            std::to_string(damage.tail_bytes) + " bytes (from byte " +
-            std::to_string(damage.tail_offset) + ")";
-  }
-  return text;
-}
-
-std::optional<LogGap> GapOf(const RecordHeader& header,
-                            std::span<const std::byte> payload) noexcept {
-  if (!IsGap(header)) return std::nullopt;
-  LogGap gap;
-  gap.first_dispatch_index = header.dispatch_index;
-  gap.start_ns = header.event_time_ns;
-  gap.resumed_ns = header.now_ns;
-  // The stored bytes are the payload less its trailing zeros: restored by
-  // the zero-initialised detail.
-  if (header.payload_bytes == sizeof(GapRecord) &&
-      payload.size() <= sizeof(GapRecord)) {
-    if (!payload.empty()) {
-      std::memcpy(&gap.detail, payload.data(), payload.size());
-    }
-    gap.detailed = true;
-  }
-  return gap;
-}
-
-std::string DescribeGap(const LogGap& gap) {
-  char seconds[32];
-  std::snprintf(seconds, sizeof(seconds), "%.3f",
-                (static_cast<double>(gap.resumed_ns) -
-                 static_cast<double>(gap.start_ns)) /
-                    1e9);
-  if (!gap.detailed) {
-    return std::string{"capture lost records over "} + seconds +
-           " s from dispatch " + std::to_string(gap.first_dispatch_index);
-  }
-  const GapRecord& d = gap.detail;
-  std::string text =
-      "capture lost " + std::to_string(d.records) + " records (" +
-      std::to_string(d.dispatches) + " dispatches, " + std::to_string(d.sends) +
-      " sends, " + std::to_string(d.bytes) + " bytes) over " + seconds +
-      " s, dispatches " + std::to_string(gap.first_dispatch_index) + " to " +
-      std::to_string(d.last_dispatch_index) + ": ";
-  if (d.cause == static_cast<std::uint16_t>(GapCause::POOL_FULL)) {
-    text += "buffer pool full";
-  } else if (d.cause ==
-             static_cast<std::uint16_t>(GapCause::RECORD_TOO_LARGE)) {
-    text += "record larger than the buffers";
-  } else {
-    text += "cause " + std::to_string(d.cause);
-  }
-  if ((d.flags & GAP_SPLITS_DISPATCH) != 0) {
-    text += "; dispatch " + std::to_string(gap.first_dispatch_index) +
-            " was partly recorded";
-  }
-  if ((d.flags & GAP_CLOSED_AT_FLUSH) != 0) text += "; closed by the stop";
-  return text;
-}
-
-std::vector<std::string> FindLogFiles(const std::string& path_or_dir) {
-  std::error_code ec;
-  if (!std::filesystem::is_directory(path_or_dir, ec) || ec) {
-    return {path_or_dir};
-  }
-  std::vector<std::string> result;
-  ec.clear();
-  for (auto it = std::filesystem::directory_iterator(path_or_dir, ec);
-       !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-    const std::filesystem::path& path = it->path();
-    if (path.extension() == ".tlog") {
-      result.push_back(path.string());
-    }
-  }
-  std::sort(result.begin(), result.end());
-  return result;
-}
-
-std::vector<std::string> LogSegmentFiles(const std::string& log_path) {
-  // A segment's name is LogSegmentPath(log_path, k): split it around k.
-  const std::string probe = LogSegmentPath(log_path, 0);
-  const std::filesystem::path probe_path{probe};
-  const std::string probe_name = probe_path.filename().string();
-  const std::string head = probe_name.substr(0, probe_name.size() - 6);
-  const std::string tail = ".tlog";
-  std::filesystem::path directory = probe_path.parent_path();
-  if (directory.empty()) directory = ".";
-
-  std::vector<std::pair<std::uint64_t, std::string>> segments;
-  std::error_code ec;
-  for (auto it = std::filesystem::directory_iterator(directory, ec);
-       !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-    const std::filesystem::path& entry_path = it->path();
-    const std::string name = entry_path.filename().string();
-    if (name.size() <= head.size() + tail.size() || !name.starts_with(head) ||
-        !name.ends_with(tail))
-      continue;
-    const std::string_view digits{name.data() + head.size(),
-                                  name.size() - head.size() - tail.size()};
-    std::uint64_t k = 0;
-    const auto [end, error] =
-        std::from_chars(digits.data(), digits.data() + digits.size(), k);
-    if (error != std::errc{} || end != digits.data() + digits.size()) continue;
-    segments.emplace_back(k, entry_path.string());
-  }
-  std::sort(segments.begin(), segments.end());
-  std::vector<std::string> result;
-  result.reserve(segments.size() + 1);
-  for (auto& [k, path] : segments) result.push_back(std::move(path));
-  std::error_code exists_ec;
-  if (std::filesystem::exists(log_path, exists_ec) && !exists_ec) {
-    result.push_back(log_path);
-  }
-  return result;
 }
 
 }  // namespace talos::event::log

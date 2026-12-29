@@ -18,6 +18,7 @@
 
 #include "events_test/events_test_message_generated.h"
 #include "talOS/events/handles.h"
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/gap_testing.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
@@ -704,6 +705,7 @@ TEST(Replay, DetectsAReadOfADifferentSource) {
 
 struct LogRecords {
   std::vector<log::RecordHeader> headers;
+  std::vector<std::vector<std::byte>> payloads;
   std::vector<std::uint64_t> offsets;
 };
 
@@ -713,9 +715,46 @@ LogRecords read_records(const std::string& path) {
   log::LogReader::Record record;
   while (reader.next(record)) {
     records.headers.push_back(record.header);
+    records.payloads.emplace_back(record.payload.begin(), record.payload.end());
     records.offsets.push_back(record.offset);
   }
   return records;
+}
+
+void write_truncated_at_record(const std::string& src, const std::string& dst,
+                               const LogRecords& original,
+                               std::size_t cut_index) {
+  const std::vector<char> bytes = read_file(src);
+  log::FileHeader fh{};
+  ASSERT_GE(bytes.size(), sizeof(fh));
+  std::memcpy(&fh, bytes.data(), sizeof(fh));
+  const std::size_t prefix_bytes =
+      std::size_t{fh.header_bytes} +
+      std::size_t{fh.manifest_count} * sizeof(log::ManifestEntry) +
+      static_cast<std::size_t>(fh.schema_bytes);
+  std::ofstream out{dst, std::ios::binary | std::ios::trunc};
+  out.write(bytes.data(), static_cast<std::streamsize>(prefix_bytes));
+  log::BlockEncoder encoder;
+  std::vector<std::byte> block;
+  if (cut_index > 0) {
+    std::vector<log::PackedRecordRef> refs;
+    refs.reserve(cut_index);
+    for (std::size_t i = 0; i < cut_index; ++i) {
+      refs.push_back({original.headers[i],
+                      std::span<const std::byte>{original.payloads[i]}.first(
+                          original.headers[i].stored_bytes)});
+    }
+    ASSERT_TRUE(encoder.Encode(refs, block));
+    out.write(reinterpret_cast<const char*>(block.data()),
+              static_cast<std::streamsize>(block.size()));
+  }
+  const log::PackedRecordRef tail_ref{
+      original.headers[cut_index],
+      std::span<const std::byte>{original.payloads[cut_index]}.first(
+          original.headers[cut_index].stored_bytes)};
+  ASSERT_TRUE(encoder.Encode(
+      std::span<const log::PackedRecordRef>{&tail_ref, 1}, block));
+  out.write(reinterpret_cast<const char*>(block.data()), 10);
 }
 
 // A log with a GAP record replays every dispatch before the gap's first
@@ -821,20 +860,16 @@ TEST(Replay, StopsBeforeTheDispatchAGapStartsIn) {
                            recorded.begin() +
                                static_cast<std::ptrdiff_t>(controls_before)));
 
-    // The bytes before the dispatch the gap starts in, then one EXIT.
-    const std::uint64_t cut = original.offsets[timer];
-    std::vector<char> gapped = read_file(gapped_path);
-    std::vector<char> replayed = read_file(replayed_path);
-    ASSERT_EQ(replayed.size(), cut + sizeof(log::RecordHeader));
-    for (std::size_t i = 0; i < WALL_CLOCK_BYTES; ++i) {
-      gapped[WALL_CLOCK_OFFSET + i] = 0;
-      replayed[WALL_CLOCK_OFFSET + i] = 0;
-    }
-    EXPECT_TRUE(std::equal(replayed.begin(),
-                           replayed.begin() + static_cast<std::ptrdiff_t>(cut),
-                           gapped.begin()));
+    // The records before the dispatch the gap starts in, then one EXIT.
     const LogRecords rerecorded = read_records(replayed_path);
     ASSERT_EQ(rerecorded.headers.size(), timer + 1);
+    for (std::size_t i = 0; i < timer; ++i) {
+      EXPECT_EQ(std::memcmp(&rerecorded.headers[i], &original.headers[i],
+                            sizeof(log::RecordHeader)),
+                0)
+          << "record " << i;
+      EXPECT_EQ(rerecorded.payloads[i], original.payloads[i]) << "record " << i;
+    }
     EXPECT_EQ(rerecorded.headers.back().kind,
               static_cast<std::uint16_t>(EventKind::EXIT));
     EXPECT_EQ(rerecorded.headers.back().dispatch_index, dispatch);
@@ -873,12 +908,7 @@ TEST(Replay, ALogCutInsideItsLastDispatchReplaysTheDispatchesBeforeIt) {
     if (is(i, EventKind::TIMER)) ++controls_before;
   }
   ASSERT_GT(controls_before, 0u);
-  {
-    const std::vector<char> bytes = read_file(path);
-    std::ofstream out{cut_path, std::ios::binary};
-    out.write(bytes.data(),
-              static_cast<std::streamsize>(original.offsets[send] + 10));
-  }
+  write_truncated_at_record(path, cut_path, original, send);
 
   log::LogReader reader{cut_path};
   ReplayEventLoop<> loop{reader};
@@ -912,13 +942,16 @@ TEST(Replay, RefusesALogThatDoesNotStartAtItsFirstDispatch) {
   const std::uint64_t prefix = [&] {
     const std::string whole = temp_path("rotated_whole");
     record_run(whole, 2.5F);
-    const std::uint64_t first = read_records(whole).offsets.front();
+    const std::uint64_t first =
+        log::BlockFileOffsetOf(read_records(whole).offsets.front());
     std::remove(whole.c_str());
     return first;
   }();
   record_run(path, 2.5F, Delivery::POLL,
-             log::LogWriterOptions{.background = false,
-                                   .max_bytes = 8 * (prefix + 2048)});
+             log::LogWriterOptions{
+                 .chunk_bytes = 256,
+                 .background = false,
+                 .max_bytes = 8 * (prefix + sizeof(log::BlockHeader) + 256)});
   const std::vector<std::string> segments = log::LogSegmentFiles(path);
   ASSERT_GE(segments.size(), 2u);
   ASSERT_EQ(segments.back(), path);
@@ -1037,11 +1070,7 @@ TEST(Replay, ALogCutDuringConstructionEndsBeforeTheFirstDispatch) {
   for (const std::size_t send : {std::size_t{0}, std::size_t{1}}) {
     SCOPED_TRACE(send == 0 ? "no record" : "one of three sends");
     const std::string cut_path = temp_path("startup_cut");
-    {
-      std::ofstream out{cut_path, std::ios::binary | std::ios::trunc};
-      out.write(bytes.data(),
-                static_cast<std::streamsize>(original.offsets[send] + 10));
-    }
+    write_truncated_at_record(original_path, cut_path, original, send);
     log::LogReader reader{cut_path};
     ReplayEventLoop<> loop{reader};
     std::optional<StartupSender<ReplayEventLoop<>>> program;
@@ -1066,23 +1095,44 @@ TEST(Replay, RefusesALogMissingADamagedRecord) {
   const std::string path = temp_path("damaged");
   record_run(path, 2.5F);
 
-  std::vector<char> bytes = read_file(path);
-  std::array<char, sizeof(log::RECORD_MAGIC)> magic{};
-  std::memcpy(magic.data(), &log::RECORD_MAGIC, magic.size());
-  std::vector<std::size_t> records;
-  for (auto at = bytes.begin();
-       (at = std::search(at, bytes.end(), magic.begin(), magic.end())) !=
-       bytes.end();
-       ++at) {
-    records.push_back(static_cast<std::size_t>(at - bytes.begin()));
-  }
-  ASSERT_GT(records.size(), 4u);
-  bytes[records[records.size() / 2] +
-        offsetof(log::RecordHeader, dispatch_index)] ^= 1;
-  {
-    std::ofstream out{path, std::ios::binary | std::ios::trunc};
-    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  }
+  const LogRecords original = read_records(path);
+  ASSERT_GT(original.headers.size(), 4u);
+  const std::size_t target = original.headers.size() / 2;
+  const std::vector<char> bytes = read_file(path);
+  log::FileHeader fh{};
+  ASSERT_GE(bytes.size(), sizeof(fh));
+  std::memcpy(&fh, bytes.data(), sizeof(fh));
+  const std::size_t prefix_bytes =
+      std::size_t{fh.header_bytes} +
+      std::size_t{fh.manifest_count} * sizeof(log::ManifestEntry) +
+      static_cast<std::size_t>(fh.schema_bytes);
+  ASSERT_LE(prefix_bytes, bytes.size());
+
+  std::ofstream out{path, std::ios::binary | std::ios::trunc};
+  out.write(bytes.data(), static_cast<std::streamsize>(prefix_bytes));
+  log::BlockEncoder encoder;
+  std::vector<std::byte> block;
+  const auto emit_range = [&](std::size_t first, std::size_t last,
+                              bool corrupt) {
+    if (first >= last) return;
+    std::vector<log::PackedRecordRef> refs;
+    refs.reserve(last - first);
+    for (std::size_t i = first; i < last; ++i) {
+      refs.push_back({original.headers[i],
+                      std::span<const std::byte>{original.payloads[i]}.first(
+                          original.headers[i].stored_bytes)});
+    }
+    ASSERT_TRUE(encoder.Encode(refs, block));
+    if (corrupt && block.size() > sizeof(log::BlockHeader)) {
+      block[sizeof(log::BlockHeader)] ^= std::byte{1};
+    }
+    out.write(reinterpret_cast<const char*>(block.data()),
+              static_cast<std::streamsize>(block.size()));
+  };
+  emit_range(0, target, false);
+  emit_range(target, target + 1, true);
+  emit_range(target + 1, original.headers.size(), false);
+  out.close();
 
   log::LogReader reader{path};
   try {

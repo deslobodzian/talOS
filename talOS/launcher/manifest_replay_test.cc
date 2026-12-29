@@ -89,20 +89,21 @@ std::string RecordSourceRun(const std::string& dir, std::string_view filename,
               Loop::Options{.start = origin}};
     const Source source{loop};
     loop.run_until(origin + std::chrono::milliseconds{kReadings});
+    if (cut_short) loop.recorder().flush();
     loop.finish();
   }
   if (cut_short) {
     event::log::LogReader reader{path};
     event::log::LogReader::Record record;
-    std::uint64_t exit_offset = 0;
+    std::uint64_t exit_block_offset = 0;
     while (reader.next(record)) {
       if (record.header.kind ==
           static_cast<std::uint16_t>(event::EventKind::EXIT)) {
-        exit_offset = record.offset;
+        exit_block_offset = event::log::BlockFileOffsetOf(record.offset);
       }
     }
-    EXPECT_NE(exit_offset, 0u) << path << " has no EXIT record";
-    std::filesystem::resize_file(path, exit_offset);
+    EXPECT_NE(exit_block_offset, 0u) << path << " has no EXIT record";
+    std::filesystem::resize_file(path, exit_block_offset);
   }
   return path;
 }

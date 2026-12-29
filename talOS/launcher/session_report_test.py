@@ -319,19 +319,30 @@ class SessionReportTest(unittest.TestCase):
             log = os.path.join(directory, "fixture.tlog")
             with open(log, "r+b") as file:
                 data = file.read()
-                # FileHeader (format.h): header_bytes at 12, manifest_count
-                # at 40, schema_bytes at 112; then 112-byte manifest entries
-                # and the schema block.
+                # FileHeader (format.h): version at 8, header_bytes at 12,
+                # manifest_count at 40, schema_bytes at 112; then 112-byte
+                # manifest entries and the schema block.
+                (version,) = struct.unpack_from("<I", data, 8)
                 (header,) = struct.unpack_from("<I", data, 12)
                 (count,) = struct.unpack_from("<I", data, 40)
                 (schemas,) = struct.unpack_from("<Q", data, 112)
                 offset = header + 112 * count + schemas
-                # Damage the second record's dispatch index; its checksum no
-                # longer matches, and intact records follow it.
-                (stored,) = struct.unpack_from("<I", data, offset + 60)
-                offset += 64 + stored
-                file.seek(offset + 8)
-                file.write(bytes([data[offset + 8] ^ 0xFF]))
+                if version >= 9:
+                    # Skip the first v9 block (32-byte BlockHeader with
+                    # compressed_bytes at +16) and corrupt the second block's
+                    # body so its CRC fails while intact blocks precede and
+                    # follow it.
+                    (compressed,) = struct.unpack_from("<I", data, offset + 16)
+                    offset += 32 + compressed
+                    corrupt_at = offset + 32
+                else:
+                    # Damage the second record's dispatch index; its checksum no
+                    # longer matches, and intact records follow it.
+                    (stored,) = struct.unpack_from("<I", data, offset + 60)
+                    offset += 64 + stored
+                    corrupt_at = offset + 8
+                file.seek(corrupt_at)
+                file.write(bytes([data[corrupt_at] ^ 0xFF]))
             result = self.run_in_process("--json", "--strict", directory)
             damaged = [issue for issue in json.loads(result.stdout)["session_issues"]
                        if issue.startswith("damaged log " + log)]

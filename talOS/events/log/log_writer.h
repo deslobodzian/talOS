@@ -218,6 +218,15 @@ struct LogWriterOptions {
   // writer; with an empty sink_ops.now, the sink reads it too. Null: the
   // steady clock and the semaphore's own timed wait.
   LogWriterClock* clock{nullptr};
+
+  // Write version-9 compressed blocks on the background writer thread (default
+  // true). Set false to write uncompressed version-8 raw records (primarily for
+  // legacy format compatibility tests).
+  bool compress{true};
+
+  // Target uncompressed record bytes per version-9 block. Smaller values bound
+  // reader peak memory and seek latency; larger values improve ratio slightly.
+  std::size_t block_target_bytes{kDefaultBlockTargetBytes};
 };
 
 // LogWriterOptions::window from a `--log-window-us` value (microseconds; 0

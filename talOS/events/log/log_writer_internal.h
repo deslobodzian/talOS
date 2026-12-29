@@ -19,6 +19,7 @@
 #include <semaphore.h>
 #endif
 
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/log_writer.h"
 
 namespace talos::event::log {
@@ -89,6 +90,7 @@ struct LogWriter::State {
   void submit_active() noexcept;
   bool acquire_chunk() noexcept;
   void write_chunk(Chunk& chunk) noexcept;
+  void write_compressed_records(std::span<const std::byte> packed) noexcept;
   void discard_buffered() noexcept;
   void sync(bool durable) noexcept;
   void drain() noexcept;
@@ -109,9 +111,20 @@ struct LogWriter::State {
   // Bytes per segment; zero when the log does not rotate.
   std::uint64_t segment_bytes{0};
   // Producer only, after start(): the segment records are accepted into, and
-  // its bytes so far, prefix included.
+  // its bytes so far, prefix included (uncompressed mode) or whether the
+  // current time-window segment has taken a record (compressed mode).
   std::uint64_t segment{0};
   std::uint64_t segment_used{0};
+  bool segment_has_record{false};
+  // Writer only: last producer time-window segment observed by write_chunk()
+  // in compressed mode, kept separate from sink.file_segment() because byte-cap
+  // rotations advance sink.file_segment() on the writer thread.
+  std::uint64_t writer_producer_segment{0};
+  // Writer only: reusable v9 block encoder and scratch buffers.
+  BlockEncoder encoder;
+  std::vector<PackedRecordRef> encode_records;
+  std::vector<std::byte> encode_block;
+  std::vector<std::byte> encode_fit_block;
   // Record time per segment (Options::window / segment_count, at least
   // Options::sync_interval); zero when segments end on bytes only.
   std::uint64_t segment_span_ns{0};

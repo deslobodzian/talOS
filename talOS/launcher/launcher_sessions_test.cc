@@ -125,8 +125,17 @@ void WriteDriverStationLog(const std::string& dir, const std::string& node,
     ctx.now = ctx.event_time;
     writer.dispatch(ctx, std::as_bytes(std::span{&packet, 1}));
   }
-  const std::vector<uint8_t> pad(64, 0xA5);
-  for (std::size_t bytes = 0; bytes < pad_bytes; bytes += 128) {
+  // Fill padding payloads with deterministic high-entropy bytes so v9 block
+  // compression does not collapse pad_bytes when retention tests size sessions.
+  std::vector<uint8_t> pad(64);
+  uint64_t rng = 0x9E3779B97F4A7C15ULL ^ (id * 0xBF58476D1CE4E5B9ULL);
+  for (std::size_t bytes = 0; bytes < pad_bytes; bytes += pad.size()) {
+    for (std::size_t off = 0; off < pad.size(); off += sizeof(uint64_t)) {
+      rng ^= rng << 13U;
+      rng ^= rng >> 7U;
+      rng ^= rng << 17U;
+      std::memcpy(pad.data() + off, &rng, sizeof(uint64_t));
+    }
     event::Context ctx{};
     ctx.kind = event::EventKind::TIMER;
     ctx.source_id = 2;

@@ -130,6 +130,7 @@ cc_shared_library(
     exports_filter = [
         "//talOS:__subpackages__",
         "@flatbuffers//:__subpackages__",
+        "@miniz//:__subpackages__",
         "@tomlplusplus//:__subpackages__",
     ],
     features = ["set_soname"],
@@ -154,6 +155,7 @@ cc_shared_library(
         "//talOS/rtms:process_liveness",
         "//talOS/schema:field_path",
         "//talOS/schema:schema_hash",
+        "@miniz",
         "@tomlplusplus//:toml++",
     ],
 )

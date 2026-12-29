@@ -62,7 +62,8 @@ class LogDumpTest : public testing::Test {
   // One record per time, each {7, 9} unless `values` gives them.
   void WriteLog(const std::string& process, const std::string& topic,
                 const std::vector<int>& times,
-                const std::vector<continuity_test::Count>& values = {}) {
+                const std::vector<continuity_test::Count>& values = {},
+                bool flush_each = false) {
     std::vector<std::vector<std::byte>> payloads;
     for (std::size_t i = 0; i < times.size(); ++i) {
       const continuity_test::Count value =
@@ -70,7 +71,8 @@ class LogDumpTest : public testing::Test {
       const auto bytes = std::as_bytes(std::span{&value, 1});
       payloads.emplace_back(bytes.begin(), bytes.end());
     }
-    WriteRecords<continuity_test::Count>(process, topic, times, payloads);
+    WriteRecords<continuity_test::Count>(process, topic, times, payloads,
+                                         flush_each);
   }
 
   // One timer record of message M per time, its payload as given (of any
@@ -78,7 +80,8 @@ class LogDumpTest : public testing::Test {
   template <class M>
   void WriteRecords(const std::string& process, const std::string& topic,
                     const std::vector<int>& times,
-                    const std::vector<std::vector<std::byte>>& payloads) {
+                    const std::vector<std::vector<std::byte>>& payloads,
+                    bool flush_each = false) {
     using D = talos::Descriptor<M>;
     talos::event::Registration source;
     source.id = 1;
@@ -104,6 +107,7 @@ class LogDumpTest : public testing::Test {
       ctx.publish_time = ctx.event_time - std::chrono::milliseconds{3};
       ctx.sequence = i + 1;
       writer.dispatch(ctx, payloads.at(i));
+      if (flush_each) writer.flush();
     }
     writer.flush();
     ASSERT_FALSE(writer.failed()) << writer.error();
@@ -891,7 +895,7 @@ constexpr unsigned char kMinimalBridgeStatusBfbs[] = {
 // intact record before the tail and warns on stderr naming the log and the
 // tail byte count.
 TEST_F(LogDumpTest, DamagedTailWarnsNamingLogAndTailBytes) {
-  WriteLog("gamma", "/gamma/state", {5, 15, 25});
+  WriteLog("gamma", "/gamma/state", {5, 15, 25}, {}, /*flush_each=*/true);
   const std::string gamma = directory_ + "/gamma.tlog";
   std::vector<std::uint64_t> offsets;
   {
@@ -900,8 +904,10 @@ TEST_F(LogDumpTest, DamagedTailWarnsNamingLogAndTailBytes) {
     while (reader.next(record)) offsets.push_back(record.offset);
   }
   ASSERT_EQ(offsets.size(), 3u);
+  const std::uint64_t block2_offset =
+      talos::event::log::BlockFileOffsetOf(offsets[2]);
   constexpr std::uint64_t kTailBytes = 20;
-  std::filesystem::resize_file(gamma, offsets[2] + kTailBytes);
+  std::filesystem::resize_file(gamma, block2_offset + kTailBytes);
 
   const RunResult res = RunSplit({"--format", "jsonl"});
   EXPECT_EQ(std::count(res.out.begin(), res.out.end(), '\n'), 6) << res.out;
@@ -917,7 +923,7 @@ TEST_F(LogDumpTest, DamagedTailWarnsNamingLogAndTailBytes) {
   const std::string expected_warning =
       "warning: damaged log " + gamma + ": no intact record in the last " +
       std::to_string(kTailBytes) + " bytes (from byte " +
-      std::to_string(offsets[2]) + ")";
+      std::to_string(block2_offset) + ")";
   const auto err_lines = SplitLines(res.err);
   EXPECT_EQ(std::count(err_lines.begin(), err_lines.end(), expected_warning), 1)
       << res.err;
@@ -928,7 +934,7 @@ TEST_F(LogDumpTest, DamagedTailWarnsNamingLogAndTailBytes) {
 // skips a sibling whose header was cut short, exiting 0 with warnings on
 // stderr.
 TEST_F(LogDumpTest, MidLogCorruptionAndCutHeaderSiblingExportIntactRecords) {
-  WriteLog("gamma", "/gamma/state", {5, 15, 25, 35});
+  WriteLog("gamma", "/gamma/state", {5, 15, 25, 35}, {}, /*flush_each=*/true);
   const std::string gamma = directory_ + "/gamma.tlog";
   std::vector<std::uint64_t> offsets;
   {
@@ -937,13 +943,17 @@ TEST_F(LogDumpTest, MidLogCorruptionAndCutHeaderSiblingExportIntactRecords) {
     while (reader.next(record)) offsets.push_back(record.offset);
   }
   ASSERT_EQ(offsets.size(), 4u);
+  const std::uint64_t block1_offset =
+      talos::event::log::BlockFileOffsetOf(offsets[1]);
   {
     std::fstream file{gamma, std::ios::binary | std::ios::in | std::ios::out};
     ASSERT_TRUE(file);
-    file.seekg(static_cast<std::streamoff>(offsets[1] + 8));
+    file.seekg(static_cast<std::streamoff>(
+        block1_offset + sizeof(talos::event::log::BlockHeader)));
     char byte = 0;
     ASSERT_TRUE(file.get(byte));
-    file.seekp(static_cast<std::streamoff>(offsets[1] + 8));
+    file.seekp(static_cast<std::streamoff>(
+        block1_offset + sizeof(talos::event::log::BlockHeader)));
     file.put(static_cast<char>(byte ^ 0xFF));
   }
   // A sibling log truncated mid-FileHeader holds no records and is skipped.
@@ -980,7 +990,7 @@ TEST_F(LogDumpTest, MidLogCorruptionAndCutHeaderSiblingExportIntactRecords) {
   const auto err_lines = SplitLines(res.err);
   const auto damaged_prefix =
       "warning: damaged log " + gamma + ": 1 damaged span(s) skipped (";
-  const auto first_at = "first at byte " + std::to_string(offsets[1]) + ")";
+  const auto first_at = "first at byte " + std::to_string(block1_offset) + ")";
   EXPECT_EQ(std::count_if(err_lines.begin(), err_lines.end(),
                           [&](const std::string& l) {
                             return l.starts_with(damaged_prefix) &&

@@ -56,6 +56,7 @@ using log_test::ReadBack;
 using log_test::RecordsOffset;
 using log_test::StoredSize;
 using log_test::WriteFixture;
+using log_test::WriteUncompressedFixture;
 using ::talos::testing::ThrowsContaining;
 
 using LogWriterTest = LogTest;
@@ -125,7 +126,7 @@ TEST_F(LogRoundTrip, AllFieldsAndManifestMatch) {
   ExpectAllRecordsMatch(reader, expected);
   EXPECT_EQ(reader.record_count(), expected.size());
   EXPECT_FALSE(reader.truncated());
-  EXPECT_EQ(reader.format_version(), 8u);
+  EXPECT_EQ(reader.format_version(), FORMAT_VERSION);
   EXPECT_EQ(reader.session_id(), kFixtureSession);
 }
 
@@ -171,7 +172,10 @@ TEST_F(LogPadding, TrailingZerosAreNotStoredButReadBack) {
   const std::vector<std::vector<std::byte>> payloads{sparse, empty, dense};
 
   {
-    LogWriter writer{path, "padding", LogWriter::kDefaultBufferBytes};
+    LogWriter::Options options{LogWriter::kDefaultBufferBytes, 1,
+                               /*background=*/false};
+    options.compress = false;
+    LogWriter writer{path, "padding", options};
     writer.start(MakeManifest(), MonotonicTime::from_nanos(1));
     for (std::size_t i = 0; i < payloads.size(); ++i) {
       Context context{};
@@ -200,12 +204,44 @@ TEST_F(LogPadding, TrailingZerosAreNotStoredButReadBack) {
   }
   EXPECT_FALSE(reader.next(record));
   EXPECT_FALSE(reader.truncated());
+
+  // Compressed v9 also trims trailing zeros and restores full payload bytes.
+  const std::string compressed_path = Path("padding_v9");
+  {
+    LogWriter writer{compressed_path, "padding",
+                     LogWriter::kDefaultBufferBytes};
+    writer.start(MakeManifest(), MonotonicTime::from_nanos(1));
+    for (std::size_t i = 0; i < payloads.size(); ++i) {
+      Context context{};
+      context.kind = EventKind::MESSAGE;
+      context.source_id = 1;
+      context.dispatch_index = i + 1;
+      writer.dispatch(context, payloads[i]);
+    }
+    writer.flush();
+    ASSERT_FALSE(writer.failed()) << writer.error();
+  }
+  EXPECT_LT(FileSize(compressed_path), FileSize(path));
+  LogReader v9_reader{compressed_path};
+  for (std::size_t i = 0; i < payloads.size(); ++i) {
+    ASSERT_TRUE(v9_reader.next(record)) << "v9 record " << i;
+    EXPECT_EQ(record.header.payload_bytes, kBytes);
+    EXPECT_EQ(record.header.stored_bytes, stored[i]);
+    ASSERT_EQ(record.payload.size(), kBytes);
+    EXPECT_TRUE(std::ranges::equal(record.payload, payloads[i]))
+        << "v9 record " << i;
+  }
+  EXPECT_FALSE(v9_reader.next(record));
+  EXPECT_FALSE(v9_reader.truncated());
 }
 
 TEST_F(LogPadding, StoredBytesBeyondThePayloadIsNotARecord) {
   const std::string path = Path("overstored");
   {
-    LogWriter writer{path, "overstored", LogWriter::kDefaultBufferBytes};
+    LogWriter::Options options{LogWriter::kDefaultBufferBytes, 1,
+                               /*background=*/false};
+    options.compress = false;
+    LogWriter writer{path, "overstored", options};
     writer.start(MakeManifest(), MonotonicTime::from_nanos(1));
     DispatchSimple(writer, 1, 8, 1, /*source_id=*/1, EventKind::MESSAGE);
     writer.flush();
@@ -242,7 +278,7 @@ TEST_F(LogPadding, StoredBytesBeyondThePayloadIsNotARecord) {
 // REQ-CONTRACT-20: a damaged record is skipped and its bytes counted
 TEST_F(LogCorruption, DamagedRecordIsSkippedAndCounted) {
   const std::string path = Path("payload_corrupt");
-  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+  const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
   std::size_t target = expected.size() / 2;
   while (StoredSize(expected[target].payload) == 0) ++target;
   const std::size_t offset = FixtureRecordOffset(expected, target);
@@ -300,7 +336,10 @@ TEST_F(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
   std::vector<std::byte> carrier = MakePayload(128, 3);
   std::memcpy(carrier.data() + 16, &fake, sizeof(fake));
   {
-    LogWriter writer{path, "false_magic", LogWriter::kDefaultBufferBytes};
+    LogWriter::Options options{LogWriter::kDefaultBufferBytes, 1,
+                               /*background=*/false};
+    options.compress = false;
+    LogWriter writer{path, "false_magic", options};
     writer.start(MakeManifest(), MonotonicTime::from_nanos(1));
     for (std::uint64_t i = 1; i <= 3; ++i) {
       Context context{};
@@ -332,7 +371,7 @@ TEST_F(LogCorruption, FalseMagicInsideAPayloadIsNotARecord) {
 // REQ-CONTRACT-20
 TEST_F(LogTruncation, IncompleteTrailingRecordIsNotAnError) {
   const std::string path = Path("truncated");
-  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+  const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
   const std::size_t full_size = FileSize(path);
   const std::size_t last = FixtureRecordOffset(expected, expected.size() - 1);
   constexpr std::size_t kCut = 20;
@@ -367,23 +406,31 @@ TEST_F(LogFormatErrors, ReadsVersionsSevenAndEightAndRejectsOthers) {
   const std::string path = Path("versions");
   for (const std::uint32_t version : {7u, 8u}) {
     SCOPED_TRACE(version);
-    const std::vector<ExpectedRecord> expected = WriteFixture(path);
+    const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
     SetVersion(path, version);
     LogReader reader{path};
     EXPECT_EQ(reader.format_version(), version);
     ExpectAllRecordsMatch(reader, expected);
     EXPECT_TRUE(reader.damage().clean());
   }
-  for (const std::uint32_t version : {4u, 6u, 9u}) {
+  {
+    SCOPED_TRACE(9u);
+    const std::vector<ExpectedRecord> expected = WriteFixture(path);
+    LogReader reader{path};
+    EXPECT_EQ(reader.format_version(), 9u);
+    ExpectAllRecordsMatch(reader, expected);
+    EXPECT_TRUE(reader.damage().clean());
+  }
+  for (const std::uint32_t version : {4u, 6u, 10u}) {
     SCOPED_TRACE(version);
-    WriteFixture(path);
+    WriteUncompressedFixture(path);
     SetVersion(path, version);
     if (version == 4) {
       ASSERT_EQ(0, ::truncate(path.c_str(), 112));
     }
     EXPECT_TRUE(ThrowsContaining<std::runtime_error>(
         [&] { LogReader reader{path}; },
-        {"version " + std::to_string(version), "7 to 8"}));
+        {"version " + std::to_string(version), "7 to 9"}));
   }
 }
 
@@ -658,8 +705,8 @@ TEST_F(WindowedLogReaderLimits, StartWallNsMatchesLogReader) {
 TEST_F(LogCorruption, ScanSkipsAnIntactRecordFromAnotherLog) {
   const std::string path = Path("foreign_record");
   const std::string other = Path("foreign_record_source");
-  const std::vector<ExpectedRecord> expected = WriteFixture(path);
-  WriteFixture(other);
+  const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
+  WriteUncompressedFixture(other);
 
   const std::size_t target = expected.size() / 2;
   ASSERT_GT(expected[target].dispatch_index, 1u);
@@ -689,6 +736,7 @@ TEST_F(LogCorruption, ScanSkipsAnotherLogsRecordInADispatchZeroLog) {
                         std::int64_t first_ns) {
     LogWriter::Options options;
     options.background = false;
+    options.compress = false;
     LogWriter writer{file, "hardware_node", options};
     writer.start({}, MonotonicTime::from_nanos(first_ns));
     for (std::uint64_t k = 0; k < 6; ++k) {
@@ -785,7 +833,7 @@ TEST_F(LogCorruption, RecordClaimingGigabytesIsDamage) {
 // REQ-OPS-41
 TEST_F(LogCorruption, RecordLargerThanItsSourceIsDamage) {
   const std::string path = Path("oversized_for_source");
-  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+  const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
   const std::size_t bad_offset = FileSize(path);
   RecordHeader header{};
   header.kind = static_cast<std::uint16_t>(EventKind::SEND);
@@ -814,7 +862,7 @@ TEST_F(LogCorruption, RecordLargerThanItsSourceIsDamage) {
 
 TEST_F(LogSummaryTest, MatchesTheReaderAndRejectsTheSameCorruption) {
   const std::string path = Path("summary");
-  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+  const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
   LogSummary summary = SummarizeLog(path);
   EXPECT_EQ(summary.record_count, expected.size());
   EXPECT_FALSE(summary.truncated);
@@ -830,11 +878,11 @@ TEST_F(LogSummaryTest, MatchesTheReaderAndRejectsTheSameCorruption) {
   EXPECT_TRUE(summary.truncated);
   EXPECT_TRUE(reader.truncated());
 
-  WriteFixture(path);
+  WriteUncompressedFixture(path);
   FlipByte(path, sizeof(FileHeader) + 10);
   EXPECT_THROW(SummarizeLog(path), std::runtime_error);
 
-  WriteFixture(path);
+  WriteUncompressedFixture(path);
   FlipByte(path, FixtureRecordOffset(expected, expected.size() / 2) + 8);
   {
     const std::vector<char> zeros(1000);
@@ -853,14 +901,14 @@ TEST_F(LogSummaryTest, MatchesTheReaderAndRejectsTheSameCorruption) {
   EXPECT_EQ(summary.damage.skipped_bytes, damaged.damage().skipped_bytes);
   EXPECT_EQ(summary.damage.tail_bytes, 1000u);
 
-  WriteFixture(path);
+  WriteUncompressedFixture(path);
   FlipByte(path, 0);
   EXPECT_THROW(SummarizeLog(path), std::runtime_error);
 }
 
 TEST_F(LogSummaryTest, VisitorSeesWhatTheReaderReturns) {
   const std::string path = Path("visit");
-  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+  const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
   FlipByte(path, FixtureRecordOffset(expected, expected.size() / 2) + 8);
 
   std::vector<std::pair<RecordHeader, std::vector<std::byte>>> visited;
@@ -978,62 +1026,75 @@ Walk WalkLog(const std::string& path, std::uint64_t start_offset) {
 // REQ-OPS-41: resuming at any returned record offset reproduces the exact
 // records, payloads, and damage from that point on across rotated segments.
 TEST_F(LogResume, EveryReturnedOffsetResumesWhereAFullReadWas) {
-  const std::string path = Path("resume");
-  const std::uint64_t cap =
-      kLogSegments * (RecordsOffset() + 10 * (sizeof(RecordHeader) + 16));
-  {
-    LogWriter writer{path, "resume",
-                     LogWriter::Options{256, 64, /*background=*/false, cap}};
-    writer.start(MakeManifest(), {});
-    for (std::uint64_t i = 1; i <= 50; ++i) {
-      Context context{};
-      context.kind = EventKind::MESSAGE;
-      context.source_id = 1;
-      context.dispatch_index = i;
-      context.event_time =
-          MonotonicTime::from_nanos(static_cast<std::int64_t>(i));
-      writer.dispatch(context, MakePayload(16, static_cast<int>(i)));
-    }
-    writer.flush();
-    ASSERT_FALSE(writer.failed()) << writer.error();
-  }
-  const std::vector<std::string> files = LogSegmentFiles(path);
-  ASSERT_GE(files.size(), 4u);
-
-  const std::string& damaged_file = files[files.size() / 2];
-  const Walk before_damage = WalkLog(damaged_file, 0);
-  ASSERT_GE(before_damage.records.size(), 3u);
-  const std::uint64_t damaged_offset =
-      before_damage.records[before_damage.records.size() / 2].offset;
-  FlipByte(damaged_file, damaged_offset + sizeof(RecordHeader));
-
-  for (const std::string& file : files) {
-    SCOPED_TRACE(file);
-    const Walk full = WalkLog(file, 0);
-    ASSERT_FALSE(full.records.empty());
-    ASSERT_EQ(full.summary.damage.spans, file == damaged_file ? 1u : 0u);
-    for (std::size_t i = 0; i < full.records.size(); ++i) {
-      const std::uint64_t offset = full.records[i].offset;
-      SCOPED_TRACE("resumed at record " + std::to_string(i) + ", byte " +
-                   std::to_string(offset));
-      const Walk resumed = WalkLog(file, offset);
-      EXPECT_EQ(resumed.manifest_entries, MakeManifest().size());
-      ASSERT_EQ(resumed.records.size(), full.records.size() - i);
-      for (std::size_t k = 0; k < resumed.records.size(); ++k) {
-        const Walk::Visited& expected = full.records[i + k];
-        const Walk::Visited& actual = resumed.records[k];
-        EXPECT_EQ(actual.offset, expected.offset) << "record " << i + k;
-        EXPECT_EQ(
-            std::memcmp(&actual.header, &expected.header, sizeof(RecordHeader)),
-            0)
-            << "record " << i + k;
-        EXPECT_EQ(actual.payload, expected.payload) << "record " << i + k;
+  for (const bool compress : {false, true}) {
+    SCOPED_TRACE(compress ? "v9_compressed" : "v8_uncompressed");
+    const std::string path = Path(compress ? "resume_v9" : "resume_v8");
+    const std::uint64_t cap =
+        kLogSegments * (RecordsOffset() + 10 * (sizeof(RecordHeader) + 16));
+    {
+      LogWriter::Options options{256, 64, /*background=*/false, cap};
+      options.compress = compress;
+      if (compress) options.block_target_bytes = 256;
+      LogWriter writer{path, "resume", options};
+      writer.start(MakeManifest(), {});
+      const std::uint64_t count = compress ? 400u : 50u;
+      for (std::uint64_t i = 1; i <= count; ++i) {
+        Context context{};
+        context.kind = EventKind::MESSAGE;
+        context.source_id = 1;
+        context.dispatch_index = i;
+        context.event_time =
+            MonotonicTime::from_nanos(static_cast<std::int64_t>(i));
+        context.now = context.event_time;
+        writer.dispatch(context, MakePayload(16, static_cast<int>(i)));
       }
-      const bool skips_damage = file == damaged_file && offset < damaged_offset;
-      EXPECT_EQ(resumed.summary.damage.spans, skips_damage ? 1u : 0u);
-      EXPECT_EQ(resumed.summary.damage.skipped_bytes,
-                skips_damage ? full.summary.damage.skipped_bytes : 0u);
-      EXPECT_EQ(resumed.summary.record_count, resumed.records.size());
+      writer.flush();
+      ASSERT_FALSE(writer.failed()) << writer.error();
+    }
+    const std::vector<std::string> files = LogSegmentFiles(path);
+    ASSERT_GE(files.size(), 4u);
+
+    const std::string& damaged_file = files[files.size() / 2];
+    const Walk before_damage = WalkLog(damaged_file, 0);
+    ASSERT_GE(before_damage.records.size(), 3u);
+    const std::uint64_t damaged_offset =
+        before_damage.records[before_damage.records.size() / 2].offset;
+    if (compress) {
+      FlipByte(damaged_file,
+               BlockFileOffsetOf(damaged_offset) + sizeof(BlockHeader));
+    } else {
+      FlipByte(damaged_file, damaged_offset + sizeof(RecordHeader));
+    }
+
+    for (const std::string& file : files) {
+      SCOPED_TRACE(file);
+      const Walk full = WalkLog(file, 0);
+      ASSERT_FALSE(full.records.empty());
+      ASSERT_EQ(full.summary.damage.spans, file == damaged_file ? 1u : 0u);
+      for (std::size_t i = 0; i < full.records.size(); ++i) {
+        const std::uint64_t offset = full.records[i].offset;
+        SCOPED_TRACE("resumed at record " + std::to_string(i) + ", offset " +
+                     std::to_string(offset));
+        const Walk resumed = WalkLog(file, offset);
+        EXPECT_EQ(resumed.manifest_entries, MakeManifest().size());
+        ASSERT_EQ(resumed.records.size(), full.records.size() - i);
+        for (std::size_t k = 0; k < resumed.records.size(); ++k) {
+          const Walk::Visited& expected = full.records[i + k];
+          const Walk::Visited& actual = resumed.records[k];
+          EXPECT_EQ(actual.offset, expected.offset) << "record " << i + k;
+          EXPECT_EQ(std::memcmp(&actual.header, &expected.header,
+                                sizeof(RecordHeader)),
+                    0)
+              << "record " << i + k;
+          EXPECT_EQ(actual.payload, expected.payload) << "record " << i + k;
+        }
+        const bool skips_damage =
+            file == damaged_file && offset < damaged_offset;
+        EXPECT_EQ(resumed.summary.damage.spans, skips_damage ? 1u : 0u);
+        EXPECT_EQ(resumed.summary.damage.skipped_bytes,
+                  skips_damage ? full.summary.damage.skipped_bytes : 0u);
+        EXPECT_EQ(resumed.summary.record_count, resumed.records.size());
+      }
     }
   }
 }
@@ -1052,7 +1113,10 @@ TEST_F(LogResume, OffsetThatIsNotARecordIsRefused) {
       manifest[0].schema.name.size() + manifest[0].schema.bfbs.size() +
       manifest[1].schema.name.size();
   {
-    LogWriter writer{path, "resume_refused", LogWriter::kDefaultBufferBytes};
+    LogWriter::Options options{LogWriter::kDefaultBufferBytes, 1,
+                               /*background=*/false};
+    options.compress = false;
+    LogWriter writer{path, "resume_refused", options};
     writer.start(manifest, {});
     for (std::uint64_t i = 1; i <= 3; ++i) {
       DispatchSimple(writer, i, 16, static_cast<int>(i), /*source_id=*/1,
@@ -1088,6 +1152,45 @@ TEST_F(LogResume, OffsetThatIsNotARecordIsRefused) {
   LogReader::Record record;
   ASSERT_TRUE(reader.next(record));
   EXPECT_EQ(record.header.dispatch_index, 2u);
+
+  // Compressed v9: refuse raw byte offsets, out-of-range in-block record
+  // indices, mid-block file offsets, damaged blocks, and EOF.
+  const std::string v9_path = Path("resume_refused_v9");
+  {
+    LogWriter writer{v9_path, "resume_refused_v9",
+                     LogWriter::kDefaultBufferBytes};
+    writer.start(manifest, {});
+    for (std::uint64_t i = 1; i <= 3; ++i) {
+      DispatchSimple(writer, i, 16, static_cast<int>(i), /*source_id=*/1,
+                     EventKind::MESSAGE);
+    }
+    writer.flush();
+    ASSERT_FALSE(writer.failed()) << writer.error();
+  }
+  std::vector<std::uint64_t> v9_offsets;
+  for (const auto& visited : WalkLog(v9_path, 0).records) {
+    v9_offsets.push_back(visited.offset);
+  }
+  ASSERT_EQ(v9_offsets.size(), 3u);
+  const std::uint64_t block0 = BlockFileOffsetOf(v9_offsets[0]);
+  const std::uint64_t v9_bad[] = {
+      0,
+      embedded_offset,
+      EncodeBlockRecordOffset(embedded_offset, 0),
+      EncodeBlockRecordOffset(block0 + 1, 0),
+      EncodeBlockRecordOffset(block0, 3),
+      EncodeBlockRecordOffset(FileSize(v9_path), 0),
+  };
+  for (const std::uint64_t bad : v9_bad) {
+    SCOPED_TRACE(bad);
+    WindowedLogReader v9_reader{v9_path};
+    EXPECT_TRUE(ThrowsContaining<std::invalid_argument>(
+        [&] { v9_reader.seek(bad); }, {v9_path}));
+  }
+  WindowedLogReader v9_reader{v9_path};
+  v9_reader.seek(v9_offsets[1]);
+  ASSERT_TRUE(v9_reader.next(record));
+  EXPECT_EQ(record.header.dispatch_index, 2u);
 }
 
 long PeakRssKiB() {
@@ -1103,17 +1206,26 @@ long PeakRssKiB() {
 TEST_F(LogSummaryTest, PeakMemoryDoesNotScaleWithTheLog) {
   const std::string path = Path("summary_large");
   constexpr std::size_t kRecords = std::size_t{64} * 1024;
-  constexpr std::size_t kPayload = 1000;
+  constexpr std::size_t kPayload = 1040;
   {
     Manifest manifest = MakeManifest();
     manifest[1].message_bytes = kPayload;
     LogWriter writer{path, "large",
                      LogWriter::Options{1u << 20, 1, /*background=*/false}};
     writer.start(manifest, {});
-    const std::vector<std::byte> payload = MakePayload(kPayload, 1);
+    // High-entropy payloads keep the compressed v9 file > 64 MiB on disk so
+    // the RSS check exercises streaming across ~1,000 blocks.
+    std::vector<std::byte> payload(kPayload);
+    std::uint64_t rng = 0xD1B54A32D192ED03ULL;
     Context context{};
     context.source_id = 1;
     for (std::size_t i = 0; i < kRecords; ++i) {
+      for (std::size_t off = 0; off < kPayload; off += sizeof(rng)) {
+        rng ^= rng << 13U;
+        rng ^= rng >> 7U;
+        rng ^= rng << 17U;
+        std::memcpy(payload.data() + off, &rng, sizeof(rng));
+      }
       context.dispatch_index = i;
       writer.dispatch(context, payload);
     }

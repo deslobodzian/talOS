@@ -45,18 +45,24 @@ cc_test(
 cc_library(
     name = "events_log",
     srcs = [
+        "log/block_codec.cc",
         "log/log_file_sink.cc",
+        "log/log_files.cc",
         "log/log_reader.cc",
         "log/log_writer.cc",
         "log/log_writer_internal.h",
         "log/log_writer_thread.cc",
     ],
     hdrs = [
+        "log/block_codec.h",
         "log/format.h",
         "log/gap_tracker.h",
         "log/log_file_sink.h",
         "log/log_reader.h",
         "log/log_writer.h",
+    ],
+    implementation_deps = [
+        "@miniz",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -104,6 +110,20 @@ cc_library(
         ":log_test_support",
         "//talOS/process:test_support",
         "@googletest//:gtest",
+    ],
+)
+
+cc_test(
+    name = "block_codec_test",
+    size = "small",
+    srcs = ["log/block_codec_test.cc"],
+    deps = [
+        ":events_core",
+        ":events_log",
+        ":log_fixture_test_support",
+        ":log_test_support",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
     ],
 )
 

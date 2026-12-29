@@ -713,7 +713,7 @@ TEST_F(ReviewCapsTest,
 TEST_F(ReviewCapsTest, MultiMiBLogStreamsWithoutReadingFileWhole) {
   const ScopedSession sess("multi_mib");
   constexpr std::size_t kPayloadBytes = 1024;
-  constexpr std::uint64_t kRecords = 24'000;  // ~25.7 MiB on disk
+  constexpr std::uint64_t kRecords = 25'000;  // >24 MiB on disk even compressed
   const std::string log_path = sess.file("wide.tlog");
   {
     LogFixtureBuilder log(
@@ -723,10 +723,19 @@ TEST_F(ReviewCapsTest, MultiMiBLogStreamsWithoutReadingFileWhole) {
                         WideStructSchema("review_test.Wide")})},
         kStartNs, 1u << 20, 4);
     std::array<std::byte, kPayloadBytes> payload;
-    payload.fill(std::byte{0x5A});
+    std::uint64_t rng = 0x9E3779B97F4A7C15ULL;
     for (std::uint64_t i = 0; i < kRecords; ++i) {
       const double pos = static_cast<double>(i) * 0.25;
       std::memcpy(payload.data(), &pos, sizeof pos);
+      // Fill padding with deterministic high-entropy bytes so even the
+      // compressed v9 log exceeds 24 MiB on disk to test streaming RSS bounds.
+      for (std::size_t off = sizeof(pos); off < kPayloadBytes;
+           off += sizeof(rng)) {
+        rng ^= rng << 13U;
+        rng ^= rng >> 7U;
+        rng ^= rng << 17U;
+        std::memcpy(payload.data() + off, &rng, sizeof(rng));
+      }
       log.SendBytes(2, kStartNs + static_cast<std::int64_t>(i) * kMs, payload);
     }
     log.Finish();
@@ -748,8 +757,8 @@ TEST_F(ReviewCapsTest, MultiMiBLogStreamsWithoutReadingFileWhole) {
   ASSERT_FALSE(snap.empty());
   const std::uint64_t rss_after = CurrentResidentBytes();
 
-  ASSERT_EQ(session->log_seconds(), 24u);
-  EXPECT_EQ(session->files()[0].checkpoints.capacity(), 24u);
+  ASSERT_EQ(session->log_seconds(), 25u);
+  EXPECT_EQ(session->files()[0].checkpoints.capacity(), 25u);
   EXPECT_EQ(session->index_bytes(), session->log_seconds() * 24u);
   EXPECT_LT(session->index_bytes(), file_bytes / 1000u);
   if (rss_before > 0 && rss_after > rss_before) {

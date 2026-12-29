@@ -21,6 +21,7 @@
 #include "talOS/events/handles.h"
 #include "talOS/events/input_replay.h"
 #include "talOS/events/input_replay_test_support.h"
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/format.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
@@ -35,6 +36,7 @@ namespace {
 using namespace std::chrono_literals;
 using input_replay_test::CreateEmptyFile;
 using input_replay_test::DamageRecord;
+using input_replay_test::DamageRecordsByIndex;
 using input_replay_test::ExpectWatcherRefused;
 using input_replay_test::FinishLog;
 using input_replay_test::kDrain;
@@ -66,6 +68,7 @@ using input_replay_test::Sent;
 using input_replay_test::SessionDirs;
 using input_replay_test::Ticker;
 using input_replay_test::TicksBefore;
+using input_replay_test::TruncateToRecords;
 using input_replay_test::WatcherRun;
 using input_replay_test::WriterLog;
 using input_replay_test::WriteSensorReceipt;
@@ -244,32 +247,35 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     SCOPED_TRACE("a reader's receipts");
     SessionDirs s;
     const std::vector<std::uint64_t> offsets = ReaderLog(s.dir);
-    DamageRecord(s.dir + "/reader.tlog", offsets[2]);
+    const std::uint64_t damaged =
+        DamageRecord(s.dir + "/reader.tlog", offsets[2]);
     const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
     ASSERT_TRUE(run.report.stopped_at_gap.has_value());
     EXPECT_EQ(run.report.stopped_at_gap->log, s.dir + "/reader.tlog");
     EXPECT_EQ(run.report.stopped_at_gap->at, kOrigin + 2ms);
-    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, offsets[2]);
+    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, damaged);
     EXPECT_EQ(run.readings, 1);
   }
   {
     SCOPED_TRACE("a reader's receipts, its first one lost");
     SessionDirs s;
     const std::vector<std::uint64_t> offsets = ReaderLog(s.dir);
-    DamageRecord(s.dir + "/reader.tlog", offsets[0]);
+    const std::uint64_t damaged =
+        DamageRecord(s.dir + "/reader.tlog", offsets[0]);
     ExpectWatcherRefused(
         RecordedSession{s.dir}, s.out,
-        {s.dir + "/reader.tlog", "byte " + std::to_string(offsets[0])});
+        {s.dir + "/reader.tlog", "byte " + std::to_string(damaged)});
   }
   {
     SCOPED_TRACE("a writer's sends");
     SessionDirs s;
     const std::vector<std::uint64_t> offsets = WriterLog(s.dir);
-    DamageRecord(s.dir + "/writer.tlog", offsets[5]);
+    const std::uint64_t damaged =
+        DamageRecord(s.dir + "/writer.tlog", offsets[5]);
     const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
     ASSERT_TRUE(run.report.stopped_at_gap.has_value());
     EXPECT_EQ(run.report.stopped_at_gap->at, kOrigin + 3ms);
-    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, offsets[5]);
+    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, damaged);
     EXPECT_EQ(run.readings, 2);
   }
   {
@@ -278,21 +284,21 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     WriterLog(s.dir);
     const std::string path = s.dir + "/writer.tlog";
     RotateAt(path, {kOrigin + 3ms});
-    const std::vector<std::uint64_t> offsets = RecordOffsets(path);
-    DamageRecord(path, offsets[0]);
-    DamageRecord(path, offsets[1]);
+    const std::vector<std::uint64_t> damaged =
+        DamageRecordsByIndex(path, {0, 1});
     const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
     ASSERT_TRUE(run.report.stopped_at_gap.has_value());
     EXPECT_EQ(run.report.stopped_at_gap->log, path);
     EXPECT_EQ(run.report.stopped_at_gap->at, kOrigin + 2ms);
-    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, offsets[0]);
+    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, damaged[0]);
     EXPECT_EQ(run.readings, 1);
   }
   {
     SCOPED_TRACE("its own receipts");
     SessionDirs s;
     const std::vector<std::uint64_t> offsets = ReaderLog(s.dir);
-    DamageRecord(s.dir + "/reader.tlog", offsets[2]);
+    const std::uint64_t damaged =
+        DamageRecord(s.dir + "/reader.tlog", offsets[2]);
     const RecordedSession session{s.dir, "reader"};
     SimulationEnvironment environment;
     Loop loop{
@@ -303,7 +309,7 @@ TEST(InputReplay, StopsAtOrRefusesDamageByWhenItsLostRecordsWereFed) {
     SensorWatcher watcher{loop};
     EXPECT_TRUE(ThrowsContaining<ReplayError>(
         [&] { ReplayInputs(loop, environment, session); },
-        {s.dir + "/reader.tlog", "byte " + std::to_string(offsets[2])}));
+        {s.dir + "/reader.tlog", "byte " + std::to_string(damaged)}));
     EXPECT_EQ(watcher.readings, 0);
   }
 }
@@ -335,8 +341,8 @@ TEST(InputReplay, AReadersDamageDoesNotStopATopicTheOtherLogsHoldInFull) {
     SCOPED_TRACE("the writer lost the same send");
     SessionDirs s;
     DamageRecord(s.dir + "/writer.tlog", WriterLog(s.dir)[5]);
-    const std::uint64_t damaged = ReaderLog(s.dir)[2];
-    DamageRecord(s.dir + "/reader.tlog", damaged);
+    const std::uint64_t damaged =
+        DamageRecord(s.dir + "/reader.tlog", ReaderLog(s.dir)[2]);
     const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
     ASSERT_TRUE(run.report.stopped_at_gap.has_value());
     EXPECT_EQ(run.report.stopped_at_gap->log, s.dir + "/reader.tlog");
@@ -347,9 +353,10 @@ TEST(InputReplay, AReadersDamageDoesNotStopATopicTheOtherLogsHoldInFull) {
   {
     SCOPED_TRACE("the writer's log ends before the stretch");
     SessionDirs s;
-    std::filesystem::resize_file(s.dir + "/writer.tlog", WriterLog(s.dir)[5]);
-    const std::uint64_t damaged = ReaderLog(s.dir)[2];
-    DamageRecord(s.dir + "/reader.tlog", damaged);
+    WriterLog(s.dir);
+    TruncateToRecords(s.dir + "/writer.tlog", 5);
+    const std::uint64_t damaged =
+        DamageRecord(s.dir + "/reader.tlog", ReaderLog(s.dir)[2]);
     const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
     ASSERT_TRUE(run.report.stopped_at_gap.has_value());
     EXPECT_EQ(run.report.stopped_at_gap->log, s.dir + "/reader.tlog");
@@ -360,10 +367,10 @@ TEST(InputReplay, AReadersDamageDoesNotStopATopicTheOtherLogsHoldInFull) {
   {
     SCOPED_TRACE("no receipt follows the reader's stretch, incomplete writer");
     SessionDirs s;
-    std::filesystem::resize_file(s.dir + "/writer.tlog",
-                                 WriterLog(s.dir).back());
-    const std::uint64_t damaged = ReaderLog(s.dir)[3];
-    DamageRecord(s.dir + "/reader.tlog", damaged);
+    const std::size_t wcount = WriterLog(s.dir).size();
+    TruncateToRecords(s.dir + "/writer.tlog", wcount - 1);
+    const std::uint64_t damaged =
+        DamageRecord(s.dir + "/reader.tlog", ReaderLog(s.dir)[3]);
     const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
     ASSERT_TRUE(run.report.stopped_at_gap.has_value());
     EXPECT_EQ(run.report.stopped_at_gap->log, s.dir + "/reader.tlog");
@@ -383,15 +390,16 @@ TEST(InputReplay, AReadersDamageDoesNotStopATopicTheOtherLogsHoldInFull) {
   {
     SCOPED_TRACE("a held stretch, then one not held");
     SessionDirs s;
-    std::filesystem::resize_file(s.dir + "/writer.tlog", WriterLog(s.dir)[5]);
-    const std::vector<std::uint64_t> offsets = ReaderLog(s.dir);
-    DamageRecord(s.dir + "/reader.tlog", offsets[0]);
-    DamageRecord(s.dir + "/reader.tlog", offsets[2]);
+    WriterLog(s.dir);
+    TruncateToRecords(s.dir + "/writer.tlog", 5);
+    ReaderLog(s.dir);
+    const std::vector<std::uint64_t> damaged =
+        DamageRecordsByIndex(s.dir + "/reader.tlog", {0, 2});
     const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
     ASSERT_TRUE(run.report.stopped_at_gap.has_value());
     EXPECT_EQ(run.report.stopped_at_gap->log, s.dir + "/reader.tlog");
     EXPECT_EQ(run.report.stopped_at_gap->at, kOrigin + 2ms);
-    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, offsets[2]);
+    EXPECT_EQ(run.report.stopped_at_gap->damage_offset, damaged[1]);
     EXPECT_EQ(run.readings, 1);
   }
 }
@@ -495,8 +503,8 @@ TEST(InputReplay, WritersDamageCoveredByReadersReplaysInFull) {
         }
         FinishLog(writer, 5, kOrigin + 5ms);
       }
-      const std::uint64_t third_send_offset = RecordOffsets(wpath)[5];
-      DamageRecord(wpath, third_send_offset);
+      const std::uint64_t third_send_offset =
+          DamageRecord(wpath, RecordOffsets(wpath)[5]);
       if (reader_has_all) ReaderLog(s.dir);
       const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
       if (reader_has_all) {
@@ -521,8 +529,8 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
                                      : "writer lacks seq 1");
       SessionDirs s;
       const std::vector<std::uint64_t> woff = WriterLog(s.dir);
-      std::filesystem::resize_file(s.dir + "/writer.tlog",
-                                   writer_holds_seq1 ? woff.back() : woff[2]);
+      TruncateToRecords(s.dir + "/writer.tlog",
+                        writer_holds_seq1 ? woff.size() - 1 : 2);
       const std::string rpath = s.dir + "/reader.tlog";
       {
         log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
@@ -553,7 +561,7 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
       const std::string seg0 = log::LogSegmentPath(rpath, 0);
       const std::vector<std::uint64_t> seg0_offsets = RecordOffsets(seg0);
       ASSERT_EQ(seg0_offsets.size(), 3u);
-      DamageRecord(seg0, seg0_offsets[1]);
+      const std::uint64_t seg0_damaged = DamageRecord(seg0, seg0_offsets[1]);
 
       const WatcherRun run = ReplayWatcher(RecordedSession{s.dir}, s.out);
       if (writer_holds_seq1) {
@@ -562,15 +570,14 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
       } else {
         ASSERT_TRUE(run.report.stopped_at_gap.has_value());
         EXPECT_EQ(run.report.stopped_at_gap->log, seg0);
-        EXPECT_EQ(run.report.stopped_at_gap->damage_offset, seg0_offsets[1]);
+        EXPECT_EQ(run.report.stopped_at_gap->damage_offset, seg0_damaged);
       }
     }
   }
   {
     SCOPED_TRACE("writer stretch at segment0 tail closed in active segment");
     SessionDirs s;
-    std::filesystem::resize_file(s.dir + "/reader.tlog",
-                                 ReaderLog(s.dir).back());
+    TruncateToRecords(s.dir + "/reader.tlog", ReaderLog(s.dir).size() - 1);
     const std::string wpath = s.dir + "/writer.tlog";
     {
       log::LogWriter writer{wpath, "writer", ReadBackLogOptions()};
@@ -608,8 +615,7 @@ TEST(InputReplay, DamagedStretchClosesAcrossContiguousSegmentBoundary) {
     SCOPED_TRACE(
         "missing middle segment refuses and does not close carried stretch");
     SessionDirs s;
-    std::filesystem::resize_file(s.dir + "/writer.tlog",
-                                 WriterLog(s.dir).back());
+    TruncateToRecords(s.dir + "/writer.tlog", WriterLog(s.dir).size() - 1);
     const std::string rpath = s.dir + "/reader.tlog";
     {
       log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
@@ -669,7 +675,7 @@ TEST(InputReplay, CompleteWriterRescuesCappedMarkedOrGappedReader) {
             "\"recorder_failed\": false}");
         break;
       case ReaderFault::kManifestLogGapNoExit:
-        std::filesystem::resize_file(rpath, RecordOffsets(rpath).back());
+        TruncateToRecords(rpath, RecordOffsets(rpath).size() - 1);
         WriteSingleNodeManifest(
             s.dir, rpath,
             "{\"name\": \"reader\", \"log_paths\": [\"/s/reader.tlog\"], "
@@ -678,7 +684,7 @@ TEST(InputReplay, CompleteWriterRescuesCappedMarkedOrGappedReader) {
             "\"recorder_failed_logs\": []}");
         break;
       case ReaderFault::kManifestRecorderFailedNoExit:
-        std::filesystem::resize_file(rpath, RecordOffsets(rpath).back());
+        TruncateToRecords(rpath, RecordOffsets(rpath).size() - 1);
         WriteSingleNodeManifest(
             s.dir, rpath,
             "{\"name\": \"reader\", \"log_paths\": [\"/s/reader.tlog\"], "
@@ -746,7 +752,7 @@ TEST(InputReplay, CompleteWriterRescuesCappedMarkedOrGappedReader) {
       const std::vector<std::uint64_t> woff = WriterLog(s.dir);
       ReaderLog(s.dir);
       if (defect == WriterDefect::kNoExit) {
-        std::filesystem::resize_file(wpath, woff.back());
+        TruncateToRecords(wpath, woff.size() - 1);
       } else if (defect == WriterDefect::kTruncated) {
         std::ofstream append{wpath, std::ios::binary | std::ios::app};
         const char garbage[16] = {1, 2, 3, 4};
@@ -823,7 +829,7 @@ TEST(InputReplay, MissingOrIncompleteRestartedWriterDoesNotRescueReader) {
 TEST(InputReplay, InconsistentLogGapTrueWithEmptyGapLogsFailsClosed) {
   SessionDirs s;
   const std::string wpath = s.dir + "/writer.tlog";
-  std::filesystem::resize_file(wpath, WriterLog(s.dir).back());
+  TruncateToRecords(wpath, WriterLog(s.dir).size() - 1);
   WriteSingleNodeManifest(
       s.dir, wpath,
       "{\"name\": \"writer\", \"log_paths\": [\"/s/writer.tlog\"], "
@@ -835,7 +841,7 @@ TEST(InputReplay, InconsistentLogGapTrueWithEmptyGapLogsFailsClosed) {
 // REQ-OPS-14
 TEST(InputReplay, WrongPayloadSizeRecordDoesNotCloseOpenStretch) {
   SessionDirs s;
-  std::filesystem::resize_file(s.dir + "/writer.tlog", WriterLog(s.dir).back());
+  TruncateToRecords(s.dir + "/writer.tlog", WriterLog(s.dir).size() - 1);
   const std::string rpath = s.dir + "/reader.tlog";
   {
     log::LogWriter writer{rpath, "reader", ReadBackLogOptions()};
@@ -859,14 +865,14 @@ TEST(InputReplay, WrongPayloadSizeRecordDoesNotCloseOpenStretch) {
   }
   const std::vector<std::uint64_t> roff = RecordOffsets(rpath);
   ASSERT_EQ(roff.size(), 4u);
-  DamageRecord(rpath, roff[1]);
+  const std::uint64_t damaged = DamageRecord(rpath, roff[1]);
 
   ::testing::internal::CaptureStderr();
   const RecordedSession session{s.dir};
   static_cast<void>(::testing::internal::GetCapturedStderr());
   const WatcherRun run = ReplayWatcher(session, s.out);
   ASSERT_TRUE(run.report.stopped_at_gap.has_value());
-  EXPECT_EQ(run.report.stopped_at_gap->damage_offset, roff[1]);
+  EXPECT_EQ(run.report.stopped_at_gap->damage_offset, damaged);
 }
 
 // REQ-OPS-12
@@ -877,7 +883,7 @@ TEST(InputReplay, TailOnlyDamageWarnsOnStderrNamingLogAndTailBytes) {
   const std::vector<std::uint64_t> offsets = WriterLog(s.dir);
   ASSERT_EQ(offsets.size(), 9u);
   const std::string wpath = s.dir + "/writer.tlog";
-  std::filesystem::resize_file(wpath, offsets[7] + kTailBytes);
+  TruncateToRecords(wpath, 7, kTailBytes);
 
   ::testing::internal::CaptureStderr();
   const RecordedSession session{s.dir};
@@ -914,11 +920,15 @@ TEST(InputReplay, ExtremeGapTimestampsStopAtInt64MinAndDetectInt64Max) {
         header,
         std::span<const std::byte>{reinterpret_cast<const std::byte*>(&detail),
                                    sizeof(detail)});
+    log::BlockEncoder encoder;
+    std::vector<std::byte> block;
+    const log::PackedRecordRef ref{header, stored};
+    ASSERT_TRUE(
+        encoder.Encode(std::span<const log::PackedRecordRef>{&ref, 1}, block));
     std::ofstream out{path, std::ios::binary | std::ios::app};
     ASSERT_TRUE(out.is_open());
-    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    out.write(reinterpret_cast<const char*>(stored.data()),
-              static_cast<std::streamsize>(stored.size()));
+    out.write(reinterpret_cast<const char*>(block.data()),
+              static_cast<std::streamsize>(block.size()));
     ASSERT_TRUE(out.good());
   };
 

@@ -27,6 +27,7 @@
 
 #include "node_test/node_test_message_generated.h"
 #include "talOS/events/input_replay.h"
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/format.h"
 #include "talOS/events/log/gap_testing.h"
 #include "talOS/events/log/log_reader.h"
@@ -520,19 +521,36 @@ TEST(Binary, ReplayRefusesDamagedOrLaterSegmentAndStopsAtTruncation) {
   ASSERT_LT(records_start, bytes.size());
 
   struct IndexedRecord {
-    std::size_t offset;
     event::log::RecordHeader header;
+    std::vector<std::byte> stored;
   };
   std::vector<IndexedRecord> records;
-  for (std::size_t pos = records_start;
-       pos + sizeof(event::log::RecordHeader) <= bytes.size();) {
-    event::log::RecordHeader header{};
-    std::memcpy(&header, bytes.data() + pos, sizeof(header));
-    ASSERT_EQ(header.magic, event::log::RECORD_MAGIC) << "at offset " << pos;
-    records.push_back({pos, header});
-    pos += sizeof(event::log::RecordHeader) + header.stored_bytes;
+  {
+    event::log::LogReader reader{log};
+    event::log::LogReader::Record rec;
+    while (reader.next(rec)) {
+      const std::size_t stored_n = rec.header.stored_bytes;
+      std::vector<std::byte> stored(
+          rec.payload.begin(),
+          rec.payload.begin() + static_cast<std::ptrdiff_t>(stored_n));
+      records.push_back({rec.header, std::move(stored)});
+    }
+    ASSERT_TRUE(reader.damage().clean());
   }
   ASSERT_GT(records.size(), 10u);
+
+  event::log::BlockEncoder encoder;
+  const auto encode_slice = [&](std::size_t from,
+                                std::size_t to) -> std::vector<std::byte> {
+    std::vector<event::log::PackedRecordRef> refs;
+    refs.reserve(to - from);
+    for (std::size_t i = from; i < to; ++i) {
+      refs.push_back({records[i].header, records[i].stored});
+    }
+    std::vector<std::byte> block;
+    EXPECT_TRUE(encoder.Encode(refs, block));
+    return block;
+  };
 
   int constructed = 0;
   const detail::InstanceFactory probe_factory =
@@ -543,14 +561,22 @@ TEST(Binary, ReplayRefusesDamagedOrLaterSegmentAndStopsAtTruncation) {
 
   {
     SCOPED_TRACE("missing mid-records (damaged record)");
-    std::vector<char> damaged = bytes;
     const std::size_t mid = records.size() / 2;
-    damaged[records[mid].offset +
-            offsetof(event::log::RecordHeader, dispatch_index)] ^= 1;
+    const std::vector<std::byte> b0 = encode_slice(0, mid);
+    std::vector<std::byte> b1 = encode_slice(mid, mid + 1);
+    const std::vector<std::byte> b2 = encode_slice(mid + 1, records.size());
+    ASSERT_GT(b1.size(), sizeof(event::log::BlockHeader));
+    b1[sizeof(event::log::BlockHeader)] ^= std::byte{1};
     const std::string damaged_path = TempFile("talos_node_test_damaged.tlog");
     {
       std::ofstream out{damaged_path, std::ios::binary | std::ios::trunc};
-      out.write(damaged.data(), static_cast<std::streamsize>(damaged.size()));
+      out.write(bytes.data(), static_cast<std::streamsize>(records_start));
+      out.write(reinterpret_cast<const char*>(b0.data()),
+                static_cast<std::streamsize>(b0.size()));
+      out.write(reinterpret_cast<const char*>(b1.data()),
+                static_cast<std::streamsize>(b1.size()));
+      out.write(reinterpret_cast<const char*>(b2.data()),
+                static_cast<std::streamsize>(b2.size()));
     }
     constructed = 0;
     const CapturedRun run = RunInProcess(
@@ -569,13 +595,13 @@ TEST(Binary, ReplayRefusesDamagedOrLaterSegmentAndStopsAtTruncation) {
     }
     ASSERT_LT(later, records.size());
     const std::uint64_t start_dispatch = records[later].header.dispatch_index;
+    const std::vector<std::byte> tail = encode_slice(later, records.size());
     const std::string later_path = TempFile("talos_node_test_later_seg.tlog");
     {
       std::ofstream out{later_path, std::ios::binary | std::ios::trunc};
       out.write(bytes.data(), static_cast<std::streamsize>(records_start));
-      out.write(
-          bytes.data() + records[later].offset,
-          static_cast<std::streamsize>(bytes.size() - records[later].offset));
+      out.write(reinterpret_cast<const char*>(tail.data()),
+                static_cast<std::streamsize>(tail.size()));
     }
     constructed = 0;
     const CapturedRun run = RunInProcess(
@@ -600,12 +626,18 @@ TEST(Binary, ReplayRefusesDamagedOrLaterSegmentAndStopsAtTruncation) {
     ASSERT_GT(cut, 0u);
     const std::uint64_t cut_dispatch = records[cut].header.dispatch_index;
     ASSERT_GT(cut_dispatch, 1u);
+    const std::vector<std::byte> head = encode_slice(0, cut);
+    const std::vector<std::byte> last = encode_slice(cut, cut + 1);
+    ASSERT_GT(last.size(), 10u);
     const std::string truncated_path =
         TempFile("talos_node_test_truncated.tlog");
     {
       std::ofstream out{truncated_path, std::ios::binary | std::ios::trunc};
-      out.write(bytes.data(),
-                static_cast<std::streamsize>(records[cut].offset + 10));
+      out.write(bytes.data(), static_cast<std::streamsize>(records_start));
+      out.write(reinterpret_cast<const char*>(head.data()),
+                static_cast<std::streamsize>(head.size()));
+      out.write(reinterpret_cast<const char*>(last.data()),
+                static_cast<std::streamsize>(last.size() - 10));
     }
     const Result replay =
         RunBinary("--replay '" + truncated_path + "' " + ConfigFlag());

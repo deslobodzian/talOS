@@ -184,6 +184,7 @@ void LogFileSink::open_sync() {
 
 void LogFileSink::write_prefix_sync() {
   write_all_to(fd_, prefix_.data(), prefix_.size());
+  segment_bytes_written_.store(prefix_.size(), std::memory_order_release);
   needs_durable_sync_ = true;
 }
 
@@ -212,6 +213,7 @@ void LogFileSink::open_file() noexcept {
   needs_durable_sync_ = true;
   try {
     write_all_to(fd_, prefix_.data(), prefix_.size());
+    segment_bytes_written_.store(prefix_.size(), std::memory_order_release);
   } catch (const std::system_error& e) {
     set_error(e.what());
   }
@@ -238,7 +240,10 @@ std::size_t LogFileSink::write_bytes(const void* data,
     }
     total += static_cast<std::size_t>(n);
   }
-  if (total > 0) needs_durable_sync_ = true;
+  if (total > 0) {
+    segment_bytes_written_.fetch_add(total, std::memory_order_release);
+    needs_durable_sync_ = true;
+  }
   return total;
 }
 
@@ -335,6 +340,7 @@ void LogFileSink::rotate_to(std::uint64_t next) noexcept {
   }
   fd_ = next_fd;
   file_segment_ = next;
+  segment_bytes_written_.store(prefix_.size(), std::memory_order_release);
   needs_durable_sync_ = true;
   if (drop) {
     const std::uint64_t drop_end = next - segment_count_;
@@ -376,17 +382,18 @@ void LogFileSink::sync(bool durable, bool capture_stopped) noexcept {
 
 void LogFileSink::mark_capped() noexcept {
   if (capped_marked_) return;
-  needs_durable_sync_ = true;
   const std::string marker = CappedMarkerPath(path_);
   const int marker_fd =
       sys_open(marker.c_str(), kWriteCreateFlags, kDefaultFileMode);
   if (marker_fd < 0) {
+    needs_durable_sync_ = true;
     set_error(std::string{"LogWriter: cannot create "} + marker + ": " +
               std::strerror(errno));
     return;
   }
   const int synced = sys_durable_sync(marker_fd);
   if (synced != 0) {
+    needs_durable_sync_ = true;
     set_error(std::string{"LogWriter: cannot sync "} + marker + ": " +
               std::strerror(errno));
   }

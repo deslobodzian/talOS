@@ -321,11 +321,16 @@ TEST_F(LogDurability, DestructionMarksCappedWhenByteCapTripsAfterFlush) {
       ASSERT_EQ(marker_durable_syncs.load(), 0);
 
       DispatchSimple(writer, 2, 16, 2);
+      if (background) {
+        // In compressed mode, on-disk byte caps are checked on the writer
+        // thread as blocks flush; flush/destruction completes the check.
+        writer.flush();
+      }
       ASSERT_TRUE(writer.capture_stopped());
       ASSERT_TRUE(writer.capped());
     }
     EXPECT_TRUE(std::filesystem::exists(marker));
-    EXPECT_EQ(log_durable_syncs.load(), 1);
+    EXPECT_EQ(log_durable_syncs.load(), background ? 2 : 1);
     EXPECT_EQ(marker_durable_syncs.load(), 1);
   }
 }
@@ -533,9 +538,9 @@ TEST_F(LogCapture, ByteCapKeepsTheNewestRecords) {
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background);
     const std::string path = Path(background ? "tail_bg" : "tail_sync");
-    const std::uint64_t cap =
-        4 * (RecordsOffset() + sizeof(RecordHeader) + 128);
-    constexpr std::uint64_t kRecords = 40;
+    const std::uint64_t cap = 4 * (RecordsOffset() + sizeof(BlockHeader) +
+                                   sizeof(RecordHeader) + 128);
+    constexpr std::uint64_t kRecords = 200;
     {
       LogWriter writer{path, "tail",
                        LogWriter::Options{256, 64, background, cap}};
@@ -574,14 +579,16 @@ TEST_F(LogCapture, ByteCapStopsCaptureAndLeavesAValidMarkedLog) {
     SCOPED_TRACE(background);
     const std::string path = Path(background ? "capped_bg" : "capped_sync");
     constexpr std::size_t kRecord = sizeof(RecordHeader) + 16;
-    const std::uint64_t cap = RecordsOffset() + 3 * kRecord + kRecord / 2;
+    const std::uint64_t cap =
+        RecordsOffset() + sizeof(BlockHeader) + 2 * kRecord;
     {
       LogWriter writer{path, "capped",
                        LogWriter::Options{256, 4, background, cap}};
       writer.start(MakeManifest(), {});
-      for (std::uint64_t i = 1; i <= 10; ++i) {
+      for (std::uint64_t i = 1; i <= 100; ++i) {
         DispatchSimple(writer, i, 16, static_cast<int>(i));
       }
+      writer.flush();
       EXPECT_TRUE(writer.capped());
       EXPECT_TRUE(writer.capture_stopped());
       EXPECT_FALSE(writer.failed()) << writer.error();
@@ -592,9 +599,10 @@ TEST_F(LogCapture, ByteCapStopsCaptureAndLeavesAValidMarkedLog) {
     LogReader::Record record;
     while (reader.next(record)) {
     }
-    EXPECT_EQ(reader.record_count(), 3u);
+    EXPECT_GT(reader.record_count(), 0u);
+    EXPECT_LT(reader.record_count(), 100u);
     EXPECT_FALSE(reader.truncated());
-    EXPECT_EQ(SummarizeLog(path).record_count, 3u);
+    EXPECT_EQ(SummarizeLog(path).record_count, reader.record_count());
   }
 }
 
@@ -603,24 +611,27 @@ TEST_F(LogCapture, AGapWhoseResumeCrossesTheCapStopsCapture) {
   for (const bool background : {false, true}) {
     SCOPED_TRACE(background);
     const std::string path = Path(background ? "gap_cap_bg" : "gap_cap_sync");
-    constexpr std::size_t kRecord = sizeof(RecordHeader) + 16;
-    const std::uint64_t cap = RecordsOffset() + kRecord + sizeof(RecordHeader);
+    // Room for 1 small compressed block (~60 B) plus a few bytes, but NOT an
+    // additional GAP block (~100 B).
+    const std::uint64_t cap = RecordsOffset() + 80;
     {
       LogWriter writer{path, "gap_cap",
                        LogWriter::Options{256, 4, background, cap}};
       writer.start(MakeManifest(), {});
       DispatchSimple(writer, 1, 16, 1);
+      writer.flush();
       DispatchSimple(writer, 2, 1024, 2);
       ASSERT_TRUE(writer.losing());
       ASSERT_FALSE(writer.capture_stopped());
       DispatchSimple(writer, 3, 16, 3);
+      writer.flush();
       EXPECT_FALSE(writer.losing());
       EXPECT_TRUE(writer.capture_stopped());
       EXPECT_EQ(writer.gaps(), 1u);
       EXPECT_TRUE(writer.incomplete());
       EXPECT_FALSE(writer.failed()) << writer.error();
-      writer.flush();
     }
+    EXPECT_LE(FileSize(path), cap);
     EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
     const ReadBack back = ReadAll(path, false);
     ASSERT_EQ(back.records.size(), 1u);
@@ -732,19 +743,18 @@ TEST_F(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
     const std::string mode = background ? "bg" : "sync";
     SCOPED_TRACE(mode);
 
-    // Non-rotating cases: (1) 2 pre-start + 5 post-start under 3-record cap,
-    // (2) 4 pre-start + 0 post-start under 2-record cap.
+    // Non-rotating cases: (1) 2 pre-start + 30 post-start under tight cap,
+    // (2) 30 pre-start + 0 post-start under tight cap.
     struct NonRotCase {
       const char* tag;
       int pre;
       int post;
-      std::size_t keep;
     };
     for (const NonRotCase& c :
-         {NonRotCase{"nonrot", 2, 5, 3}, NonRotCase{"over", 4, 0, 2}}) {
+         {NonRotCase{"nonrot", 2, 30}, NonRotCase{"over", 30, 0}}) {
       const std::string path =
           Path(std::string{"prestart_"} + c.tag + "_" + mode);
-      const std::uint64_t cap = RecordsOffset() + c.keep * kRecord;
+      const std::uint64_t cap = RecordsOffset() + sizeof(BlockHeader) + kRecord;
       {
         LogWriter writer{path, c.tag,
                          LogWriter::Options{256, 4, background, cap}};
@@ -766,8 +776,9 @@ TEST_F(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
       EXPECT_TRUE(std::filesystem::exists(CappedMarkerPath(path)));
       const ReadBack back = ReadAll(path, false);
       EXPECT_TRUE(back.damage.clean());
-      ASSERT_EQ(back.records.size(), c.keep);
-      for (std::size_t i = 0; i < c.keep; ++i) {
+      ASSERT_GT(back.records.size(), 0u);
+      ASSERT_LT(back.records.size(), static_cast<std::size_t>(c.pre + c.post));
+      for (std::size_t i = 0; i < back.records.size(); ++i) {
         EXPECT_EQ(back.records[i].header.sequence, i + 1);
       }
     }
@@ -776,7 +787,7 @@ TEST_F(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
     {
       const std::string path = Path("prestart_rot_" + mode);
       const std::uint64_t segment_cap =
-          RecordsOffset() + sizeof(RecordHeader) + 128;
+          RecordsOffset() + sizeof(BlockHeader) + sizeof(RecordHeader) + 128;
       const std::uint64_t cap = 4 * segment_cap;
       {
         LogWriter writer{path, "cap_rot",
@@ -784,7 +795,7 @@ TEST_F(LogCapture, PreStartSendsCountTowardByteCapAndSegmentBudget) {
         writer.send({}, 2, MakePayload(16, 1), 0, 1);
         writer.send({}, 2, MakePayload(16, 2), 0, 2);
         writer.start(MakeManifest(), {});
-        for (int i = 3; i <= 6; ++i) {
+        for (int i = 3; i <= 40; ++i) {
           writer.send({}, 2, MakePayload(16, i), 0,
                       static_cast<std::uint64_t>(i));
         }
@@ -876,7 +887,8 @@ TEST_F(LogCapture, WindowEndsSegmentsOnRecordTime) {
   }
 
   LogWriter::Options small = options;
-  small.max_bytes = cap / 2;
+  // Tight compressed budget so bytes bind before the 8 s time window does.
+  small.max_bytes = 8 * (RecordsOffset() + 1024);
   std::uint64_t total = 0;
   const auto bound = WriteTimedLog(path, small, fast);
   for (const auto& file : bound) total += FileSize(file);

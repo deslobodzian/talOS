@@ -62,6 +62,11 @@ std::vector<ExpectedRecord> WriteFixture(
     const std::string& path,
     std::size_t buffer_bytes = LogWriter::kDefaultBufferBytes);
 
+// Uncompressed v8 fixture for legacy raw-record format and byte-offset tests.
+std::vector<ExpectedRecord> WriteUncompressedFixture(
+    const std::string& path,
+    std::size_t buffer_bytes = LogWriter::kDefaultBufferBytes);
+
 void FlipByte(const std::string& path, std::size_t offset);
 
 std::size_t FileSize(const std::string& path);

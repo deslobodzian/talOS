@@ -40,6 +40,7 @@
 #include "talOS/configuration/config_parser.h"
 #include "talOS/events/context.h"
 #include "talOS/events/handles.h"
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/gap_testing.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
@@ -1158,19 +1159,56 @@ TEST_F(ReplayInputsTest, AllowCappedReplayFlagEndToEnd) {
   {
     const std::string gap_session = CopyOfSession("capped_with_log_gap");
     const std::string gap_source = gap_session + "/replay_source.tlog";
-    std::uint64_t exit_offset = 0;
+    // Strip the EXIT record while keeping every preceding record intact in v9.
+    std::vector<char> raw_file;
+    {
+      std::ifstream in{gap_source, std::ios::binary};
+      raw_file.assign(std::istreambuf_iterator<char>{in}, {});
+    }
+    ASSERT_GE(raw_file.size(), sizeof(event::log::FileHeader));
+    event::log::FileHeader fh{};
+    std::memcpy(&fh, raw_file.data(), sizeof(fh));
+    const std::size_t prefix_bytes =
+        fh.header_bytes +
+        static_cast<std::size_t>(fh.manifest_count) *
+            sizeof(event::log::ManifestEntry) +
+        static_cast<std::size_t>(fh.schema_bytes);
+    ASSERT_LE(prefix_bytes, raw_file.size());
+    std::vector<event::log::RecordHeader> kept_headers;
+    std::vector<std::vector<std::byte>> kept_stored;
+    bool saw_exit = false;
     {
       event::log::LogReader reader{gap_source};
       event::log::LogReader::Record rec;
       while (reader.next(rec)) {
         if (rec.header.kind ==
             static_cast<std::uint16_t>(event::EventKind::EXIT)) {
-          exit_offset = rec.offset;
+          saw_exit = true;
+          break;
         }
+        kept_headers.push_back(rec.header);
+        kept_stored.emplace_back(
+            rec.payload.begin(),
+            rec.payload.begin() +
+                static_cast<std::ptrdiff_t>(rec.header.stored_bytes));
       }
     }
-    ASSERT_GT(exit_offset, 0u);
-    std::filesystem::resize_file(gap_source, exit_offset);
+    ASSERT_TRUE(saw_exit);
+    ASSERT_FALSE(kept_headers.empty());
+    std::vector<event::log::PackedRecordRef> refs;
+    refs.reserve(kept_headers.size());
+    for (std::size_t i = 0; i < kept_headers.size(); ++i) {
+      refs.push_back({kept_headers[i], kept_stored[i]});
+    }
+    event::log::BlockEncoder encoder;
+    std::vector<std::byte> block;
+    ASSERT_TRUE(encoder.Encode(refs, block));
+    {
+      std::ofstream out{gap_source, std::ios::binary | std::ios::trunc};
+      out.write(raw_file.data(), static_cast<std::streamsize>(prefix_bytes));
+      out.write(reinterpret_cast<const char*>(block.data()),
+                static_cast<std::streamsize>(block.size()));
+    }
     std::ofstream{event::log::CappedMarkerPath(gap_source)}.close();
     std::ofstream{gap_session + "/manifest.json"}
         << "{\n  \"session_id\": 1,\n  \"simulation\": true,\n  \"nodes\": "

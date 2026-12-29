@@ -59,6 +59,7 @@ using log_test::StoredSize;
 using log_test::WriteFixture;
 using log_test::WriteFixtureWithOptions;
 using log_test::WriteGate;
+using log_test::WriteUncompressedFixture;
 #if defined(__linux__)
 using log_test::NewThread;
 using log_test::ThreadIds;
@@ -106,11 +107,45 @@ void WriteGatedReference(const std::string& path, std::uint64_t last) {
   writer.flush();
 }
 
+void ExpectReadBackEquals(const ReadBack& actual, const ReadBack& expected) {
+  EXPECT_EQ(actual.gaps, expected.gaps);
+  EXPECT_TRUE(actual.damage.clean());
+  EXPECT_TRUE(expected.damage.clean());
+  ASSERT_EQ(actual.records.size(), expected.records.size());
+  for (std::size_t i = 0; i < expected.records.size(); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(std::memcmp(&actual.records[i].header,
+                          &expected.records[i].header, sizeof(RecordHeader)),
+              0);
+    EXPECT_EQ(actual.records[i].payload, expected.records[i].payload);
+  }
+}
+
 // REQ-CONTRACT-20
 TEST_F(LogGapTest, ReadersReturnAGapAndCountIt) {
   const std::string path = Path("gap_source");
   const std::string gapped = Path("gapped");
-  const std::vector<ExpectedRecord> expected = WriteFixture(path);
+  // Verify GAP round-trip and CopyWithGap on compressed v9 first.
+  const std::vector<ExpectedRecord> v9_expected = WriteFixture(path);
+  const std::size_t v9_first = FixtureIndex(v9_expected, 12, EventKind::SEND);
+  const std::size_t v9_end = FixtureIndex(v9_expected, 20, EventKind::TIMER);
+  ASSERT_EQ(v9_end - v9_first, 9u);
+  const LogGap v9_made = CopyWithGap(path, gapped, v9_first, v9_end);
+  {
+    const ReadBack back = ReadAll(gapped, false);
+    ASSERT_EQ(back.records.size(),
+              v9_expected.size() - (v9_end - v9_first) + 1);
+    EXPECT_EQ(back.gaps, 1u);
+    EXPECT_TRUE(back.damage.clean());
+    const auto decoded =
+        GapOf(back.records[v9_first].header, back.records[v9_first].payload);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(
+        0, std::memcmp(&decoded->detail, &v9_made.detail, sizeof(GapRecord)));
+  }
+
+  // Exercise exact raw-byte offset damage/truncation on uncompressed v8.
+  const std::vector<ExpectedRecord> expected = WriteUncompressedFixture(path);
   const std::size_t first = FixtureIndex(expected, 12, EventKind::SEND);
   const std::size_t end = FixtureIndex(expected, 20, EventKind::TIMER);
   ASSERT_EQ(end - first, 9u);
@@ -347,7 +382,7 @@ TEST_F(LogBackgroundWriter, FullPoolOpensAGapAndHalfAFreePoolResumesIt) {
   const LogGap second = CopyWithGap(whole, copied, split_send, split_send + 1);
   EXPECT_EQ(second.detail.flags, GAP_SPLITS_DISPATCH);
   CopyWithGap(copied, copy, first, std::size_t{2} * 566);
-  EXPECT_EQ(RecordBytes(path), RecordBytes(copy));
+  ExpectReadBackEquals(ReadAll(path, false), ReadAll(copy, false));
 }
 
 // REQ-RT-11
@@ -420,7 +455,7 @@ TEST_F(LogBackgroundWriter, FlushOrDestructionClosesAnOpenGapAndKeepsTheExit) {
                   static_cast<std::uint16_t>(EventKind::EXIT));
         WriteGatedReference(whole, 70);
         CopyWithGap(whole, copy, std::size_t{2} * 65, std::size_t{2} * 70 + 1);
-        EXPECT_EQ(RecordBytes(path), RecordBytes(copy));
+        ExpectReadBackEquals(ReadAll(path, false), ReadAll(copy, false));
       } else {
         EXPECT_EQ(gap->resumed_ns, 70'010);
         EXPECT_EQ(gap->resumed_ns, gap->detail.last_lost_ns);
@@ -442,6 +477,9 @@ TEST_F(LogBackgroundWriter,
     {
       LogWriter::Options options{512, /*chunk_count=*/1, /*background=*/true,
                                  cap};
+      // Uncompressed mode exercises producer-side byte-cap segment rotation
+      // between the closing GAP and held EXIT on a 1-chunk pool.
+      options.compress = false;
       options.write_interval = std::chrono::hours{24 * 365 * 100};
       options.sync_interval = std::chrono::hours{1};
       LogWriter writer{path, "single_chunk_rot_exit", options};
@@ -645,26 +683,6 @@ void RecordStep(LogWriter& writer, const Step& step, std::size_t k) {
   }
 }
 
-void RewriteGapCause(const std::string& path, std::uint64_t offset,
-                     const LogGap& gap, GapCause cause) {
-  RecordHeader header{};
-  header.kind = static_cast<std::uint16_t>(EventKind::GAP);
-  header.source_id = GAP_SOURCE_ID;
-  header.dispatch_index = gap.first_dispatch_index;
-  header.event_time_ns = gap.start_ns;
-  header.now_ns = gap.resumed_ns;
-  GapRecord detail = gap.detail;
-  detail.cause = static_cast<std::uint16_t>(cause);
-  const std::span<const std::byte> stored = SealRecord(
-      header, std::span<const std::byte>{
-                  reinterpret_cast<const std::byte*>(&detail), sizeof(detail)});
-  std::fstream file{path, std::ios::binary | std::ios::in | std::ios::out};
-  file.seekp(static_cast<std::streamoff>(offset));
-  file.write(reinterpret_cast<const char*>(&header), sizeof(header));
-  file.write(reinterpret_cast<const char*>(stored.data()),
-             static_cast<std::streamsize>(stored.size()));
-}
-
 // REQ-RT-11
 TEST_F(LogGapTest, OversizedRecordOpensAGapTheNextDispatchCloses) {
   constexpr std::size_t kBuffer = 512;
@@ -790,18 +808,22 @@ TEST_F(LogGapTest, OversizedRecordOpensAGapTheNextDispatchCloses) {
       writer.flush();
       ASSERT_EQ(writer.gaps(), 0u);
     }
-    std::uint64_t offset = 0;
-    {
-      LogReader reader{whole};
-      LogReader::Record record;
-      for (std::size_t i = 0; i <= row.first; ++i) {
-        ASSERT_TRUE(reader.next(record));
-      }
-      offset = record.offset;
-    }
     const LogGap made = CopyWithGap(whole, copy, row.first, row.end);
-    RewriteGapCause(copy, offset, made, GapCause::RECORD_TOO_LARGE);
-    EXPECT_EQ(RecordBytes(path), RecordBytes(copy));
+    ReadBack copy_back = ReadAll(copy, false);
+    ASSERT_LT(row.first, copy_back.records.size());
+    GapRecord patched_detail = made.detail;
+    patched_detail.cause =
+        static_cast<std::uint16_t>(GapCause::RECORD_TOO_LARGE);
+    const auto patched_stored =
+        SealRecord(copy_back.records[row.first].header,
+                   std::span<const std::byte>{
+                       reinterpret_cast<const std::byte*>(&patched_detail),
+                       sizeof(patched_detail)});
+    copy_back.records[row.first].payload.assign(sizeof(GapRecord),
+                                                std::byte{0});
+    std::memcpy(copy_back.records[row.first].payload.data(),
+                patched_stored.data(), patched_stored.size());
+    ExpectReadBackEquals(ReadAll(path, false), copy_back);
   }
 }
 

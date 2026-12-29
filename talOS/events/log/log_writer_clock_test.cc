@@ -111,6 +111,7 @@ TEST(LogBackgroundWriter, IdlePartialChunkReachesFileAndIsNotDuplicated) {
     writer.start({}, {});
     ASSERT_TRUE(clock.await_asleep(0));
     const int base = syncs.load();
+    std::size_t prev_size = FileSize(path);
     for (std::uint64_t i = 1; i <= 2; ++i) {
       SCOPED_TRACE(i);
       ASSERT_TRUE(clock.idle());
@@ -119,16 +120,16 @@ TEST(LogBackgroundWriter, IdlePartialChunkReachesFileAndIsNotDuplicated) {
         context.dispatch_index = i;
         writer.dispatch(context, MakePayload(16, static_cast<int>(i)));
       }));
-      const auto expected =
-          sizeof(FileHeader) + i * (sizeof(RecordHeader) + 16);
-      EXPECT_EQ(FileSize(path), expected);
+      const std::size_t after_write = FileSize(path);
+      EXPECT_GT(after_write, prev_size);
+      prev_size = after_write;
       // Writing the record synced nothing; each sync_interval syncs once.
       EXPECT_EQ(syncs.load(), base + 2 * static_cast<int>(i - 1));
       for (int pass = 1; pass <= 2; ++pass) {
         const int before = syncs.load();
         ASSERT_TRUE(Step(clock, kSyncInterval));
         EXPECT_EQ(syncs.load(), before + 1) << "pass " << pass;
-        EXPECT_EQ(FileSize(path), expected) << "pass " << pass;
+        EXPECT_EQ(FileSize(path), after_write) << "pass " << pass;
       }
       ASSERT_FALSE(writer.failed()) << writer.error();
     }
@@ -326,6 +327,9 @@ TEST(LogBackgroundWriter,
     const std::uint64_t cap = 2 * (RecordsOffset() + kRecord);
     {
       LogWriter::Options options{4096, 2, /*background=*/true, cap};
+      // Uncompressed mode exercises producer-side byte-cap segment rotation
+      // between GAP and the resuming record on a 2-chunk pool.
+      options.compress = false;
       options.write_interval = std::chrono::hours{24 * 365 * 100};
       options.sync_interval = std::chrono::hours{1};
       options.before_write = gate.hook();
@@ -557,10 +561,12 @@ TEST(LogBackgroundWriter, FullChunkWakesAWriterWaitingToWrite) {
     // Found idle and never written before: written at once. The next
     // record waits out the interval.
     ASSERT_TRUE(Wake(clock, log_one));
-    ASSERT_EQ(FileSize(path), base + kRecordBytes);
+    const std::size_t after_first = FileSize(path);
+    ASSERT_GT(after_first, base);
     ASSERT_TRUE(Wake(clock, log_one));
-    ASSERT_EQ(FileSize(path), base + kRecordBytes);
+    ASSERT_EQ(FileSize(path), after_first);
     ASSERT_FALSE(clock.idle());
+    std::size_t prev_size = after_first;
     for (std::size_t chunk = 1; chunk <= kChunks; ++chunk) {
       // Fill the active chunk; the record that does not fit hands it over,
       // and then waits in the next chunk.
@@ -569,7 +575,11 @@ TEST(LogBackgroundWriter, FullChunkWakesAWriterWaitingToWrite) {
       ASSERT_TRUE(clock.await_waiting(sleeps))
           << "chunk " << chunk << " of " << kChunks
           << " handed over and the writer not woken (pool of 3)";
-      ASSERT_EQ(FileSize(path), base + chunk * kPerChunk * kRecordBytes)
+      const std::size_t current_size = FileSize(path);
+      ASSERT_GT(current_size, prev_size)
+          << "chunk " << chunk << " of " << kChunks;
+      prev_size = current_size;
+      ASSERT_EQ(SummarizeLog(path).record_count, chunk * kPerChunk)
           << "chunk " << chunk << " of " << kChunks;
       ASSERT_FALSE(writer.failed()) << writer.error();
     }
@@ -927,9 +937,10 @@ TEST(LogBackgroundWriter, HealthyIdleWriterProducesZeroWakeupsAfterBurst) {
     }
 
     // Past the post-burst write_interval and its single empty timed wake,
-    // every burst record is in the file.
+    // every burst record is in the file (and compressed well below raw size).
     ASSERT_TRUE(Pass(clock, std::chrono::milliseconds{30}));
-    EXPECT_EQ(FileSize(path),
+    EXPECT_EQ(SummarizeLog(path).record_count, index);
+    EXPECT_LT(FileSize(path),
               sizeof(FileHeader) + index * (sizeof(RecordHeader) + 16));
 
     // 20 write intervals of idle time: 0 wakeups allowed.

@@ -877,17 +877,46 @@ void ExpectRealtimeRunReplays(Delivery delivery) {
     ASSERT_FALSE(replay.recorder().failed()) << replay.recorder().error();
   }
 
-  std::vector<char> original = read_file(path);
-  std::vector<char> replayed = read_file(replayed_path);
-  ASSERT_FALSE(original.empty());
-  ASSERT_EQ(original.size(), replayed.size());
-  // Wall time is informational, and the replay ran later.
-  const std::size_t wall = offsetof(log::FileHeader, start_wall_ns);
-  for (std::size_t i = 0; i < sizeof(log::FileHeader::start_wall_ns); ++i) {
-    original[wall + i] = 0;
-    replayed[wall + i] = 0;
+  // Both logs must decode to bit-identical record streams and manifests
+  // (compressed v9 block boundaries may differ between a wall-clock realtime
+  // run flushing every 10 ms and a fast synchronous replay).
+  {
+    log::LogReader orig_reader{path};
+    log::LogReader repl_reader{replayed_path};
+    EXPECT_EQ(orig_reader.start_time(), repl_reader.start_time());
+    const auto orig_entries = orig_reader.manifest_entries();
+    const auto repl_entries = repl_reader.manifest_entries();
+    ASSERT_EQ(orig_entries.size(), repl_entries.size());
+    for (std::size_t i = 0; i < orig_entries.size(); ++i) {
+      EXPECT_EQ(std::memcmp(&orig_entries[i], &repl_entries[i],
+                            sizeof(log::ManifestEntry)),
+                0);
+    }
+    log::LogReader::Record orig_rec;
+    log::LogReader::Record repl_rec;
+    std::size_t count = 0;
+    while (orig_reader.next(orig_rec)) {
+      ASSERT_TRUE(repl_reader.next(repl_rec)) << "at record " << count;
+      EXPECT_EQ(std::memcmp(&orig_rec.header, &repl_rec.header,
+                            sizeof(log::RecordHeader)),
+                0)
+          << "at record " << count;
+      EXPECT_EQ(orig_rec.payload.size(), repl_rec.payload.size())
+          << "at record " << count;
+      if (!orig_rec.payload.empty() &&
+          orig_rec.payload.size() == repl_rec.payload.size()) {
+        EXPECT_EQ(std::memcmp(orig_rec.payload.data(), repl_rec.payload.data(),
+                              orig_rec.payload.size()),
+                  0)
+            << "at record " << count;
+      }
+      ++count;
+    }
+    EXPECT_FALSE(repl_reader.next(repl_rec));
+    EXPECT_GT(count, 0u);
+    EXPECT_TRUE(orig_reader.damage().clean());
+    EXPECT_TRUE(repl_reader.damage().clean());
   }
-  EXPECT_EQ(original, replayed);
 
   std::remove(path.c_str());
   std::remove(replayed_path.c_str());

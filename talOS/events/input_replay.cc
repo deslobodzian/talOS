@@ -45,10 +45,14 @@ void DropCarriedOpenStretches(FileIngestState& file,
 void CloseOpenStretch(FileIngestState& file, SessionBuildState& state,
                       std::uint32_t source_id, bool is_sender,
                       std::uint64_t seq) {
-  if (source_id >= file.open.size() || !file.open[source_id].has_value()) {
+  if (source_id >= file.open.size()) {
     return;
   }
-  const OpenStretch ref = *file.open[source_id];
+  const std::optional<OpenStretch>& open_slot = file.open[source_id];
+  if (!open_slot.has_value()) {
+    return;
+  }
+  const OpenStretch ref = *open_slot;
   if (ref.log_idx != state.logs.size() && !file.segment_refusal.empty()) {
     return;
   }
@@ -72,8 +76,8 @@ void RecordDamageSpan(const log::LogReader& reader, std::uint64_t record_end,
       file.last_sent_seq;
   file.last_dispatch.reset();
   std::fill(file.last_sent_seq.begin(), file.last_sent_seq.end(), std::nullopt);
-  const std::uint64_t offset =
-      spans == 0 ? reader.damage().first_offset : record_end;
+  const std::uint64_t offset = reader.damage().last_offset;
+  static_cast<void>(record_end);
   spans = reader.damage().spans;
   const MonotonicTime since_last =
       file.last_now
@@ -91,19 +95,21 @@ void RecordDamageSpan(const log::LogReader& reader, std::uint64_t record_end,
       lost.bound = since_last;
       lost.recoverable = true;
       lost.is_sender = true;
-      lost.from = (source.id < prev_sent_seq.size() &&
-                   prev_sent_seq[source.id].has_value())
-                      ? *prev_sent_seq[source.id] + 1
-                      : 0;
+      const std::optional<std::uint64_t> prev_seq =
+          source.id < prev_sent_seq.size() ? prev_sent_seq[source.id]
+                                           : std::nullopt;
+      lost.from = prev_seq.has_value() ? *prev_seq + 1 : 0;
     } else if (!file.own_log) {
-      if (file.last_receipt[source.id].has_value()) {
-        lost.bound = MonotonicTime::from_nanos(*file.last_receipt[source.id]);
+      const std::optional<std::int64_t> last_rcpt =
+          file.last_receipt[source.id];
+      if (last_rcpt.has_value()) {
+        lost.bound = MonotonicTime::from_nanos(*last_rcpt);
       }
       lost.recoverable = true;
       lost.is_sender = false;
-      lost.from = file.last_sequence[source.id].has_value()
-                      ? *file.last_sequence[source.id] + 1
-                      : 0;
+      const std::optional<std::uint64_t> last_seq =
+          file.last_sequence[source.id];
+      lost.from = last_seq.has_value() ? *last_seq + 1 : 0;
     }
     file.open[source.id] = OpenStretch{.log_idx = state.logs.size(),
                                        .stretch_idx = file.read.damage.size()};
@@ -187,9 +193,11 @@ void CheckSendSequenceContinuity(const LogContinuity& cont,
   if (file.header_continues && !file.seen_loss_in_file &&
       !checked_first_send[header.source_id]) {
     checked_first_send[header.source_id] = true;
-    if (cont.prev_last_sent_seq.size() == file.last_sent_seq.size() &&
-        cont.prev_last_sent_seq[header.source_id].has_value() &&
-        header.sequence > *cont.prev_last_sent_seq[header.source_id] + 1) {
+    const std::optional<std::uint64_t> prev_sent =
+        cont.prev_last_sent_seq.size() == file.last_sent_seq.size()
+            ? cont.prev_last_sent_seq[header.source_id]
+            : std::nullopt;
+    if (prev_sent.has_value() && header.sequence > *prev_sent + 1) {
       file.next_segment = false;
       if (file.segment_refusal.empty()) {
         const std::string topic_name =
@@ -199,10 +207,9 @@ void CheckSendSequenceContinuity(const LogContinuity& cont,
                 : std::to_string(header.source_id);
         file.segment_refusal =
             "topic '" + topic_name + "' sequence jumps from " +
-            std::to_string(*cont.prev_last_sent_seq[header.source_id]) +
-            " in " + cont.prev_read + " to " + std::to_string(header.sequence) +
-            " in " + file.log_path + ": a segment of " + file.base_log +
-            " between them is missing";
+            std::to_string(*prev_sent) + " in " + cont.prev_read + " to " +
+            std::to_string(header.sequence) + " in " + file.log_path +
+            ": a segment of " + file.base_log + " between them is missing";
       }
       DropCarriedOpenStretches(file, state.logs.size());
     }
@@ -234,13 +241,14 @@ void RecordMessagePayload(const log::LogReader& reader,
         "re-created outside a launcher session)");
   };
   if (header.source_id < file.last_monotonic_seq.size()) {
-    if (file.last_monotonic_seq[header.source_id].has_value() &&
-        header.sequence <= *file.last_monotonic_seq[header.source_id]) {
+    const std::optional<std::uint64_t> prev_mono =
+        file.last_monotonic_seq[header.source_id];
+    if (prev_mono.has_value() && header.sequence <= *prev_mono) {
       throw ReplayError(
           "non-monotonic sequence on topic '" + state.topics[topic].name +
           "' in " + file.log_path + ": sequence " +
           std::to_string(header.sequence) + " after " +
-          std::to_string(*file.last_monotonic_seq[header.source_id]) +
+          std::to_string(*prev_mono) +
           " (a segment may have been re-created outside a launcher session)");
     }
     file.last_monotonic_seq[header.source_id] = header.sequence;

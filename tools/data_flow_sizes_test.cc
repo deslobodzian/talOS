@@ -305,24 +305,31 @@ TEST(DataFlowSizesTest, SharedMemorySlotsAndRegistryLayout) {
 // REQ-DEV-35
 TEST(DataFlowSizesTest, DispatchLogAndTelemetryBudgets) {
   // Dispatch logs.
-  static_assert(tlog::FORMAT_VERSION == 8);
+  static_assert(tlog::FORMAT_VERSION == 9);
+  static_assert(tlog::UNCOMPRESSED_FORMAT_VERSION == 8);
   static_assert(tlog::OLDEST_READABLE_VERSION == 7);
   static_assert(tlog::OLDEST_READABLE_VERSION <= tlog::FORMAT_VERSION);
   static_assert(sizeof(tlog::FileHeader) == 120);
   static_assert(sizeof(tlog::ManifestEntry) == 112);
   static_assert(sizeof(tlog::RecordHeader) == 64);
   static_assert(sizeof(tlog::GapRecord) == 64);
+  static_assert(sizeof(tlog::BlockHeader) == 32);
   static_assert(tlog::GAP_RECORD_BYTES ==
                 sizeof(tlog::RecordHeader) + sizeof(tlog::GapRecord));
   static_assert(tlog::GAP_RECORD_BYTES == 128);
+  static_assert(tlog::GAP_BLOCK_BYTES ==
+                sizeof(tlog::BlockHeader) + tlog::GAP_RECORD_BYTES);
+  static_assert(tlog::GAP_BLOCK_BYTES == 160);
 
-  EXPECT_EQ(tlog::FORMAT_VERSION, std::uint32_t{8});
+  EXPECT_EQ(tlog::FORMAT_VERSION, std::uint32_t{9});
   EXPECT_EQ(tlog::OLDEST_READABLE_VERSION, std::uint32_t{7});
   EXPECT_EQ(sizeof(tlog::FileHeader), std::size_t{120});
   EXPECT_EQ(sizeof(tlog::ManifestEntry), std::size_t{112});
   EXPECT_EQ(sizeof(tlog::RecordHeader), std::size_t{64});
   EXPECT_EQ(sizeof(tlog::GapRecord), std::size_t{64});
+  EXPECT_EQ(sizeof(tlog::BlockHeader), std::size_t{32});
   EXPECT_EQ(tlog::GAP_RECORD_BYTES, std::size_t{128});
+  EXPECT_EQ(tlog::GAP_BLOCK_BYTES, std::size_t{160});
 
   // Telemetry pages and Studio bridge egress burst.
   constexpr std::size_t kKeyframePages =

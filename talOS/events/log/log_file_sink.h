@@ -101,6 +101,9 @@ class LogFileSink {
   const std::string& path() const noexcept { return path_; }
   std::size_t prefix_size() const noexcept { return prefix_.size(); }
   std::uint64_t file_segment() const noexcept { return file_segment_; }
+  std::uint64_t segment_bytes_written() const noexcept {
+    return segment_bytes_written_.load(std::memory_order_acquire);
+  }
   std::chrono::steady_clock::time_point last_sync() const noexcept {
     return last_sync_;
   }
@@ -132,6 +135,7 @@ class LogFileSink {
   std::uint64_t segment_count_{1};
   std::uint64_t file_segment_{0};
   std::uint64_t dropped_through_{0};
+  std::atomic<std::uint64_t> segment_bytes_written_{0};
   std::atomic<bool> head_dropped_{false};
   bool capped_marked_{false};
   // True whenever the open descriptor may hold bytes (or an unpersisted cap

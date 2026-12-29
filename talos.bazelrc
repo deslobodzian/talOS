@@ -43,10 +43,10 @@ build --test_env=PYTHONDONTWRITEBYTECODE=1
 # cold builds with zero effect on mj_step() physics speed. Matches both
 # root-module (`+mujoco_ext+mujoco`, `ccd+`, ...) and dependent-module
 # (`talos++mujoco_ext+mujoco`, ...) canonical repo names.
-build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?(mujoco|ccd)[+]?/.*[.]c$@-O2
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?(mujoco|ccd|miniz)[+]?/.*[.]c$@-O2
 build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?mujoco[+]?/(plugin|src/(batch|render|ui|user|xml))/.*$@-O0,-U_FORTIFY_SOURCE
 build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?mujoco[+]?/src/engine/engine_(io|print|vis_.*)[.]c$@-O0,-U_FORTIFY_SOURCE
-build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?(lodepng|miniz|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@-O0,-U_FORTIFY_SOURCE
+build:_posix_per_file_copts --per_file_copt=external/(?:.*[+~])?(lodepng|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@-O0,-U_FORTIFY_SOURCE
 # Build tools (flatc compiles 25+ unused language generators; descriptor_gen,
 # schema_hash, and resolve run for milliseconds per build) and the unit-test
 # harness (GoogleTest) compile at -O0 to cut cold build CPU cost and critical
@@ -100,10 +100,10 @@ build:windows --cxxopt=/std:c++latest --cxxopt=/EHsc --cxxopt=/O1
 build:windows --host_cxxopt=/std:c++latest --host_cxxopt=/EHsc --host_cxxopt=/O1
 build:windows --copt=-DCCD_STATIC_DEFINE --copt=-DNOMINMAX --copt=-DNOGDI --copt=-DWIN32_LEAN_AND_MEAN --copt=-D_CRT_SECURE_NO_WARNINGS
 build:windows --host_copt=-DNOMINMAX --host_copt=-DNOGDI --host_copt=-DWIN32_LEAN_AND_MEAN --host_copt=-D_CRT_SECURE_NO_WARNINGS
-build:windows --per_file_copt=external/(?:.*[+~])?(mujoco|ccd)[+]?/.*[.]c$@/O2
+build:windows --per_file_copt=external/(?:.*[+~])?(mujoco|ccd|miniz)[+]?/.*[.]c$@/O2
 build:windows --per_file_copt=external/(?:.*[+~])?mujoco[+]?/(plugin|src/(batch|render|ui|user|xml))/.*$@/Od
 build:windows --per_file_copt=external/(?:.*[+~])?mujoco[+]?/src/engine/engine_(io|print|vis_.*)[.]c$@/Od
-build:windows --per_file_copt=external/(?:.*[+~])?(lodepng|miniz|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@/Od
+build:windows --per_file_copt=external/(?:.*[+~])?(lodepng|qhull|tinyxml2)[+]?/.*[.](c|cc|cpp)$@/Od
 build:windows --host_per_file_copt=external/(?:.*[+~])?flatbuffers[+]?/.*[.]cpp$@/Od
 build:windows --host_per_file_copt=(?:external/(?:.*[+~])?talos[+]?/)?(talOS/build/descriptor_gen|talOS/schema/schema_hash|talOS/configuration/resolve)[.]cc$@/Od
 build:windows --per_file_copt=external/(?:.*[+~])?(flatbuffers|googletest)[+]?/.*[.](cc|cpp)$@/Od

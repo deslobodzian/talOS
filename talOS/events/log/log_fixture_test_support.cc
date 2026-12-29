@@ -133,6 +133,13 @@ std::vector<ExpectedRecord> WriteFixture(const std::string& path,
       path, LogWriter::Options{buffer_bytes, 1, /*background=*/false});
 }
 
+std::vector<ExpectedRecord> WriteUncompressedFixture(const std::string& path,
+                                                     std::size_t buffer_bytes) {
+  LogWriter::Options options{buffer_bytes, 1, /*background=*/false};
+  options.compress = false;
+  return WriteFixtureWithOptions(path, std::move(options));
+}
+
 void FlipByte(const std::string& path, std::size_t offset) {
   std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
   ASSERT_TRUE(file.is_open());

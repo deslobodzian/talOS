@@ -74,11 +74,12 @@ std::uint64_t PrefixBytes() {
 // the writer's own capture_stopped().
 TEST(CappedLog, RotatingLogRecordsOnAndOneThatCannotRotateStopped) {
   const std::uint64_t record = sizeof(event::log::RecordHeader) + kMessageBytes;
-  // The writer's segment rule: its prefix and its largest record, which is
-  // at least a GAP record.
+  // The writer's segment rule: its prefix and its largest v9 block, which is
+  // at least a GAP block (GAP_BLOCK_BYTES).
   const std::uint64_t segment =
       PrefixBytes() +
-      std::max<std::uint64_t>(record, event::log::GAP_RECORD_BYTES);
+      std::max<std::uint64_t>(sizeof(event::log::BlockHeader) + record,
+                              event::log::GAP_BLOCK_BYTES);
   struct Row {
     const char* name;
     std::uint64_t max_bytes;

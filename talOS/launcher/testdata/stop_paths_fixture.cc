@@ -88,6 +88,19 @@ class Log {
     writer_.send(context, id, payload, 0, index_);
   }
 
+  void Message(int publish_ms, std::chrono::nanoseconds delay, std::uint16_t id,
+               std::span<const std::byte> payload) {
+    talos::event::Context context;
+    context.kind = EventKind::MESSAGE;
+    context.source_id = id;
+    context.dispatch_index = ++index_;
+    context.publish_time = Time(publish_ms);
+    context.now = context.publish_time + delay;
+    context.event_time = context.now;
+    context.sequence = index_;
+    writer_.dispatch(context, payload);
+  }
+
   bool Finish() {
     writer_.flush();
     return !writer_.incomplete();
@@ -119,6 +132,12 @@ talos::event::Registration PacketSender(std::uint16_t id, std::string name) {
   return Sender(id, std::move(name),
                 talos::schema::Of<talos::hardware::Packet>(),
                 sizeof(talos::hardware::Packet));
+}
+
+talos::event::Registration PacketWatcher(std::uint16_t id, std::string name) {
+  auto source = PacketSender(id, std::move(name));
+  source.kind = talos::event::SourceKind::WATCHER;
+  return source;
 }
 
 std::span<const std::byte> Bytes(const talos::hardware::Packet& packet) {
@@ -206,8 +225,11 @@ int main(int argc, char** argv) {
   if (argc != 2 && argc != 3) return 1;
   const std::string directory = argv[1];
   const std::string mode = argc == 3 ? argv[2] : "";
-  if (!mode.empty() && mode != "foreign-protocol") return 1;
+  if (!mode.empty() && mode != "foreign-protocol" && mode != "ds-subscribers") {
+    return 1;
+  }
   const bool foreign = mode == "foreign-protocol";
+  const bool ds_subscribers = mode == "ds-subscribers";
   std::filesystem::create_directories(directory);
   std::ofstream{directory + "/robot.toml"} << kToml;
   const auto config = talos::config::ParseRobotConfigString(kToml).hardware;
@@ -246,9 +268,11 @@ int main(int argc, char** argv) {
                      talos::schema::kEnvelopeHeaderBytes +
                          sizeof(continuity_test::Count))}};
 
-  bridge.Send(0, 1, Bytes(DriverStation(0, true)));
+  if (!ds_subscribers) bridge.Send(0, 1, Bytes(DriverStation(0, true)));
   for (int ms = 0; ms <= 500; ms += 5) {
-    if (ms == 400) bridge.Send(ms, 1, Bytes(DriverStation(ms, false)));
+    if (ms == 400 && !ds_subscribers) {
+      bridge.Send(ms, 1, Bytes(DriverStation(ms, false)));
+    }
     bridge.Send(ms, 0, Bytes(State(config_id, kraken, ms, foreign)));
     const bool driving = ms <= 150;
     motor.Send(ms, 0, Bytes(Request(config_id, kraken, ms, driving)));
@@ -259,6 +283,21 @@ int main(int argc, char** argv) {
     }
   }
   if (!bridge.Finish() || !motor.Finish() || !teleop.Finish()) return 1;
+  if (ds_subscribers) {
+    const auto ds_on = DriverStation(0, true);
+    const auto ds_off = DriverStation(400, false);
+    for (const auto& [name, delay_ns] :
+         std::array<std::pair<const char*, std::int64_t>, 2>{
+             {{"teleop_sub", 2'000'000}, {"motor_sub", 3'000'000}}}) {
+      Log sub{directory,
+              name,
+              {PacketWatcher(0, talos::hardware::kDriverStationTopic)}};
+      const std::chrono::nanoseconds delay{delay_ns};
+      sub.Message(0, delay, 0, Bytes(ds_on));
+      sub.Message(400, delay, 0, Bytes(ds_off));
+      if (!sub.Finish()) return 1;
+    }
+  }
   // motor's records 40 to 47 are its requests of 200 to 235 ms.
   const std::string log = directory + "/motor.tlog";
   talos::event::log::CopyWithGap(log, log + ".gapped", 40, 48);

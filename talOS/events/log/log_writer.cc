@@ -124,6 +124,8 @@ void LogWriter::State::discard_buffered() noexcept {
   active = &pool.front();
   segment = 0;
   segment_used = 0;
+  segment_has_record = false;
+  writer_producer_segment = 0;
   segment_first_ns = 0;
 }
 
@@ -197,16 +199,26 @@ LogWriter::State::Take LogWriter::State::take(
   const std::size_t prefix_size = sink.prefix_size();
   const std::uint64_t limit =
       segment_bytes != 0 ? segment_bytes : options.max_bytes;
-  const bool full = limit != 0 && segment_used + total > limit;
-  if (full && (segment_bytes == 0 || prefix_size + total > segment_bytes)) {
-    capture_error.store(CaptureError::BYTE_CAP);
-    return Take::kStopped;
+
+  // In uncompressed (v8) mode, byte-cap rotation and stop are exact on the
+  // producer thread. In compressed (v9) mode, on-disk compressed byte caps are
+  // enforced on the writer thread (write_compressed_records) while the
+  // producer still owns time-window segment boundaries (options.window).
+  bool full = false;
+  if (!options.compress) {
+    full = limit != 0 && segment_used + total > limit;
+    if (full && (segment_bytes == 0 || prefix_size + total > segment_bytes)) {
+      capture_error.store(CaptureError::BYTE_CAP);
+      return Take::kStopped;
+    }
   }
   // Options::window: the segment's records span a window / n of record time.
   // Nonzero only for a rotating log; the segment holds a record (the first
   // set segment_first_ns); a time at or before the first never ends it, and
   // the difference is taken unsigned only once it is positive.
-  const bool elapsed = segment_span_ns != 0 && segment_used > prefix_size &&
+  const bool has_record =
+      options.compress ? segment_has_record : (segment_used > prefix_size);
+  const bool elapsed = segment_span_ns != 0 && has_record &&
                        header.now_ns > segment_first_ns &&
                        static_cast<std::uint64_t>(header.now_ns) -
                                static_cast<std::uint64_t>(segment_first_ns) >=
@@ -217,6 +229,7 @@ LogWriter::State::Take LogWriter::State::take(
     submit_active();
     ++segment;
     segment_used = prefix_size;
+    segment_has_record = false;
     if (active != nullptr) {
       active->segment = segment;  // Synchronous: the same, emptied chunk.
     }
@@ -235,7 +248,10 @@ LogWriter::State::Take LogWriter::State::take(
                 stored.data(), stored.size());
   }
   active->used += total;
-  if (segment_used == prefix_size) segment_first_ns = header.now_ns;
+  if (!segment_has_record) {
+    segment_first_ns = header.now_ns;
+    segment_has_record = true;
+  }
   segment_used += total;
   if (options.background) {
     // Sequentially consistent, like the writer_idle check after it: either
@@ -246,9 +262,18 @@ LogWriter::State::Take LogWriter::State::take(
         writer_idle.exchange(false, std::memory_order_seq_cst)) {
       wake.post();
     }
-  } else if (started && now() - sink.last_sync() >= options.sync_interval) {
-    submit_active();
-    sync(/*durable=*/false);
+  } else if (started) {
+    if (options.compress && limit != 0) {
+      const std::uint64_t written = sink.segment_bytes_written();
+      const std::uint64_t remaining = limit > written ? limit - written : 0;
+      if (active->used >= std::max<std::uint64_t>(1, remaining)) {
+        submit_active();
+      }
+    }
+    if (now() - sink.last_sync() >= options.sync_interval) {
+      submit_active();
+      sync(/*durable=*/false);
+    }
   }
   return Take::kTaken;
 }
@@ -312,19 +337,24 @@ void LogWriter::State::append(RecordHeader header,
       const std::uint64_t free_chunks = pool.size() - outstanding;
 
       std::uint64_t sim_seg_used = segment_used;
+      bool sim_seg_has_record = segment_has_record;
       std::int64_t sim_seg_first_ns = segment_first_ns;
       std::size_t sim_active_used = active != nullptr ? active->used : 0;
       std::uint64_t sim_submitted = 0;
 
       const auto simulate = [&](std::size_t total, std::int64_t now_ns) {
-        const bool full = limit != 0 && sim_seg_used + total > limit;
-        if (full &&
-            (segment_bytes == 0 || prefix_size + total > segment_bytes)) {
-          return true;  // take() returns kStopped; no second GAP can open.
+        bool full = false;
+        if (!options.compress) {
+          full = limit != 0 && sim_seg_used + total > limit;
+          if (full &&
+              (segment_bytes == 0 || prefix_size + total > segment_bytes)) {
+            return true;  // take() returns kStopped; no second GAP can open.
+          }
         }
+        const bool has_rec = options.compress ? sim_seg_has_record
+                                              : (sim_seg_used > prefix_size);
         const bool elapsed =
-            segment_span_ns != 0 && sim_seg_used > prefix_size &&
-            now_ns > sim_seg_first_ns &&
+            segment_span_ns != 0 && has_rec && now_ns > sim_seg_first_ns &&
             static_cast<std::uint64_t>(now_ns) -
                     static_cast<std::uint64_t>(sim_seg_first_ns) >=
                 segment_span_ns;
@@ -334,12 +364,16 @@ void LogWriter::State::append(RecordHeader header,
             sim_active_used = 0;
           }
           sim_seg_used = prefix_size;
+          sim_seg_has_record = false;
         }
         if (sim_active_used > 0 && sim_active_used + total > chunk_cap) {
           ++sim_submitted;
           sim_active_used = 0;
         }
-        if (sim_seg_used == prefix_size) sim_seg_first_ns = now_ns;
+        if (!sim_seg_has_record) {
+          sim_seg_first_ns = now_ns;
+          sim_seg_has_record = true;
+        }
         sim_seg_used += total;
         sim_active_used += total;
         return false;
@@ -521,7 +555,8 @@ void LogWriter::start(const Manifest& manifest, MonotonicTime start_time) {
 
   FileHeader header{};
   std::memcpy(header.magic, FILE_MAGIC, sizeof(header.magic));
-  header.version = FORMAT_VERSION;
+  header.version =
+      state.options.compress ? FORMAT_VERSION : UNCOMPRESSED_FORMAT_VERSION;
   header.header_bytes = sizeof(FileHeader);
   header.session_id = state.session_id;
   header.start_monotonic_ns = start_time.nanos();
@@ -565,8 +600,12 @@ void LogWriter::start(const Manifest& manifest, MonotonicTime start_time) {
   const std::uint64_t pre_start_bytes = state.segment_used;
   std::uint64_t segment_count = 1;
   if (state.options.max_bytes != 0) {
-    // Segments that each hold the prefix and the largest record.
-    const std::uint64_t smallest = prefix_bytes + largest_record;
+    // Segments that each hold the prefix and the largest record (plus one
+    // BlockHeader in compressed v9 mode, bounding worst-case kRaw size).
+    const std::uint64_t block_overhead =
+        state.options.compress ? sizeof(BlockHeader) : 0;
+    const std::uint64_t smallest =
+        prefix_bytes + block_overhead + largest_record;
     const std::uint64_t count =
         std::min(kLogSegments, state.options.max_bytes / smallest);
     if (count >= 2) {
@@ -587,7 +626,7 @@ void LogWriter::start(const Manifest& manifest, MonotonicTime start_time) {
 
   const std::uint64_t limit =
       state.segment_bytes != 0 ? state.segment_bytes : state.options.max_bytes;
-  if (pre_start_bytes > 0 && limit != 0 &&
+  if (!state.options.compress && pre_start_bytes > 0 && limit != 0 &&
       prefix_bytes + pre_start_bytes > limit) {
     // Pre-start() records plus the now-known prefix exceed the segment/file
     // cap: re-ingest them in order under the real cap so rotation or BYTE_CAP
@@ -657,10 +696,22 @@ void LogWriter::start(const Manifest& manifest, MonotonicTime start_time) {
   state.sink.write_prefix_sync();
   state.started = true;
   if (!state.pre_start_sync.empty()) {
-    SealChunkRecords(state.pre_start_sync);
-    state.sink.write_bytes(state.pre_start_sync.data(),
-                           state.pre_start_sync.size());
+    if (state.options.compress) {
+      state.write_compressed_records(state.pre_start_sync);
+    } else {
+      SealChunkRecords(state.pre_start_sync);
+      state.sink.write_bytes(state.pre_start_sync.data(),
+                             state.pre_start_sync.size());
+    }
     state.pre_start_sync.clear();
+  }
+  if (state.options.compress && !state.options.background && limit != 0 &&
+      state.active != nullptr && state.active->used > 0) {
+    const std::uint64_t written = state.sink.segment_bytes_written();
+    const std::uint64_t remaining = limit > written ? limit - written : 0;
+    if (state.active->used >= std::max<std::uint64_t>(1, remaining)) {
+      state.submit_active();
+    }
   }
 }
 

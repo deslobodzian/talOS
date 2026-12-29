@@ -65,6 +65,7 @@ using input_replay_test::Sent;
 using input_replay_test::SessionDirs;
 using input_replay_test::SlowTicker;
 using input_replay_test::TimerFirings;
+using input_replay_test::TruncateToRecords;
 using input_replay_test::WriteManifest;
 using input_replay_test::ZeroFileHeader;
 
@@ -89,9 +90,8 @@ TEST(InputReplay, RefusesToFeedFromACappedLogOrALogGapRunCutShort) {
       WriteManifest(s.dir, "\"log_gap\": false, \"log_capped\": true");
     } else if (sign == "log_gap") {
       WriteManifest(s.dir, "\"log_gap\": true, \"log_capped\": false");
-      std::filesystem::resize_file(
-          s.dir + "/observer.tlog",
-          RecordOffsets(s.dir + "/observer.tlog").back());
+      TruncateToRecords(s.dir + "/observer.tlog",
+                        RecordOffsets(s.dir + "/observer.tlog").size() - 1);
     } else {
       if (std::string_view{row.refused} != "observer.tlog") {
         std::filesystem::rename(s.dir + "/observer.tlog",
@@ -188,7 +188,7 @@ TEST(InputReplay, RefusesARunStartFromALogWhoseFirstSegmentIsGone) {
     RecordLateTicker(s.dir);
     const std::string path = s.dir + "/ticker.tlog";
     const std::size_t live = TimerFirings(path).size();
-    std::filesystem::resize_file(path, RecordOffsets(path)[20]);
+    TruncateToRecords(path, 20);
     CreateEmptyFile(log::CappedMarkerPath(path));
     const std::vector<std::int64_t> kept = TimerFirings(path);
     ASSERT_LT(kept.size(), live);
@@ -290,7 +290,7 @@ TEST(InputReplay, ARunStartIsReadFromTheFirstSegmentWithAFiring) {
     SessionDirs s;
     RecordSlowTicker(s.dir, kOrigin + std::chrono::milliseconds{kSessionMs});
     const std::string path = s.dir + "/slow.tlog";
-    std::filesystem::resize_file(path, RecordOffsets(path).front());
+    TruncateToRecords(path, 0);
     const std::optional<std::string> refused = ReplaySlowTicker(s.dir, s.out);
     EXPECT_NE(refused.value_or("").find(path), std::string::npos)
         << refused.value_or("replayed, not refused");
@@ -535,9 +535,8 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
     RecordSession(s.dir, s.out + "/live.tlog");
     CreateEmptyFile(s.dir + "/observer.tlog.capped");
     WriteManifest(s.dir, "\"log_gap\": true, \"log_capped\": true");
-    std::filesystem::resize_file(
-        s.dir + "/observer.tlog",
-        RecordOffsets(s.dir + "/observer.tlog").back());
+    TruncateToRecords(s.dir + "/observer.tlog",
+                      RecordOffsets(s.dir + "/observer.tlog").size() - 1);
     ExpectConsumerRefused(RecordedSession{s.dir, {}, allow}, s.out, {}, allow);
   }
   {
@@ -548,9 +547,8 @@ TEST(InputReplay, AllowCappedStillRefusesUncappedGapsDamageAndBrokenSegments) {
     WriteManifest(
         s.dir,
         "\"log_gap\": false, \"log_capped\": true, \"recorder_failed\": true");
-    std::filesystem::resize_file(
-        s.dir + "/observer.tlog",
-        RecordOffsets(s.dir + "/observer.tlog").back());
+    TruncateToRecords(s.dir + "/observer.tlog",
+                      RecordOffsets(s.dir + "/observer.tlog").size() - 1);
     ExpectConsumerRefused(RecordedSession{s.dir, {}, allow}, s.out, {}, allow);
   }
   {

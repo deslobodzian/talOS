@@ -21,6 +21,7 @@
 #include "events_test/events_test_message_generated.h"
 #include "talOS/events/handles.h"
 #include "talOS/events/input_replay.h"
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/format.h"
 #include "talOS/events/log/gap_testing.h"
 #include "talOS/events/log/log_reader.h"
@@ -327,7 +328,33 @@ std::vector<std::uint64_t> RecordOffsets(const std::string& path) {
   return offsets;
 }
 
-void DamageRecord(const std::string& path, std::uint64_t offset) {
+std::uint64_t DamageRecord(const std::string& path, std::uint64_t offset) {
+  std::uint32_t format_version = 0;
+  std::size_t target = std::numeric_limits<std::size_t>::max();
+  {
+    log::LogReader reader{path};
+    format_version = reader.format_version();
+    if (format_version >= log::FORMAT_VERSION) {
+      log::LogReader::Record record;
+      std::size_t idx = 0;
+      while (reader.next(record)) {
+        if (record.offset == offset) {
+          target = idx;
+          break;
+        }
+        ++idx;
+      }
+    }
+  }
+  if (format_version >= log::FORMAT_VERSION) {
+    EXPECT_NE(target, std::numeric_limits<std::size_t>::max())
+        << "DamageRecord: offset " << offset << " not found in " << path;
+    if (target == std::numeric_limits<std::size_t>::max()) return 0;
+    const std::vector<std::uint64_t> damaged =
+        DamageRecordsByIndex(path, {target});
+    return damaged.empty() ? 0 : damaged.front();
+  }
+
   std::fstream file{path, std::ios::binary | std::ios::in | std::ios::out};
   const auto at = static_cast<std::streamoff>(
       offset + offsetof(log::RecordHeader, dispatch_index));
@@ -337,6 +364,160 @@ void DamageRecord(const std::string& path, std::uint64_t offset) {
   byte = static_cast<char>(byte ^ 1);
   file.seekp(at);
   file.write(&byte, 1);
+  return offset;
+}
+
+std::vector<std::uint64_t> DamageRecordsByIndex(
+    const std::string& path, std::initializer_list<std::size_t> indices) {
+  struct StoredRec {
+    log::RecordHeader header;
+    std::vector<std::byte> stored;
+  };
+  std::vector<StoredRec> records;
+  {
+    log::LogReader reader{path};
+    log::LogReader::Record record;
+    while (reader.next(record)) {
+      records.push_back(
+          {record.header,
+           std::vector<std::byte>(
+               record.payload.begin(),
+               record.payload.begin() +
+                   static_cast<std::ptrdiff_t>(record.header.stored_bytes))});
+    }
+  }
+  std::vector<char> bytes;
+  {
+    std::ifstream in{path, std::ios::binary};
+    bytes.assign(std::istreambuf_iterator<char>{in},
+                 std::istreambuf_iterator<char>{});
+  }
+  log::FileHeader fh{};
+  EXPECT_GE(bytes.size(), sizeof(fh));
+  if (bytes.size() < sizeof(fh)) return {};
+  std::memcpy(&fh, bytes.data(), sizeof(fh));
+  const std::size_t prefix_bytes =
+      std::size_t{fh.header_bytes} +
+      std::size_t{fh.manifest_count} * sizeof(log::ManifestEntry) +
+      static_cast<std::size_t>(fh.schema_bytes);
+  EXPECT_LE(prefix_bytes, bytes.size());
+
+  std::vector<std::size_t> sorted(indices.begin(), indices.end());
+  std::sort(sorted.begin(), sorted.end());
+  sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+
+  std::ofstream out{path, std::ios::binary | std::ios::trunc};
+  out.write(bytes.data(), static_cast<std::streamsize>(prefix_bytes));
+  std::uint64_t cursor = prefix_bytes;
+  log::BlockEncoder encoder;
+  std::vector<std::byte> block;
+  const auto emit_range = [&](std::size_t first, std::size_t last,
+                              bool corrupt) -> std::uint64_t {
+    if (first >= last) return cursor;
+    std::vector<log::PackedRecordRef> refs;
+    refs.reserve(last - first);
+    for (std::size_t i = first; i < last; ++i) {
+      refs.push_back({records[i].header, records[i].stored});
+    }
+    EXPECT_TRUE(encoder.Encode(refs, block));
+    if (corrupt && block.size() > sizeof(log::BlockHeader)) {
+      block[sizeof(log::BlockHeader)] ^= std::byte{1};
+    }
+    const std::uint64_t start_offset = cursor;
+    out.write(reinterpret_cast<const char*>(block.data()),
+              static_cast<std::streamsize>(block.size()));
+    cursor += block.size();
+    return start_offset;
+  };
+
+  std::vector<std::uint64_t> damaged_offsets;
+  std::size_t pos = 0;
+  for (const std::size_t idx : sorted) {
+    EXPECT_LT(idx, records.size());
+    if (idx >= records.size()) continue;
+    emit_range(pos, idx, false);
+    damaged_offsets.push_back(emit_range(idx, idx + 1, true));
+    pos = idx + 1;
+  }
+  emit_range(pos, records.size(), false);
+  return damaged_offsets;
+}
+
+void TruncateToRecords(const std::string& path, std::size_t keep_count,
+                       std::size_t extra_tail_bytes) {
+  struct StoredRec {
+    log::RecordHeader header;
+    std::vector<std::byte> stored;
+    std::uint64_t offset;
+  };
+  std::uint32_t format_version = 0;
+  std::vector<StoredRec> records;
+  {
+    log::LogReader reader{path};
+    format_version = reader.format_version();
+    log::LogReader::Record record;
+    while (reader.next(record)) {
+      records.push_back(
+          {record.header,
+           std::vector<std::byte>(
+               record.payload.begin(),
+               record.payload.begin() +
+                   static_cast<std::ptrdiff_t>(record.header.stored_bytes)),
+           record.offset});
+    }
+  }
+  std::vector<char> bytes;
+  {
+    std::ifstream in{path, std::ios::binary};
+    bytes.assign(std::istreambuf_iterator<char>{in},
+                 std::istreambuf_iterator<char>{});
+  }
+  log::FileHeader fh{};
+  ASSERT_GE(bytes.size(), sizeof(fh));
+  std::memcpy(&fh, bytes.data(), sizeof(fh));
+  const std::size_t prefix_bytes =
+      std::size_t{fh.header_bytes} +
+      std::size_t{fh.manifest_count} * sizeof(log::ManifestEntry) +
+      static_cast<std::size_t>(fh.schema_bytes);
+  ASSERT_LE(prefix_bytes, bytes.size());
+
+  if (format_version < log::FORMAT_VERSION) {
+    const std::uint64_t cut =
+        keep_count < records.size() ? records[keep_count].offset : bytes.size();
+    std::filesystem::resize_file(path, cut + extra_tail_bytes);
+    return;
+  }
+
+  std::ofstream out{path, std::ios::binary | std::ios::trunc};
+  out.write(bytes.data(), static_cast<std::streamsize>(prefix_bytes));
+  log::BlockEncoder encoder;
+  std::vector<std::byte> block;
+  const std::size_t kept = std::min(keep_count, records.size());
+  if (kept > 0) {
+    std::vector<log::PackedRecordRef> refs;
+    refs.reserve(kept);
+    for (std::size_t i = 0; i < kept; ++i) {
+      refs.push_back({records[i].header, records[i].stored});
+    }
+    ASSERT_TRUE(encoder.Encode(refs, block));
+    out.write(reinterpret_cast<const char*>(block.data()),
+              static_cast<std::streamsize>(block.size()));
+  }
+  if (extra_tail_bytes > 0) {
+    std::vector<std::byte> tail(extra_tail_bytes, std::byte{0xAB});
+    if (kept < records.size()) {
+      const log::PackedRecordRef next_ref{records[kept].header,
+                                          records[kept].stored};
+      if (encoder.Encode(std::span<const log::PackedRecordRef>{&next_ref, 1},
+                         block) &&
+          block.size() > extra_tail_bytes) {
+        tail.assign(block.begin(), block.begin() + static_cast<std::ptrdiff_t>(
+                                                       extra_tail_bytes));
+      }
+    }
+    out.write(reinterpret_cast<const char*>(tail.data()),
+              static_cast<std::streamsize>(tail.size()));
+  }
 }
 
 void ZeroFileHeader(const std::string& path) {
@@ -346,25 +527,80 @@ void ZeroFileHeader(const std::string& path) {
 }
 
 void RotateAt(const std::string& path, const std::vector<MonotonicTime>& cuts) {
+  struct StoredRec {
+    log::RecordHeader header;
+    std::vector<std::byte> stored;
+    std::uint64_t offset;
+  };
+  std::uint32_t format_version = 0;
+  std::vector<StoredRec> records;
+  std::vector<std::size_t> cut_indices;
   std::vector<std::uint64_t> ends;
   {
     log::LogReader reader{path};
+    format_version = reader.format_version();
     log::LogReader::Record record;
-    while (ends.size() < cuts.size() && reader.next(record)) {
-      while (ends.size() < cuts.size() &&
-             record.header.now_ns >= cuts[ends.size()].nanos()) {
+    while (reader.next(record)) {
+      while (cut_indices.size() < cuts.size() &&
+             record.header.now_ns >= cuts[cut_indices.size()].nanos()) {
+        cut_indices.push_back(records.size());
         ends.push_back(record.offset);
+      }
+      if (format_version >= log::FORMAT_VERSION) {
+        records.push_back(
+            {record.header,
+             std::vector<std::byte>(
+                 record.payload.begin(),
+                 record.payload.begin() +
+                     static_cast<std::ptrdiff_t>(record.header.stored_bytes)),
+             record.offset});
       }
     }
   }
-  ASSERT_EQ(ends.size(), cuts.size()) << path << " ends before a cut";
-  const std::uint64_t prefix = RecordOffsets(path).front();
+  ASSERT_EQ(cut_indices.size(), cuts.size()) << path << " ends before a cut";
   std::vector<char> bytes;
   {
     std::ifstream in{path, std::ios::binary};
     bytes.assign(std::istreambuf_iterator<char>{in},
                  std::istreambuf_iterator<char>{});
   }
+  if (format_version >= log::FORMAT_VERSION) {
+    log::FileHeader fh{};
+    ASSERT_GE(bytes.size(), sizeof(fh));
+    std::memcpy(&fh, bytes.data(), sizeof(fh));
+    const std::size_t prefix_bytes =
+        std::size_t{fh.header_bytes} +
+        std::size_t{fh.manifest_count} * sizeof(log::ManifestEntry) +
+        static_cast<std::size_t>(fh.schema_bytes);
+    ASSERT_LE(prefix_bytes, bytes.size());
+    log::BlockEncoder encoder;
+    std::vector<std::byte> block;
+    const auto write_seg = [&](const std::string& to, std::size_t first,
+                               std::size_t last) {
+      ASSERT_GT(last, first) << "segment would be empty";
+      std::ofstream out{to, std::ios::binary | std::ios::trunc};
+      out.write(bytes.data(), static_cast<std::streamsize>(prefix_bytes));
+      std::vector<log::PackedRecordRef> refs;
+      refs.reserve(last - first);
+      for (std::size_t i = first; i < last; ++i) {
+        refs.push_back({records[i].header, records[i].stored});
+      }
+      ASSERT_TRUE(encoder.Encode(refs, block));
+      out.write(reinterpret_cast<const char*>(block.data()),
+                static_cast<std::streamsize>(block.size()));
+    };
+    std::size_t from = 0;
+    for (std::size_t k = 0; k < cut_indices.size(); ++k) {
+      ASSERT_GT(cut_indices[k], from) << "segment " << k << " would be empty";
+      write_seg(log::LogSegmentPath(path, k), from, cut_indices[k]);
+      from = cut_indices[k];
+    }
+    ASSERT_LT(from, records.size());
+    write_seg(path, from, records.size());
+    return;
+  }
+
+  const std::uint64_t prefix = RecordOffsets(path).front();
   const auto write = [&](const std::string& to, std::uint64_t from,
                          std::uint64_t end) {
     std::ofstream out{to, std::ios::binary | std::ios::trunc};

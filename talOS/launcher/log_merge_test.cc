@@ -42,7 +42,8 @@ class LogMergeTest : public testing::Test {
   // `payload_bytes` long and starts with the row's id.
   void Write(const std::string& file, const std::string& process,
              const std::vector<Row>& rows, std::size_t payload_bytes = 8,
-             std::uint64_t session = kSession) {
+             std::uint64_t session = kSession, bool flush_each = false,
+             bool high_entropy = false) {
     event::Registration source;
     source.id = 1;
     source.kind = event::SourceKind::TIMER;
@@ -53,7 +54,17 @@ class LogMergeTest : public testing::Test {
         session};
     writer.start({source}, event::MonotonicTime::from_nanos(0));
     std::vector<std::byte> payload(payload_bytes, std::byte{0xAB});
+    std::uint64_t rng = 0x9E3779B97F4A7C15ULL;
     for (const Row& row : rows) {
+      if (high_entropy) {
+        for (std::size_t off = sizeof(row.id);
+             off + sizeof(rng) <= payload_bytes; off += sizeof(rng)) {
+          rng ^= rng << 13U;
+          rng ^= rng >> 7U;
+          rng ^= rng << 17U;
+          std::memcpy(payload.data() + off, &rng, sizeof(rng));
+        }
+      }
       std::memcpy(payload.data(), &row.id, sizeof(row.id));
       event::Context ctx{};
       ctx.kind = event::EventKind::TIMER;
@@ -62,6 +73,7 @@ class LogMergeTest : public testing::Test {
       ctx.event_time = event::MonotonicTime::from_nanos(row.event_ns);
       ctx.now = event::MonotonicTime::from_nanos(row.now_ns);
       writer.dispatch(ctx, payload);
+      if (flush_each) writer.flush();
     }
     writer.flush();
     ASSERT_FALSE(writer.failed()) << writer.error();
@@ -99,7 +111,8 @@ TEST_F(LogMergeTest, OrdersByEventNowDispatchThenInputOrder) {
          {7000, 7000, 4, 14}});  // a's whole key: input order decides
   // Member c, cut inside its last record by a power loss.
   Write(Path("c.tlog"), "c",
-        {{4000, 4000, 1, 21}, {6000, 6000, 2, 22}, {8000, 8000, 3, 23}});
+        {{4000, 4000, 1, 21}, {6000, 6000, 2, 22}, {8000, 8000, 3, 23}}, 8,
+        kSession, /*flush_each=*/true);
   std::filesystem::resize_file(Path("c.tlog"),
                                std::filesystem::file_size(Path("c.tlog")) - 10);
 
@@ -134,7 +147,8 @@ TEST_F(LogMergeTest, VisitsBeforeReadingALargeLogWhole) {
     rows.push_back(
         {static_cast<std::int64_t>(i), static_cast<std::int64_t>(i), i, i});
   }
-  Write(Path("b.tlog"), "b", rows, kPayload);
+  Write(Path("b.tlog"), "b", rows, kPayload, kSession, /*flush_each=*/false,
+        /*high_entropy=*/true);
   const auto cut = std::filesystem::file_size(Path("b.tlog")) / 4;
 
   std::uint64_t visited_b = 0;
@@ -151,10 +165,11 @@ TEST_F(LogMergeTest, VisitsBeforeReadingALargeLogWhole) {
       },
       error))
       << error;
-  const std::uint64_t record_bytes =
-      sizeof(event::log::RecordHeader) + kPayload;
+  // v9 columnar header compression shrinks each 64-byte RecordHeader to a few
+  // bytes while each high-entropy 1024-byte payload stays incompressible, so
+  // every record on disk still occupies at least kPayload bytes.
   EXPECT_GT(visited_b, 0u);
-  EXPECT_LE(visited_b, cut / record_bytes)
+  EXPECT_LE(visited_b, cut / kPayload)
       << "of " << kRecords << " records, cut to " << cut << " bytes";
 }
 

@@ -20,6 +20,7 @@
 #include "review_test/review_message_generated.h"
 #include "talOS/driver_station/driver_station.h"
 #include "talOS/events/context.h"
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/format.h"
 #include "talOS/events/log/log_reader.h"
 #include "talOS/events/log/log_writer.h"
@@ -133,6 +134,12 @@ void WriteShooterRun(const std::string& path, int first, int last,
                      std::uint64_t max_bytes) {
   LogWriterOptions options{8192, 1, false};
   options.max_bytes = max_bytes;
+  if (max_bytes != 0) {
+    // Rotate by time (window / 8 = 2 s over the 6 s run -> 3 segments) so the
+    // compressed run still exercises multi-segment review without dropping
+    // ticks.
+    options.window = std::chrono::seconds{16};
+  }
   LogWriter writer{path, "shooter", options, kSessionId};
   writer.start(
       {Source(kTick, SourceKind::TIMER, "update", 0, {}),
@@ -239,23 +246,84 @@ void WriteObserver(const std::string& path) {
 
 // Flips a payload byte of the record of Driver Station packet `k`.
 void DamagePacket(const std::string& path, int k) {
+  namespace tlog = talos::event::log;
+  std::uint32_t format_version = 0;
   std::uint64_t offset = 0;
+  std::size_t target_index = std::numeric_limits<std::size_t>::max();
+  struct StoredRec {
+    tlog::RecordHeader header;
+    std::vector<std::byte> stored;
+  };
+  std::vector<StoredRec> records;
   {
-    talos::event::log::WindowedLogReader reader{path};
-    talos::event::log::LogReader::Record record;
+    tlog::WindowedLogReader reader{path};
+    format_version = reader.format_version();
+    tlog::LogReader::Record record;
     while (reader.next(record)) {
-      if (record.header.source_id == kDriverStation &&
+      if (target_index == std::numeric_limits<std::size_t>::max() &&
+          record.header.source_id == kDriverStation &&
           record.header.publish_time_ns ==
               kStartNs + std::int64_t{k} * 100 * kMs) {
         offset = record.offset;
-        break;
+        target_index = records.size();
       }
+      records.push_back(
+          {record.header,
+           std::vector<std::byte>(
+               record.payload.begin(),
+               record.payload.begin() +
+                   static_cast<std::ptrdiff_t>(record.header.stored_bytes))});
     }
   }
-  if (offset == 0) throw std::runtime_error("no packet to damage");
+  if (target_index == std::numeric_limits<std::size_t>::max()) {
+    throw std::runtime_error("no packet to damage");
+  }
+  if (format_version >= tlog::FORMAT_VERSION) {
+    std::ifstream in{path, std::ios::binary};
+    std::vector<char> bytes{std::istreambuf_iterator<char>{in},
+                            std::istreambuf_iterator<char>{}};
+    tlog::FileHeader fh{};
+    if (bytes.size() < sizeof(fh)) {
+      throw std::runtime_error("cannot damage " + path);
+    }
+    std::memcpy(&fh, bytes.data(), sizeof(fh));
+    const std::size_t prefix_bytes =
+        std::size_t{fh.header_bytes} +
+        std::size_t{fh.manifest_count} * sizeof(tlog::ManifestEntry) +
+        static_cast<std::size_t>(fh.schema_bytes);
+    if (prefix_bytes > bytes.size()) {
+      throw std::runtime_error("cannot damage " + path);
+    }
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out.write(bytes.data(), static_cast<std::streamsize>(prefix_bytes));
+    tlog::BlockEncoder encoder;
+    std::vector<std::byte> block;
+    const auto emit_range = [&](std::size_t first, std::size_t last,
+                                bool corrupt) {
+      if (first >= last) return;
+      std::vector<tlog::PackedRecordRef> refs;
+      refs.reserve(last - first);
+      for (std::size_t i = first; i < last; ++i) {
+        refs.push_back({records[i].header, records[i].stored});
+      }
+      if (!encoder.Encode(refs, block)) {
+        throw std::runtime_error("cannot damage " + path);
+      }
+      if (corrupt && block.size() > sizeof(tlog::BlockHeader)) {
+        block[sizeof(tlog::BlockHeader)] ^= std::byte{0x5A};
+      }
+      out.write(reinterpret_cast<const char*>(block.data()),
+                static_cast<std::streamsize>(block.size()));
+    };
+    emit_range(0, target_index, false);
+    emit_range(target_index, target_index + 1, true);
+    emit_range(target_index + 1, records.size(), false);
+    if (!out) throw std::runtime_error("cannot damage " + path);
+    return;
+  }
   std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
-  const auto at = static_cast<std::streamoff>(
-      offset + sizeof(talos::event::log::RecordHeader) + 8);
+  const auto at =
+      static_cast<std::streamoff>(offset + sizeof(tlog::RecordHeader) + 8);
   file.seekg(at);
   char byte = 0;
   file.read(&byte, 1);

@@ -150,6 +150,129 @@ void LogWriter::Wakeup::wait() noexcept {
 
 #endif
 
+// Encodes and writes prepared records from `packed` as one or more version-9
+// compressed blocks, enforcing on-disk byte caps (options.max_bytes and
+// segment_bytes) on actual compressed bytes written to `sink`.
+void LogWriter::State::write_compressed_records(
+    std::span<const std::byte> packed) noexcept {
+  if (packed.empty() || sink.failed() ||
+      capture_error.load() != CaptureError::NONE) {
+    return;
+  }
+  if (!ScanPackedRecords(packed, encode_records)) return;
+
+  const std::size_t block_target = options.block_target_bytes > 0
+                                       ? options.block_target_bytes
+                                       : kDefaultBlockTargetBytes;
+  const std::uint64_t seg_limit =
+      segment_bytes != 0 ? segment_bytes : options.max_bytes;
+
+  std::size_t idx = 0;
+  const std::size_t total_records = encode_records.size();
+  while (idx < total_records && !sink.failed() &&
+         capture_error.load() == CaptureError::NONE) {
+    // Select a slice bounded by block_target raw bytes and kMaxBlockRecords
+    // (always at least 1 record).
+    std::size_t end = idx;
+    std::size_t raw_bytes = 0;
+    while (end < total_records && end - idx < kMaxBlockRecords) {
+      const std::size_t rec_bytes =
+          sizeof(RecordHeader) + encode_records[end].header.stored_bytes;
+      if (end > idx && raw_bytes + rec_bytes > block_target) break;
+      raw_bytes += rec_bytes;
+      ++end;
+    }
+
+    const std::span<const PackedRecordRef> slice{encode_records.data() + idx,
+                                                 end - idx};
+    if (!encoder.Encode(slice, encode_block)) return;
+
+    if (seg_limit == 0) {
+      sink.write_bytes(encode_block.data(), encode_block.size());
+      idx = end;
+      continue;
+    }
+
+    const std::uint64_t seg_written = sink.segment_bytes_written();
+    if (seg_written + encode_block.size() <= seg_limit) {
+      sink.write_bytes(encode_block.data(), encode_block.size());
+      idx = end;
+      continue;
+    }
+
+    const std::size_t prefix_size = sink.prefix_size();
+    if (segment_bytes != 0) {
+      // Rotating byte cap: if the whole block fits in a fresh segment and the
+      // current segment already holds records, rotate cleanly first.
+      if (seg_written > prefix_size &&
+          prefix_size + encode_block.size() <= seg_limit) {
+        sink.rotate_to(sink.file_segment() + 1);
+        if (sink.failed()) return;
+        sink.write_bytes(encode_block.data(), encode_block.size());
+        idx = end;
+        continue;
+      }
+
+      // Check whether even a single record fits in the current segment.
+      const std::span<const PackedRecordRef> one{encode_records.data() + idx,
+                                                 1};
+      if (!encoder.Encode(one, encode_fit_block)) return;
+      if (seg_written + encode_fit_block.size() > seg_limit) {
+        if (seg_written > prefix_size) {
+          sink.rotate_to(sink.file_segment() + 1);
+          continue;
+        }
+        // Even a single record exceeds a fresh segment cap: stop capture.
+        capture_error.store(CaptureError::BYTE_CAP);
+        sink.mark_capped();
+        return;
+      }
+
+      // Binary-search the largest prefix of `slice` that fits in the remaining
+      // bytes of the current segment.
+      std::size_t lo = 1;
+      std::size_t hi = slice.size();
+      while (lo + 1 < hi) {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        if (encoder.Encode(slice.first(mid), encode_fit_block) &&
+            seg_written + encode_fit_block.size() <= seg_limit) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      if (!encoder.Encode(slice.first(lo), encode_fit_block)) return;
+      sink.write_bytes(encode_fit_block.data(), encode_fit_block.size());
+      idx += lo;
+      continue;
+    }
+
+    // Non-rotating byte cap: write the largest leading prefix of records that
+    // fits within `seg_limit`, then stop capture for good.
+    std::size_t lo = 0;
+    std::size_t hi = slice.size();
+    while (lo + 1 < hi) {
+      const std::size_t mid = lo + (hi - lo) / 2;
+      if (encoder.Encode(slice.first(mid), encode_fit_block) &&
+          seg_written + encode_fit_block.size() <= seg_limit) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo == 0 && hi > 0 && encoder.Encode(slice.first(1), encode_fit_block) &&
+        seg_written + encode_fit_block.size() <= seg_limit) {
+      lo = 1;
+    }
+    if (lo > 0 && encoder.Encode(slice.first(lo), encode_fit_block)) {
+      sink.write_bytes(encode_fit_block.data(), encode_fit_block.size());
+    }
+    capture_error.store(CaptureError::BYTE_CAP);
+    sink.mark_capped();
+    return;
+  }
+}
+
 // Runs on the writer thread (or inline when background is off). Never throws:
 // a failed write is recorded and the chunk is dropped rather than retried
 // forever, because the loop it serves cannot wait.
@@ -159,7 +282,28 @@ void LogWriter::State::write_chunk(Chunk& chunk) noexcept {
                                : chunk.used;
 
   if (sink.failed() || size == 0) return;
+  if (options.compress && capture_error.load() != CaptureError::NONE) {
+    chunk.written = size;
+    return;
+  }
   if (options.background && options.before_write) options.before_write();
+
+  if (options.compress) {
+    if (chunk.written == 0 && chunk.segment != writer_producer_segment) {
+      writer_producer_segment = chunk.segment;
+      if (sink.segment_bytes_written() > sink.prefix_size()) {
+        sink.rotate_to(sink.file_segment() + 1);
+        if (sink.failed()) return;
+      }
+    }
+    if (chunk.written < size) {
+      write_compressed_records(std::span<const std::byte>{
+          chunk.data.data() + chunk.written, size - chunk.written});
+      chunk.written = size;
+    }
+    return;
+  }
+
   // The chunk's segment is read only once it holds records: the producer set
   // it before committing the first.
   if (chunk.written == 0 && chunk.segment != sink.file_segment()) {
@@ -226,10 +370,14 @@ void LogWriter::State::start_writer() {
       // The oldest chunk not yet completed: a handed-over one, else the one
       // the producer is filling.
       Chunk* chunk = &raw->pool[next % raw->pool.size()];
-      // A failed writer drops what is left (write_chunk), so it has nothing
-      // to wait for.
+      // A failed writer (or a non-rotating compressed writer that stopped at
+      // its byte cap) drops what is left, so it has nothing to wait for.
+      const bool stopped_cap =
+          raw->options.compress &&
+          raw->capture_error.load(std::memory_order_acquire) !=
+              CaptureError::NONE;
       const bool unwritten =
-          !raw->sink.failed() &&
+          !raw->sink.failed() && !stopped_cap &&
           chunk->committed.load(std::memory_order_seq_cst) > chunk->written;
       const bool suppress_periodic_sync =
           raw->stopping.load(std::memory_order_acquire) ||
@@ -335,7 +483,7 @@ void LogWriter::State::start_writer() {
         timed = false;
         raw->writer_idle.store(true, std::memory_order_seq_cst);
         if (raw->completed.load() == raw->submitted.load() &&
-            (raw->sink.failed() ||
+            (raw->sink.failed() || stopped_cap ||
              chunk->committed.load(std::memory_order_seq_cst) ==
                  chunk->written) &&
             !raw->stopping.load()) {

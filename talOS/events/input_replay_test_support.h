@@ -200,7 +200,18 @@ void FinishLog(log::LogWriter& writer, std::uint64_t dispatch_index,
                MonotonicTime at);
 
 std::vector<std::uint64_t> RecordOffsets(const std::string& path);
-void DamageRecord(const std::string& path, std::uint64_t offset);
+// Corrupts the record at `offset` (isolating it in its own block on v9) and
+// returns the file byte offset of the damaged record/block.
+std::uint64_t DamageRecord(const std::string& path, std::uint64_t offset);
+// Corrupts multiple records by 0-based index in one rewrite (preserving
+// surrounding records intact) and returns the file byte offset of each
+// damaged record/block.
+std::vector<std::uint64_t> DamageRecordsByIndex(
+    const std::string& path, std::initializer_list<std::size_t> indices);
+// Keeps only the first `keep_count` records of `path` (dropping the rest),
+// optionally appending `extra_tail_bytes` of truncated partial-block bytes.
+void TruncateToRecords(const std::string& path, std::size_t keep_count,
+                       std::size_t extra_tail_bytes = 0);
 void ZeroFileHeader(const std::string& path);
 void RotateAt(const std::string& path, const std::vector<MonotonicTime>& cuts);
 log::LogGap MarkGap(const std::string& path, MonotonicTime at);

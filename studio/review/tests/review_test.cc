@@ -614,11 +614,14 @@ TEST_F(ReviewTest, DamagedGapIsDamageNotAGap) {
   ASSERT_NE(offset, 0u);
   {
     std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
+    const std::uint64_t block_offset = tlog::BlockFileOffsetOf(offset);
     const auto at =
-        static_cast<std::streamoff>(offset + sizeof(tlog::RecordHeader) +
-                                    offsetof(tlog::GapRecord, records));
+        static_cast<std::streamoff>(block_offset + sizeof(tlog::BlockHeader));
+    file.seekg(at);
+    char byte = 0;
+    file.read(&byte, 1);
+    byte = static_cast<char>(byte ^ 0x7F);
     file.seekp(at);
-    const char byte = 0x7F;
     file.write(&byte, 1);
     ASSERT_TRUE(file);
   }
@@ -852,22 +855,53 @@ TEST(HardwareChannelsTest, MotorModeReadsNeutralApartFromZeroVolts) {
 }
 
 // Guards REQ-OPS-41 version-7 compatibility: a session whose `.tlog` files
-// carry FileHeader::version == 7 opens with no conversion and serves HTTP 200
-// with identical decoded bounds, channels, timeline, snapshot and series as
-// the version-8 session.
+// carry FileHeader::version == 7 (uncompressed raw records) opens with no
+// conversion and serves HTTP 200 with identical decoded bounds, channels,
+// timeline, snapshot and series as the compressed version-9 session.
 // REQ-OPS-41
 TEST_F(ReviewTest, Version7LogsOpenAndDecodeIdenticallyToVersion8) {
   const ScopedSession sess("v7", /*with_fixture=*/true);
   std::size_t rewritten = 0;
   for (const auto& entry : fs::directory_iterator{sess.dir()}) {
     if (entry.path().extension() != ".tlog") continue;
-    std::fstream file{entry.path(),
-                      std::ios::in | std::ios::out | std::ios::binary};
-    const std::uint32_t version = 7;
+    const std::string path = entry.path().string();
+    std::vector<char> orig;
+    {
+      std::ifstream in{path, std::ios::binary};
+      orig.assign(std::istreambuf_iterator<char>{in},
+                  std::istreambuf_iterator<char>{});
+    }
+    tlog::FileHeader fh{};
+    ASSERT_GE(orig.size(), sizeof(fh)) << path;
+    std::memcpy(&fh, orig.data(), sizeof(fh));
+    const std::size_t prefix_bytes =
+        std::size_t{fh.header_bytes} +
+        std::size_t{fh.manifest_count} * sizeof(tlog::ManifestEntry) +
+        static_cast<std::size_t>(fh.schema_bytes);
+    ASSERT_LE(prefix_bytes, orig.size()) << path;
     static_assert(tlog::OLDEST_READABLE_VERSION == 7);
-    file.seekp(offsetof(tlog::FileHeader, version));
-    file.write(reinterpret_cast<const char*>(&version), sizeof version);
-    ASSERT_TRUE(file) << entry.path();
+    fh.version = 7;
+
+    std::vector<std::byte> raw_records;
+    {
+      tlog::WindowedLogReader reader{path};
+      tlog::LogReader::Record record;
+      while (reader.next(record)) {
+        tlog::RecordHeader rh = record.header;
+        const std::span<const std::byte> stored =
+            tlog::SealRecord(rh, record.payload);
+        const auto* hb = reinterpret_cast<const std::byte*>(&rh);
+        raw_records.insert(raw_records.end(), hb, hb + sizeof(rh));
+        raw_records.insert(raw_records.end(), stored.begin(), stored.end());
+      }
+    }
+    std::ofstream out{path, std::ios::binary | std::ios::trunc};
+    out.write(reinterpret_cast<const char*>(&fh), sizeof(fh));
+    out.write(orig.data() + sizeof(fh),
+              static_cast<std::streamsize>(prefix_bytes - sizeof(fh)));
+    out.write(reinterpret_cast<const char*>(raw_records.data()),
+              static_cast<std::streamsize>(raw_records.size()));
+    ASSERT_TRUE(out) << path;
     ++rewritten;
   }
   ASSERT_GT(rewritten, 0u);

@@ -31,6 +31,14 @@
 // one record. A damaged record costs only itself: LogReader scans past it to
 // the next RECORD_MAGIC whose header and checksum validate.
 //
+// A version-9 log stores records in self-contained compressed blocks
+// ([BlockHeader][block body] ...) so every flush remains crash-safe,
+// damaged disk blocks can be skipped by resynchronizing on BLOCK_MAGIC, and
+// readers can seek directly to any block without scanning from the start.
+// Version-7 and version-8 logs store raw [RecordHeader][stored_bytes] streams
+// directly after the schema block; LogReader reads all versions from
+// OLDEST_READABLE_VERSION to FORMAT_VERSION.
+//
 // A GAP record (EventKind::GAP) stands where the writer dropped records it
 // could not take: a RecordHeader whose source_id is GAP_SOURCE_ID, whose
 // dispatch_index is the first dropped record's, event_time_ns the earliest
@@ -44,11 +52,15 @@
 namespace talos::event::log {
 
 inline constexpr char FILE_MAGIC[8] = {'T', 'A', 'L', 'O', 'S', 'L', 'O', 'G'};
+// 9: self-contained compressed record blocks (BlockHeader + columnar delta
+//    headers + per-source payload XOR + raw RFC 1951 deflate).
 // 8: GAP records (EventKind::GAP) mark records the writer dropped and capture
-// resumed after. 7: READ records note which watcher value a dispatch used.
+//    resumed after.
+// 7: READ records note which watcher value a dispatch used.
 // 6: RecordHeader::publish_time_ns preserves producer time separately from
-// receipt/dispatch time. Version 5 introduced message schemas.
-inline constexpr std::uint32_t FORMAT_VERSION = 8;
+//    receipt/dispatch time. Version 5 introduced message schemas.
+inline constexpr std::uint32_t FORMAT_VERSION = 9;
+inline constexpr std::uint32_t UNCOMPRESSED_FORMAT_VERSION = 8;
 // A version-7 log is a version-8 log without a GAP record.
 inline constexpr std::uint32_t OLDEST_READABLE_VERSION = 7;
 inline constexpr std::uint16_t GAP_SOURCE_ID = 0xFFFF;
@@ -56,10 +68,41 @@ enum class GapCause : std::uint16_t { POOL_FULL = 1, RECORD_TOO_LARGE = 2 };
 inline constexpr std::uint16_t GAP_SPLITS_DISPATCH = 1u << 0;
 inline constexpr std::uint16_t GAP_CLOSED_AT_FLUSH = 1u << 1;
 
-// Marks the start of every record so a damaged log can be resynchronised
-// (LogReader); the record's checksum tells a real record from these bytes
-// inside a payload.
+// Marks the start of every raw record (versions 7-8) so a damaged log can be
+// resynchronised (LogReader); the record's checksum tells a real record from
+// these bytes inside a payload.
 inline constexpr std::uint32_t RECORD_MAGIC = 0x54524543;  // "TREC"
+
+// Marks the start of every compressed block (version 9) so a damaged log can
+// resynchronise to the next intact block.
+inline constexpr std::uint32_t BLOCK_MAGIC = 0x54424C4B;  // "TBLK"
+
+// Block encoding modes stored in BlockHeader::codec.
+enum class BlockCodec : std::uint8_t {
+  // Raw packed v8 records (RecordHeader + stored_bytes); fallback when
+  // compression would not shrink a block, bounding worst-case size.
+  kRaw = 0,
+  // Columnar delta-varint headers + per-source XOR payload deltas without
+  // deflate (used when a tiny flush does not benefit from deflate).
+  kColumnarXorRaw = 1,
+  // Columnar delta-varint headers + per-source XOR payload deltas compressed
+  // with raw RFC 1951 deflate (miniz / Python zlib wbits=-15).
+  kColumnarXorDeflate = 2,
+};
+
+// Version-9 Record::offset packs (block_file_offset << kBlockOffsetShift) |
+// record_index_in_block so offsets stay strictly monotonic, non-zero, and
+// support O(1) random-access seek() into files up to 256 TiB.
+inline constexpr unsigned kBlockOffsetShift = 16U;
+inline constexpr std::uint64_t kBlockRecordIndexMask =
+    (std::uint64_t{1} << kBlockOffsetShift) - 1U;
+inline constexpr std::uint32_t kMaxBlockRecords = 65535U;
+// Bounds per-block memory allocation on crafted or damaged files (REQ-OPS-42).
+inline constexpr std::uint32_t kMaxBlockUncompressedBytes = std::uint32_t{16}
+                                                            << 20;
+// Target raw input bytes per compressed block written by LogWriter so
+// WindowedLogReader peak memory stays small and studio_review seeks stay fast.
+inline constexpr std::size_t kDefaultBlockTargetBytes = std::size_t{64} << 10;
 
 #pragma pack(push, 1)
 
@@ -118,15 +161,32 @@ struct GapRecord {             // a GAP record's payload; 64 B, packed
   std::uint64_t sends;       // of them, SEND records (accepted or not)
 };
 
+struct BlockHeader {       // version-9 compressed block header; 32 B, packed
+  std::uint32_t magic;     // BLOCK_MAGIC
+  std::uint8_t codec;      // BlockCodec
+  std::uint8_t flags;      // zero
+  std::uint16_t reserved;  // zero
+  std::uint32_t record_count;  // records in block (>= 1, <= kMaxBlockRecords)
+  std::uint32_t uncompressed_bytes;  // pre-deflate body size in bytes
+  std::uint32_t compressed_bytes;    // on-disk body size after this header
+  std::uint32_t crc32;               // header with crc32 zeroed, then body
+  std::int64_t first_now_ns;         // now_ns of record 0
+};
+
 #pragma pack(pop)
 
 static_assert(sizeof(FileHeader) == 120);
 static_assert(sizeof(ManifestEntry) == 112);
 static_assert(sizeof(RecordHeader) == 64);
 static_assert(sizeof(GapRecord) == 64);
+static_assert(sizeof(BlockHeader) == 32);
 // Every chunk and every segment holds one GAP record.
 inline constexpr std::size_t GAP_RECORD_BYTES =
     sizeof(RecordHeader) + sizeof(GapRecord);
+// Smallest compressed block holding one GAP record (worst case:
+// BlockCodec::kRaw).
+inline constexpr std::size_t GAP_BLOCK_BYTES =
+    sizeof(BlockHeader) + GAP_RECORD_BYTES;
 
 // CRC-32 (IEEE 802.3, reflected) computed with a small runtime table. Logs are
 // written on the loop thread, so this stays branch-light and allocation free.
@@ -218,6 +278,34 @@ inline void SealChunkRecords(std::span<std::byte> bytes) noexcept {
     }
     offset += total;
   }
+}
+
+// Computes the block CRC-32 over `header` (with crc32 zeroed) followed by its
+// on-disk `body` bytes.
+inline std::uint32_t BlockCrc32(BlockHeader header,
+                                std::span<const std::byte> body) noexcept {
+  header.crc32 = 0;
+  return crc32(
+      body, crc32(std::span<const std::byte>{
+                reinterpret_cast<const std::byte*>(&header), sizeof(header)}));
+}
+
+// Packs a version-9 block file offset and in-block record index into the
+// opaque Record::offset seek cookie.
+inline constexpr std::uint64_t EncodeBlockRecordOffset(
+    std::uint64_t block_file_offset, std::uint32_t record_index) noexcept {
+  return (block_file_offset << kBlockOffsetShift) |
+         (static_cast<std::uint64_t>(record_index) & kBlockRecordIndexMask);
+}
+
+inline constexpr std::uint64_t BlockFileOffsetOf(
+    std::uint64_t record_offset) noexcept {
+  return record_offset >> kBlockOffsetShift;
+}
+
+inline constexpr std::uint32_t BlockRecordIndexOf(
+    std::uint64_t record_offset) noexcept {
+  return static_cast<std::uint32_t>(record_offset & kBlockRecordIndexMask);
 }
 
 // Copies a name into a fixed field, truncating at MAX_SOURCE_NAME and always

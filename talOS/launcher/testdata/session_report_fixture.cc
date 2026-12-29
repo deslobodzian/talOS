@@ -181,11 +181,15 @@ bool RecordFixtureLog(const std::string& directory, bool foreign) {
     packet.size = talos::driver_station::Encode(data, packet.data);
     record(ms, 1, EventKind::SEND, packet);
   };
-  // Records 0 to 12, each its own dispatch but the READ (12).
+  // Records 0 to 12, each its own dispatch but the READ (12). Flush between
+  // groups so v9 compressed blocks have independent frames for damage-resync
+  // tests (test_strict_names_a_damaged_log_and_its_offset).
   driver_station(0, true);
+  writer.flush();
   for (int ms : {0, 5, 10, 130, 135}) {
     record(ms, 0, EventKind::SEND, StatePacket(foreign));
   }
+  writer.flush();
   driver_station(140, false);
   for (int ms : {140, 340, 345}) {
     record(ms, 0, EventKind::SEND, StatePacket(foreign));

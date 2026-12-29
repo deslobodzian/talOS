@@ -20,9 +20,11 @@
 
 #include "gtest/gtest.h"
 #include "talOS/events/context.h"
+#include "talOS/events/log/block_codec.h"
 #include "talOS/events/log/format.h"
 #include "talOS/events/log/log_file_sink.h"
 #include "talOS/events/log/log_reader.h"
+#include "talOS/events/log/log_writer.h"
 #include "talOS/events/manifest.h"
 #include "talOS/events/session_manifest.h"
 
@@ -158,7 +160,7 @@ std::vector<std::uint8_t> BuildSeedV8Log(bool with_schemas, bool with_damage) {
 
   FileHeader fh{};
   std::memcpy(fh.magic, FILE_MAGIC, sizeof(FILE_MAGIC));
-  fh.version = FORMAT_VERSION;
+  fh.version = UNCOMPRESSED_FORMAT_VERSION;
   fh.header_bytes = sizeof(FileHeader);
   fh.session_id = 42;
   fh.start_monotonic_ns = 1000;
@@ -294,7 +296,7 @@ TEST(LogFuzzTest, DescribeGapExtremeTimestampsDoNotOverflow) {
   TempLogFile file;
   FileHeader fh{};
   std::memcpy(fh.magic, FILE_MAGIC, sizeof(FILE_MAGIC));
-  fh.version = FORMAT_VERSION;
+  fh.version = UNCOMPRESSED_FORMAT_VERSION;
   fh.header_bytes = sizeof(FileHeader);
   std::vector<std::uint8_t> bytes;
   AppendBytes(bytes, &fh, sizeof(fh));
@@ -560,7 +562,7 @@ TEST(LogFuzzTest, RepeatedRecordMagicDamageResyncParity) {
 
   FileHeader fh{};
   std::memcpy(fh.magic, FILE_MAGIC, sizeof(FILE_MAGIC));
-  fh.version = FORMAT_VERSION;
+  fh.version = UNCOMPRESSED_FORMAT_VERSION;
   fh.header_bytes = sizeof(FileHeader);
   fh.session_id = 77;
   fh.start_monotonic_ns = 1000;
@@ -823,6 +825,148 @@ TEST(LogFuzzTest, RotateToDurableSyncEioSkipsOpeningNext) {
   EXPECT_FALSE(fs::exists(LogSegmentPath(path, 0), ec));
 
   fs::remove_all(dir, ec);
+}
+
+// REQ-CONTRACT-20, REQ-OPS-42: mutating, truncating, and splicing garbage into
+// multi-block v9 compressed logs must never crash or OOM, and LogReader,
+// VisitLog, and WindowedLogReader::seek must stay in exact parity.
+TEST(LogFuzzTest, V9CompressedBlockMutationAndSeekParity) {
+  TempLogFile seed_file;
+  {
+    LogWriter::Options options{4096, 1, /*background=*/false};
+    options.block_target_bytes = 512;
+    LogWriter writer{seed_file.path(), "v9_fuzz", options, 77};
+    Manifest manifest;
+    manifest.push_back(Registration{.id = 0,
+                                    .kind = SourceKind::TIMER,
+                                    .name = "tick",
+                                    .message_bytes = 0,
+                                    .alignment = 1,
+                                    .period_ns = 5'000'000});
+    manifest.push_back(Registration{.id = 1,
+                                    .kind = SourceKind::WATCHER,
+                                    .name = "/a/state",
+                                    .message_bytes = 64,
+                                    .alignment = 8});
+    manifest.push_back(Registration{.id = 2,
+                                    .kind = SourceKind::SENDER,
+                                    .name = "/a/cmd",
+                                    .message_bytes = 32,
+                                    .alignment = 8});
+    writer.start(manifest, MonotonicTime::from_nanos(1000));
+    std::array<std::byte, 64> msg{};
+    std::array<std::byte, 32> cmd{};
+    for (std::uint64_t b = 0; b < 5; ++b) {
+      for (std::uint64_t i = 0; i < 6; ++i) {
+        const std::uint64_t d = b * 6 + i + 1;
+        const auto t = MonotonicTime::from_nanos(
+            1000 + static_cast<std::int64_t>(d) * 5000);
+        Context ctx{.kind = EventKind::MESSAGE,
+                    .source_id = 1,
+                    .dispatch_index = d,
+                    .event_time = t,
+                    .now = MonotonicTime::from_nanos(t.nanos() + 10),
+                    .publish_time = MonotonicTime::from_nanos(t.nanos() - 5),
+                    .sequence = d};
+        msg[0] = static_cast<std::byte>(d & 0xFFu);
+        msg[8] = static_cast<std::byte>((d * 7u) & 0xFFu);
+        writer.dispatch(ctx, msg);
+        cmd[0] = static_cast<std::byte>((d * 3u) & 0xFFu);
+        writer.send(ctx, 2, cmd, 0, d);
+      }
+      writer.flush();
+    }
+    ASSERT_FALSE(writer.failed()) << writer.error();
+  }
+
+  std::vector<std::uint8_t> seed_bytes;
+  {
+    std::ifstream in{seed_file.path(), std::ios::binary};
+    seed_bytes.assign(std::istreambuf_iterator<char>{in},
+                      std::istreambuf_iterator<char>{});
+  }
+  ASSERT_GT(seed_bytes.size(), sizeof(FileHeader));
+
+  std::uint64_t rng = 0x517CC1B727220A95ULL;
+  const auto next_rng = [&]() -> std::uint64_t {
+    rng ^= rng << 13U;
+    rng ^= rng >> 7U;
+    rng ^= rng << 17U;
+    return rng;
+  };
+
+  TempLogFile mut_file;
+  constexpr int kIterations = 120;
+  for (int iter = 0; iter < kIterations; ++iter) {
+    std::vector<std::uint8_t> buf = seed_bytes;
+    const int mode = iter % 5;
+    if (mode == 0) {
+      // Flip 1..4 random bytes in the block region.
+      const std::size_t flips = 1 + (next_rng() % 4);
+      for (std::size_t f = 0; f < flips; ++f) {
+        const std::size_t pos =
+            sizeof(FileHeader) +
+            (next_rng() % (buf.size() - sizeof(FileHeader)));
+        buf[pos] ^= static_cast<std::uint8_t>(1u << (next_rng() % 8));
+      }
+    } else if (mode == 1) {
+      // Truncate at an arbitrary byte offset.
+      buf.resize(next_rng() % buf.size());
+    } else if (mode == 2) {
+      // Splice random garbage (including false BLOCK_MAGIC) in the middle.
+      const std::size_t pos =
+          sizeof(FileHeader) + (next_rng() % (buf.size() - sizeof(FileHeader)));
+      std::vector<std::uint8_t> junk(16 + (next_rng() % 64));
+      for (std::uint8_t& b : junk) b = static_cast<std::uint8_t>(next_rng());
+      std::memcpy(junk.data() + 4, &BLOCK_MAGIC, sizeof(BLOCK_MAGIC));
+      buf.insert(buf.begin() + static_cast<std::ptrdiff_t>(pos), junk.begin(),
+                 junk.end());
+    } else if (mode == 3) {
+      // Overwrite a random slice with zeros (simulating power-loss zero
+      // blocks).
+      const std::size_t pos =
+          sizeof(FileHeader) + (next_rng() % (buf.size() - sizeof(FileHeader)));
+      const std::size_t len =
+          std::min<std::size_t>(1 + (next_rng() % 64), buf.size() - pos);
+      std::fill(buf.begin() + static_cast<std::ptrdiff_t>(pos),
+                buf.begin() + static_cast<std::ptrdiff_t>(pos + len), 0);
+    } else {
+      // Append trailing garbage.
+      for (int k = 0; k < 24; ++k) {
+        buf.push_back(static_cast<std::uint8_t>(next_rng()));
+      }
+    }
+
+    mut_file.Write(buf);
+    try {
+      WindowedLogReader reader{mut_file.path()};
+      std::vector<std::uint64_t> offsets;
+      std::vector<RecordHeader> headers;
+      LogReader::Record rec;
+      while (reader.next(rec)) {
+        offsets.push_back(rec.offset);
+        headers.push_back(rec.header);
+      }
+      const LogSummary summary = SummarizeLog(mut_file.path());
+      EXPECT_EQ(summary.record_count, headers.size());
+      EXPECT_EQ(summary.damage.spans, reader.damage().spans);
+      EXPECT_EQ(summary.damage.tail_bytes, reader.damage().tail_bytes);
+      if (!offsets.empty()) {
+        const std::size_t pick = next_rng() % offsets.size();
+        WindowedLogReader seeker{mut_file.path()};
+        seeker.seek(offsets[pick]);
+        LogReader::Record sought;
+        ASSERT_TRUE(seeker.next(sought));
+        EXPECT_EQ(
+            std::memcmp(&sought.header, &headers[pick], sizeof(RecordHeader)),
+            0);
+      }
+    } catch (const IncompleteLogHeader& e) {
+      EXPECT_NE(std::string_view{e.what()}.size(), 0u);
+    } catch (const std::runtime_error& e) {
+      EXPECT_NE(std::string_view{e.what()}.size(), 0u);
+    }
+  }
 }
 
 }  // namespace

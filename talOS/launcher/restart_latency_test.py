@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 from python.runfiles import runfiles
 from talOS.launcher import restart_latency
@@ -172,6 +173,101 @@ class RestartStagesTest(unittest.TestCase):
                 list(tlog_read.iter_tlog_records(
                     io.BytesIO(truncated_payload), "trunc.tlog",
                     allow_truncated=False))
+
+    # REQ-CONTRACT-20: Python tlog_read decodes version-9 compressed blocks
+    # (kColumnarXorDeflate, kColumnarXorRaw, and kRaw), validates CRC-32, and
+    # handles truncated/corrupt tails identically to v8.
+    def test_tlog_read_decodes_v9_compressed_blocks(self):
+        def encode_uvarint(val):
+            out = bytearray()
+            while val >= 0x80:
+                out.append((val & 0x7F) | 0x80)
+                val >>= 7
+            out.append(val)
+            return bytes(out)
+
+        def encode_svarint(val):
+            u = val & ((1 << 64) - 1)
+            zz = ((u << 1) ^ ((1 << 64) - 1 if (u >> 63) else 0)) & ((1 << 64) - 1)
+            return encode_uvarint(zz)
+
+        def build_columnar_body(records):
+            buf = bytearray()
+            for kind, _, _, _ in records:
+                buf += encode_uvarint(kind)
+            for _, src, _, _ in records:
+                buf += encode_uvarint(src)
+            for _ in range(len(records)):
+                buf += encode_svarint(1)  # dispatch_index delta
+            prev_ev = 0
+            for _, _, ev, _ in records:
+                buf += encode_svarint(ev - prev_ev)
+                prev_ev = ev
+            prev_rel = 0
+            for _, _, ev, now in records:
+                rel = now - ev
+                buf += encode_svarint(rel - prev_rel)
+                prev_rel = rel
+            return bytes(buf)
+
+        def pack_block(codec, count, uncomp_len, first_now, body):
+            hdr0 = tlog_read.BLOCK.pack(
+                tlog_read.BLOCK_MAGIC, codec, 0, 0, count, uncomp_len,
+                len(body), 0, first_now)
+            crc = zlib.crc32(body, zlib.crc32(hdr0)) & 0xFFFFFFFF
+            hdr = tlog_read.BLOCK.pack(
+                tlog_read.BLOCK_MAGIC, codec, 0, 0, count, uncomp_len,
+                len(body), crc, first_now)
+            return hdr + body
+
+        recs_a = [
+            (tlog_read.TIMER, 0, 1_000_000, 1_000_050),
+            (tlog_read.SEND, 1, 1_000_000, 1_000_050),
+            (tlog_read.TIMER, 0, 6_000_000, 6_000_040),
+        ]
+        precond_a = build_columnar_body(recs_a)
+        co = zlib.compressobj(level=3, wbits=-15)
+        deflated_a = co.compress(precond_a) + co.flush()
+        blk_deflate = pack_block(
+            tlog_read.BLOCK_CODEC_COLUMNAR_XOR_DEFLATE, len(recs_a),
+            len(precond_a), recs_a[0][3], deflated_a)
+
+        recs_b = [(tlog_read.TIMER, 0, 11_000_000, 11_000_020)]
+        precond_b = build_columnar_body(recs_b)
+        blk_col_raw = pack_block(
+            tlog_read.BLOCK_CODEC_COLUMNAR_XOR_RAW, len(recs_b),
+            len(precond_b), recs_b[0][3], precond_b)
+
+        raw_rec = tlog_read.RECORD.pack(
+            tlog_read.RECORD_MAGIC, tlog_read.SEND, 2, 5, 16_000_000,
+            16_000_030, 16_000_030, 1, 0, 0, 0, 0)
+        blk_raw = pack_block(
+            tlog_read.BLOCK_CODEC_RAW, 1, len(raw_rec), 16_000_030, raw_rec)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "v9.tlog"
+            hdr = tlog_read.FILE.pack(
+                b"TALOSLOG", 9, tlog_read.FILE.size, 7, 1_000_000, 0, 0, 0,
+                b"node_v9\0".ljust(64, b"\0"), 0)
+            path.write_bytes(hdr + blk_deflate + blk_col_raw + blk_raw)
+            parsed = tlog_read.read_tlog(path)
+            self.assertEqual(parsed["process"], "node_v9")
+            self.assertEqual(
+                parsed["records"],
+                recs_a + recs_b + [(tlog_read.SEND, 2, 16_000_000, 16_000_030)])
+
+            # Corrupt CRC on trailing block -> stops cleanly when allow_truncated=True,
+            # raises ValueError when allow_truncated=False.
+            bad_blk = bytearray(blk_raw)
+            bad_blk[-1] ^= 0xFF
+            stream_data = blk_deflate + bytes(bad_blk)
+            self.assertEqual(
+                list(tlog_read.iter_tlog_records(
+                    io.BytesIO(stream_data), "bad.tlog", allow_truncated=True)),
+                recs_a)
+            with self.assertRaises(ValueError):
+                list(tlog_read.iter_tlog_records(
+                    io.BytesIO(stream_data), "bad.tlog", allow_truncated=False))
 
     # REQ-SAFE-30: Session.kill must never pass pid <= 0 (e.g. manifest default
     # -1) to os.kill, and remove_segments must survive corrupt/deep graph.json.
