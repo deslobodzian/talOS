@@ -560,10 +560,19 @@ int Launcher::RunSession(internal::StopSignals& stop_signals) {
   }
   // Before any probe, so an unusable registry refuses the launch at once
   // rather than after the roster is described.
+#ifdef _WIN32
+  // Declared after `namespace_names` so the mapping closes before
+  // `~NamespaceNames()` attempts cleanup, while keeping a pagefile-backed
+  // Win32 registry section alive across the session.
+  std::optional<introspect::RegistryMapping> win_registry_pin;
+#endif
   if (starts_roster) {
     namespace_names.RegistryPrepared();
     try {
       introspect::PrepareRegistry();
+#ifdef _WIN32
+      win_registry_pin.emplace(introspect::kRegistryPath, /*read_only=*/false);
+#endif
     } catch (const std::exception& e) {
       ConsoleLine(std::cerr) << "launcher: " << e.what() << "\n";
       return RefuseLaunch(e.what(), &robot_config, stop_signals);

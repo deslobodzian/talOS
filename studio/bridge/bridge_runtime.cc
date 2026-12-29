@@ -454,14 +454,6 @@ void Bridge::refresh_drive_summary() {
 void Bridge::sync_registry() {
   const std::int64_t now_ns = talos::introspect::monotonic_now_ns();
 #ifdef _WIN32
-  const std::string win_name =
-      talos::memory::Win32ShmObjectName(registry_segment);
-  HANDLE before = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
-  if (before == nullptr) {
-    registry.reset();
-    registry_sync.Reset();
-    return;
-  }
   const RegistryIdentity current{};
   const auto observed_size =
       static_cast<std::int64_t>(sizeof(talos::introspect::RegistryHeader));
@@ -477,14 +469,12 @@ void Bridge::sync_registry() {
     probe.mapped_has_live_nodes = !registry->held_rows().empty();
   }
   if (!ShouldReopenRegistry(registry_sync, probe)) {
-    ::CloseHandle(before);
     registry_sync.had_live_nodes = probe.mapped_has_live_nodes;
     return;
   }
   registry.reset();
   registry_sync.Reset();
   auto opened = talos::introspect::RegistryReader::open();
-  ::CloseHandle(before);
   if (!opened) return;
   registry = std::move(opened);
   registry_sync.mapped_size_bytes = observed_size;
