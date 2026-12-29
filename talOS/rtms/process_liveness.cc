@@ -26,48 +26,7 @@
 #include <string_view>
 #include <system_error>
 
-#if defined(_WIN32)
-// Process creation time in milliseconds since the Windows FILETIME epoch
-// (100 ns ticks / 10'000).
-constexpr std::uint64_t kFileTimeTicksPerMs = 10'000ULL;
-
-ProcessStart InspectProcess(std::uint64_t pid) {
-  HANDLE handle = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                static_cast<DWORD>(pid));
-  if (handle == nullptr) {
-    return {.running = ::GetLastError() == ERROR_ACCESS_DENIED};
-  }
-  DWORD exit_code = 0;
-  if (::GetExitCodeProcess(handle, &exit_code) != 0 &&
-      exit_code != STILL_ACTIVE) {
-    ::CloseHandle(handle);
-    return {};
-  }
-  FILETIME create_time{};
-  FILETIME exit_time{};
-  FILETIME kernel_time{};
-  FILETIME user_time{};
-  std::uint64_t start_ms = 0;
-  if (::GetProcessTimes(handle, &create_time, &exit_time, &kernel_time,
-                        &user_time) != 0) {
-    const std::uint64_t ticks =
-        (static_cast<std::uint64_t>(create_time.dwHighDateTime) << 32U) |
-        static_cast<std::uint64_t>(create_time.dwLowDateTime);
-    start_ms = ticks / kFileTimeTicksPerMs;
-  }
-  ::CloseHandle(handle);
-  return {.running = true, .start = start_ms};
-}
-
-// Windows has no POSIX pid namespaces.
-OwnIdentity InspectSelf() {
-  const auto pid =
-      static_cast<std::uint64_t>(::GetCurrentProcessId()) & kProcessPidMask;
-  const std::uint64_t start = InspectProcess(pid).start & kProcessStartMask;
-  return {.word = (start << kProcessPidBits) | pid,
-          .checker = kProcessNamespaceNone};
-}
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
 #include <sys/types.h>
 // kinfo_proc embeds struct extern_proc (p_stat, p_starttime, SZOMB).
 #include <sys/proc.h>

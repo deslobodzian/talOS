@@ -1,10 +1,13 @@
 #include "talOS/rtms/rtms.h"
 
+#if !defined(_WIN32)
 #include <time.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -89,6 +92,12 @@ std::size_t RTMSQueue::reclaim_dead_readers() {
 }
 
 WriteStatus RTMSQueue::write(std::span<const std::byte> message) {
+#if defined(_WIN32)
+  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  return write(message, static_cast<std::int64_t>(now_ns));
+#else
   struct timespec now {};
 #if defined(__APPLE__)
   ::clock_gettime(CLOCK_MONOTONIC_RAW, &now);
@@ -98,6 +107,7 @@ WriteStatus RTMSQueue::write(std::span<const std::byte> message) {
   return write(
       message,
       static_cast<std::int64_t>(now.tv_sec) * kNanosPerSecond + now.tv_nsec);
+#endif
 }
 
 WriteStatus RTMSQueue::write(std::span<const std::byte> message,

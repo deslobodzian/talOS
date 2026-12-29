@@ -5,7 +5,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef NOGDI
+#define NOGDI
+#endif
 #include <winsock2.h>
+#ifdef ERROR
+#undef ERROR
+#endif
 #else
 #include <sys/select.h>
 #endif

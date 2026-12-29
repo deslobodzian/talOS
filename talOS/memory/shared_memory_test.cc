@@ -1,3 +1,64 @@
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <io.h>
+
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+#include "talOS/memory/lock_file.h"
+#include "talOS/memory/residency.h"
+#include "talOS/memory/shared_memory_ptr.h"
+
+namespace {
+
+TEST(SharedMemoryWin32, CreateAttachAndMove) {
+  constexpr std::size_t kSizeBytes = 4096;
+  SharedMemoryPtr creator("/win32_shm_create_attach", kSizeBytes);
+  ASSERT_NE(creator.ptr(), nullptr);
+  EXPECT_EQ(creator.mode(), SharedMemoryMode::CREATE);
+  auto* words = static_cast<std::uint64_t*>(creator.ptr());
+  words[0] = 0xCAFEBABE12345678ULL;
+  creator.finish_creation();
+
+  SharedMemoryPtr attacher("/win32_shm_create_attach", kSizeBytes);
+  ASSERT_NE(attacher.ptr(), nullptr);
+  EXPECT_EQ(attacher.mode(), SharedMemoryMode::ATTACH);
+  EXPECT_EQ(*static_cast<const std::uint64_t*>(attacher.ptr()),
+            0xCAFEBABE12345678ULL);
+
+  SharedMemoryPtr moved{std::move(attacher)};
+  EXPECT_EQ(attacher.ptr(), nullptr);
+  ASSERT_NE(moved.ptr(), nullptr);
+  EXPECT_EQ(*static_cast<const std::uint64_t*>(moved.ptr()),
+            0xCAFEBABE12345678ULL);
+}
+
+TEST(SharedMemoryWin32, ShmNameLockExcludesConcurrentAcquirer) {
+  const std::string mapped = ShmObjectName("/win32_shm_lock_test");
+  auto held = talos::memory::ShmNameLock::Acquire(mapped, 0);
+  EXPECT_THROW((void)talos::memory::ShmNameLock::Acquire(mapped, 0),
+               std::runtime_error);
+  held.RemoveFile();
+}
+
+TEST(SharedMemoryWin32, OpenLockFileCurrentAndTouch) {
+  const std::string path =
+      talos::memory::LockFilePath(ShmObjectName("/win32_lock_current"));
+  const int fd = talos::memory::OpenLockFile(path, _O_RDWR);
+  ASSERT_GE(fd, 0);
+  EXPECT_TRUE(talos::memory::LockFileIsCurrent(fd, path));
+  EXPECT_TRUE(talos::memory::TouchLockFile(fd));
+  ::_close(fd);
+  ::_unlink(path.c_str());
+}
+
+}  // namespace
+
+#else
+
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/file.h>
@@ -1007,3 +1068,4 @@ TEST(SharedMemory, LateSharedMemoryUnderMemlockZeroReportsRefusalOnce) {
               ::testing::ExitedWithCode(0), "");
 }
 #endif
+#endif  // !defined(_WIN32)

@@ -1,6 +1,8 @@
 #include "talOS/telemetry/config_validation.h"
 
+#if !defined(_WIN32)
 #include <fnmatch.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -133,16 +135,107 @@ PageBudget CheckDictionaryPageBudget(std::span<const ChannelDef> dictionary) {
   return budget;
 }
 
+#if defined(_WIN32)
+// POSIX fnmatch(..., 0) glob matcher (*, ?, [abc], [!a-z], \x).
+bool GlobMatches(std::string_view pattern, std::string_view text) noexcept {
+  std::size_t p = 0;
+  std::size_t t = 0;
+  std::size_t star_p = std::string_view::npos;
+  std::size_t star_t = 0;
+
+  while (t < text.size()) {
+    if (p < pattern.size() && pattern[p] == '*') {
+      star_p = p++;
+      star_t = t;
+      continue;
+    }
+    if (p < pattern.size() && pattern[p] == '?') {
+      ++p;
+      ++t;
+      continue;
+    }
+    if (p < pattern.size() && pattern[p] == '\\' && p + 1 < pattern.size()) {
+      if (pattern[p + 1] == text[t]) {
+        p += 2;
+        ++t;
+        continue;
+      }
+    } else if (p < pattern.size() && pattern[p] == '[') {
+      std::size_t q = p + 1;
+      bool negate = false;
+      if (q < pattern.size() && (pattern[q] == '!' || pattern[q] == '^')) {
+        negate = true;
+        ++q;
+      }
+      bool matched = false;
+      bool first = true;
+      bool closed = false;
+      while (q < pattern.size()) {
+        if (!first && pattern[q] == ']') {
+          closed = true;
+          ++q;
+          break;
+        }
+        first = false;
+        const char lo = pattern[q++];
+        if (q + 1 < pattern.size() && pattern[q] == '-' &&
+            pattern[q + 1] != ']') {
+          const char hi = pattern[q + 1];
+          q += 2;
+          if (static_cast<unsigned char>(text[t]) >=
+                  static_cast<unsigned char>(lo) &&
+              static_cast<unsigned char>(text[t]) <=
+                  static_cast<unsigned char>(hi)) {
+            matched = true;
+          }
+        } else if (text[t] == lo) {
+          matched = true;
+        }
+      }
+      if (closed) {
+        if (matched != negate) {
+          p = q;
+          ++t;
+          continue;
+        }
+      } else if (text[t] == '[') {
+        ++p;
+        ++t;
+        continue;
+      }
+    } else if (p < pattern.size() && pattern[p] == text[t]) {
+      ++p;
+      ++t;
+      continue;
+    }
+    if (star_p != std::string_view::npos) {
+      p = star_p + 1;
+      t = ++star_t;
+      continue;
+    }
+    return false;
+  }
+  while (p < pattern.size() && pattern[p] == '*') ++p;
+  return p == pattern.size();
+}
+#endif
+
 bool MatchesAnyGlob(std::string_view name,
                     const std::vector<std::string>& patterns) {
   const std::string unslashed{
       !name.empty() && name.front() == '/' ? name.substr(1) : name};
   const std::string full_str = "/" + unslashed;
   for (const auto& pattern : patterns) {
+#if defined(_WIN32)
+    if (GlobMatches(pattern, full_str) || GlobMatches(pattern, unslashed)) {
+      return true;
+    }
+#else
     if (::fnmatch(pattern.c_str(), full_str.c_str(), 0) == 0 ||
         ::fnmatch(pattern.c_str(), unslashed.c_str(), 0) == 0) {
       return true;
     }
+#endif
   }
   return false;
 }
