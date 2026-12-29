@@ -131,7 +131,15 @@ void InitializeRegistry(RegistryHeader* header, const std::string& path,
   ValidateInitialized(header, path);
 }
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+// File-backed registry segment beside the lock file in LockDirectory(), so
+// PrepareRegistry()'s initialized header persists across process boundaries
+// until RemoveRegistryUnlessHeld() / RegistryMapping::unlink() removes it.
+std::string RegistryBackingPath(std::string_view mapped) {
+  while (mapped.starts_with('/')) mapped.remove_prefix(1);
+  return LockDirectory() + "\\talos-shm-" + std::string{mapped} + ".shm";
+}
+#else
 void ShareRegistrySegment(int fd, const struct stat& status) {
   if (status.st_uid == ::geteuid() &&
       (status.st_mode & kPermissionBitsMask) != kRegistryMode) {
@@ -434,22 +442,11 @@ RegistryMapping::~RegistryMapping() {
     ::munmap(header_, sizeof(RegistryHeader));
 #endif
   }
-#if defined(_WIN32)
-  if (mapping_handle_ != nullptr) {
-    ::CloseHandle(mapping_handle_);
-  }
-#endif
 }
 
 RegistryMapping::RegistryMapping(RegistryMapping&& other) noexcept
     : path_{std::move(other.path_)},
-      header_{std::exchange(other.header_, nullptr)}
-#if defined(_WIN32)
-      ,
-      mapping_handle_{std::exchange(other.mapping_handle_, nullptr)}
-#endif
-{
-}
+      header_{std::exchange(other.header_, nullptr)} {}
 
 RegistryMapping& RegistryMapping::operator=(RegistryMapping&& other) noexcept {
   if (this != &other) {
@@ -460,57 +457,65 @@ RegistryMapping& RegistryMapping::operator=(RegistryMapping&& other) noexcept {
       ::munmap(header_, sizeof(RegistryHeader));
 #endif
     }
-#if defined(_WIN32)
-    if (mapping_handle_ != nullptr) {
-      ::CloseHandle(mapping_handle_);
-    }
-#endif
     path_ = std::move(other.path_);
     header_ = std::exchange(other.header_, nullptr);
-#if defined(_WIN32)
-    mapping_handle_ = std::exchange(other.mapping_handle_, nullptr);
-#endif
   }
   return *this;
 }
 
 void RegistryMapping::unlink(std::string_view path) {
-#if !defined(_WIN32)
-  ::shm_unlink(ShmObjectName(path).c_str());
+#if defined(_WIN32)
+  ::_unlink(RegistryBackingPath(ShmObjectName(path)).c_str());
 #else
-  static_cast<void>(path);
+  ::shm_unlink(ShmObjectName(path).c_str());
 #endif
 }
 
 void RegistryMapping::map(bool read_only, const RegistryTestHooks* test_hooks) {
   const std::size_t size = sizeof(RegistryHeader);
 #if defined(_WIN32)
-  const std::string win_name = talos::memory::Win32ShmObjectName(path_);
-  HANDLE handle = nullptr;
-  if (read_only) {
-    handle = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
-    if (handle == nullptr) {
-      throw std::runtime_error("registry OpenFileMappingA failed for " + path_);
+  const std::string backing_path = RegistryBackingPath(path_);
+  const DWORD access =
+      read_only ? GENERIC_READ : (GENERIC_READ | GENERIC_WRITE);
+  const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  const DWORD disposition = read_only ? OPEN_EXISTING : OPEN_ALWAYS;
+  HANDLE file =
+      ::CreateFileA(backing_path.c_str(), access, share, nullptr, disposition,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    throw std::runtime_error("registry open failed for " + path_);
+  }
+  LARGE_INTEGER file_size{};
+  if (::GetFileSizeEx(file, &file_size) == 0) {
+    ::CloseHandle(file);
+    throw std::runtime_error("registry size check failed for " + path_);
+  }
+  if (!read_only && static_cast<std::uint64_t>(file_size.QuadPart) < size) {
+    LARGE_INTEGER target{};
+    target.QuadPart = static_cast<LONGLONG>(size);
+    if (::SetFilePointerEx(file, target, nullptr, FILE_BEGIN) == 0 ||
+        ::SetEndOfFile(file) == 0) {
+      ::CloseHandle(file);
+      throw std::runtime_error("registry resize failed for " + path_);
     }
-  } else {
-    const std::uint64_t size64 = static_cast<std::uint64_t>(size);
-    handle = ::CreateFileMappingA(
-        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-        static_cast<DWORD>(size64 >> 32U),
-        static_cast<DWORD>(size64 & 0xFFFFFFFFULL), win_name.c_str());
-    if (handle == nullptr) {
-      throw std::runtime_error("registry CreateFileMappingA failed for " +
-                               path_);
-    }
+  } else if (read_only &&
+             static_cast<std::uint64_t>(file_size.QuadPart) < size) {
+    ::CloseHandle(file);
+    throw std::runtime_error("registry segment " + path_ + " is too small");
+  }
+  HANDLE mapping = ::CreateFileMappingA(
+      file, nullptr, read_only ? PAGE_READONLY : PAGE_READWRITE, 0, 0, nullptr);
+  ::CloseHandle(file);
+  if (mapping == nullptr) {
+    throw std::runtime_error("registry CreateFileMappingA failed for " + path_);
   }
   void* address = ::MapViewOfFile(
-      handle, read_only ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS, 0, 0, size);
+      mapping, read_only ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS, 0, 0, size);
+  ::CloseHandle(mapping);
   if (address == nullptr) {
-    ::CloseHandle(handle);
     throw std::runtime_error("registry MapViewOfFile failed for " + path_);
   }
   header_ = static_cast<RegistryHeader*>(address);
-  mapping_handle_ = handle;
   try {
     if (read_only) {
       ValidateInitialized(header_, path_);
@@ -519,9 +524,7 @@ void RegistryMapping::map(bool read_only, const RegistryTestHooks* test_hooks) {
     }
   } catch (...) {
     ::UnmapViewOfFile(header_);
-    ::CloseHandle(mapping_handle_);
     header_ = nullptr;
-    mapping_handle_ = nullptr;
     throw;
   }
 #else

@@ -180,9 +180,6 @@ class RegistryMapping {
   void map(bool read_only, const RegistryTestHooks* test_hooks);
   std::string path_;
   RegistryHeader* header_{nullptr};
-#if defined(_WIN32)
-  void* mapping_handle_{nullptr};
-#endif
 };
 
 void PrepareRegistry(std::string_view path = kRegistryPath,
