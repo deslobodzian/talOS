@@ -177,8 +177,8 @@ void SetClientSendBuffer(Socket* ws, double share_bytes_per_second) {
       ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF,
                    reinterpret_cast<const char*>(&send_buffer),
                    sizeof send_buffer) != 0) {
-    std::cerr << "client send buffer not set: WSA error "
-              << ::WSAGetLastError() << '\n';
+    std::cerr << "client send buffer not set: WSA error " << ::WSAGetLastError()
+              << '\n';
   }
 #else
   const int fd =

@@ -335,10 +335,10 @@ pid_t SpawnProcess(std::vector<std::string> args, std::string& error,
       inherit = TRUE;
     }
 
-    created = ::CreateProcessW(
-                  app_name_ptr, cmdline.data(), nullptr, nullptr, inherit,
-                  CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr,
-                  &si, &pi) != 0;
+    created =
+        ::CreateProcessW(app_name_ptr, cmdline.data(), nullptr, nullptr,
+                         inherit, CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP,
+                         nullptr, nullptr, &si, &pi) != 0;
     if (!created) create_err = ::GetLastError();
     if (pipe_write != nullptr) ::CloseHandle(pipe_write);
     pipe_write = nullptr;
@@ -486,9 +486,9 @@ std::string ExitReason(int status) {
   if (ProcessSignaled(status)) {
     return "signal " + SignalText(ProcessTermSignal(status));
   }
-  return "exit code " +
-         std::to_string(ProcessExitedNormally(status) ? ProcessExitCode(status)
-                                                      : -1);
+  return "exit code " + std::to_string(ProcessExitedNormally(status)
+                                           ? ProcessExitCode(status)
+                                           : -1);
 }
 
 SupervisionWakeup::SupervisionWakeup() {

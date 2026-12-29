@@ -25,7 +25,9 @@ inline constexpr int LOCK_UN = 8;
 
 int DefaultFlock(int fd, int operation);
 #else
-inline int DefaultFlock(int fd, int operation) { return ::flock(fd, operation); }
+inline int DefaultFlock(int fd, int operation) {
+  return ::flock(fd, operation);
+}
 #endif
 
 // Logical name keying the per-namespace session lock file

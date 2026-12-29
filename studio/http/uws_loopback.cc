@@ -92,8 +92,8 @@ std::filesystem::path ResolveFromInvocationDir(std::string_view path) {
 std::string BoundAddress(us_listen_socket_t* listener) {
   if (listener == nullptr) return "?";
 #ifdef _WIN32
-  const auto fd = reinterpret_cast<SOCKET>(us_socket_get_native_handle(
-      0, reinterpret_cast<us_socket_t*>(listener)));
+  const auto fd = reinterpret_cast<SOCKET>(
+      us_socket_get_native_handle(0, reinterpret_cast<us_socket_t*>(listener)));
 #else
   const auto fd = static_cast<int>(
       reinterpret_cast<std::intptr_t>(us_socket_get_native_handle(

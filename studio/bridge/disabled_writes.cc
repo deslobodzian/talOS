@@ -78,8 +78,8 @@ void WithMappedRtmsHeader(const std::string& segment, Fn&& fn) {
   const std::string win_name = talos::memory::Win32ShmObjectName(segment);
   HANDLE mapping = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
   if (mapping == nullptr) return;
-  void* mapped = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0,
-                                 sizeof(RTMSHeader));
+  void* mapped =
+      ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(RTMSHeader));
   if (mapped != nullptr) {
     const auto* header = static_cast<const RTMSHeader*>(mapped);
     if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) {

@@ -212,8 +212,8 @@ std::filesystem::path CurrentExecutablePath() {
 #ifdef _WIN32
   std::wstring buffer(MAX_PATH, L'\0');
   for (;;) {
-    const DWORD len = ::GetModuleFileNameW(
-        nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    const DWORD len = ::GetModuleFileNameW(nullptr, buffer.data(),
+                                           static_cast<DWORD>(buffer.size()));
     if (len == 0) return {};
     if (len < buffer.size()) {
       buffer.resize(len);
@@ -623,7 +623,8 @@ std::string ResolveBinary(const std::string& target_or_path,
     }
     return MaybeAppendExeSuffix("bazel-bin/external/" + repo + "/" + subpath);
   }
-  if (!target_or_path.starts_with("//")) return MaybeAppendExeSuffix(target_or_path);
+  if (!target_or_path.starts_with("//"))
+    return MaybeAppendExeSuffix(target_or_path);
   std::string subpath = target_or_path.substr(2);
   if (subpath.starts_with(':')) {
     subpath.erase(0, 1);

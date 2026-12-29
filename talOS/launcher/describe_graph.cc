@@ -7,10 +7,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <io.h>
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <io.h>
 #include <windows.h>
+// clang-format on
 #else
 #include <poll.h>
 #include <sys/wait.h>
@@ -291,7 +293,8 @@ bool ProbeDescribe(const std::vector<std::string>& args,
   std::thread reader_thread{[&] {
     char buffer[kProbeReadBufferBytes];
     for (;;) {
-      const int got = ::_read(answer, buffer, static_cast<unsigned>(sizeof(buffer)));
+      const int got =
+          ::_read(answer, buffer, static_cast<unsigned>(sizeof(buffer)));
       if (got < 0) {
         const std::lock_guard lock{read_mutex};
         read_error = std::string{"read() failed: "} + std::strerror(errno);
@@ -324,9 +327,8 @@ bool ProbeDescribe(const std::vector<std::string>& args,
         timed_out = true;
         break;
       }
-      const auto slice =
-          std::min<std::chrono::steady_clock::duration>(
-              deadline - now_tp, kWinStopPollSliceMs);
+      const auto slice = std::min<std::chrono::steady_clock::duration>(
+          deadline - now_tp, kWinStopPollSliceMs);
       if (read_cv.wait_for(lock, slice, [&] { return read_done; })) {
         error = std::move(read_error);
         break;
@@ -354,7 +356,7 @@ bool ProbeDescribe(const std::vector<std::string>& args,
     const int poll_ms = static_cast<int>(std::clamp<std::int64_t>(
         left.count(), 0, std::numeric_limits<int>::max()));
     // A negative active_stop_fd is ignored.
-    std::array<::pollfd, 2> waiting{
+    std::array< ::pollfd, 2> waiting{
         {{answer, POLLIN, 0}, {active_stop_fd, POLLIN, 0}}};
     const int ready = ::poll(waiting.data(), waiting.size(), poll_ms);
     if (ready < 0) {
@@ -455,9 +457,9 @@ std::string DeclaredGraphPath(const LauncherOptions& options) {
   const auto pid_str = std::to_string(::getpid());
 #endif
   const std::filesystem::path dir =
-      options.output_dir.empty()
-          ? std::filesystem::temp_directory_path() / ("talos_describe_" + pid_str)
-          : std::filesystem::path{options.output_dir};
+      options.output_dir.empty() ? std::filesystem::temp_directory_path() /
+                                       ("talos_describe_" + pid_str)
+                                 : std::filesystem::path{options.output_dir};
   return (dir / "declared_graph.json").string();
 }
 
@@ -584,16 +586,16 @@ std::vector<naming::Diagnostic> DescribeGraph(
       waiting[1].events = POLLRDNORM;
       count = 2;
     }
-    const int ready = ::WSAPoll(
-        waiting.data(), count,
-        static_cast<int>(options.studio_probe_grace.count()));
+    const int ready =
+        ::WSAPoll(waiting.data(), count,
+                  static_cast<int>(options.studio_probe_grace.count()));
     const bool answered_in_time =
         ready > 0 && (waiting[0].revents & POLLRDNORM) != 0;
     if (!answered_in_time) {
       WriteWinWakeByte(cut[1]);
     }
 #else
-    std::array<::pollfd, 2> waiting{
+    std::array< ::pollfd, 2> waiting{
         {{done[0], POLLIN, 0}, {stop_fd, POLLIN, 0}}};
     int ready = 0;
     do {

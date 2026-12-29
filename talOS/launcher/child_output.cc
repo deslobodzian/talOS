@@ -49,8 +49,8 @@ namespace {
 std::size_t WriteAll(int fd, std::string_view bytes) {
   while (!bytes.empty()) {
 #ifdef _WIN32
-    const unsigned int chunk = static_cast<unsigned int>(std::min<std::size_t>(
-        bytes.size(), std::numeric_limits<int>::max()));
+    const unsigned int chunk = static_cast<unsigned int>(
+        std::min<std::size_t>(bytes.size(), std::numeric_limits<int>::max()));
     const int wrote = ::_write(fd, bytes.data(), chunk);
     if (wrote < 0) return bytes.size();
 #else
@@ -86,10 +86,10 @@ uint64_t WriteLog(LogFile& file, const std::string& path, std::string bytes) {
   if (file.capped) return bytes.size();
   if (file.fd < 0) {
 #ifdef _WIN32
-    file.fd = ::_open(path.c_str(),
-                      _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY |
-                          _O_NOINHERIT,
-                      _S_IREAD | _S_IWRITE);
+    file.fd =
+        ::_open(path.c_str(),
+                _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT,
+                _S_IREAD | _S_IWRITE);
 #else
     file.fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
                      kLogFileMode);
@@ -437,8 +437,8 @@ void ChildOutput::ReadStreamWin(std::shared_ptr<Stream> stream) {
     HANDLE handle = reinterpret_cast<HANDLE>(raw);
     for (;;) {
       DWORD got = 0;
-      if (!::ReadFile(handle, buffer.data(),
-                      static_cast<DWORD>(buffer.size()), &got, nullptr) ||
+      if (!::ReadFile(handle, buffer.data(), static_cast<DWORD>(buffer.size()),
+                      &got, nullptr) ||
           got == 0) {
         break;
       }

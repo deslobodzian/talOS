@@ -5,9 +5,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// clang-format on
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -90,8 +92,8 @@ bool LoopbackPortHeld(int port) {
     const int reuse = 1;
     ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
                  reinterpret_cast<const char*>(&reuse), sizeof reuse);
-    const bool held =
-        ::bind(fd, address, length) != 0 && ::WSAGetLastError() == WSAEADDRINUSE;
+    const bool held = ::bind(fd, address, length) != 0 &&
+                      ::WSAGetLastError() == WSAEADDRINUSE;
     ::closesocket(fd);
     return held;
   };
@@ -149,8 +151,8 @@ std::optional<std::uint64_t> SegmentId(const std::string& segment) {
   HANDLE mapping = ::OpenFileMappingA(FILE_MAP_READ, FALSE, win_name.c_str());
   if (mapping == nullptr) return std::nullopt;
   std::optional<std::uint64_t> id;
-  void* mapped = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0,
-                                 sizeof(RTMSHeader));
+  void* mapped =
+      ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(RTMSHeader));
   if (mapped != nullptr) {
     const auto* header = static_cast<const RTMSHeader*>(mapped);
     if (header->magic.load(std::memory_order_acquire) == kRtmsMagic) {
@@ -495,8 +497,9 @@ void Bridge::sync_registry() {
     registry_sync.Reset();
     return;
   }
-  const RegistryIdentity current{static_cast<std::uint64_t>(before_stat.st_dev),
-                                 static_cast<std::uint64_t>(before_stat.st_ino)};
+  const RegistryIdentity current{
+      static_cast<std::uint64_t>(before_stat.st_dev),
+      static_cast<std::uint64_t>(before_stat.st_ino)};
   RegistrySyncProbe probe{
       .has_mapping = registry.has_value(),
       .observed_identity = current,
@@ -569,11 +572,11 @@ void Bridge::refresh_system() {
   }
   if (layout && !drive_clients.clients().empty()) refresh_drive_summary();
 
-  // The bridge is a participant, not a neutral observer: it holds a reader
-  // slot on the telemetry topic. Replace its own live registry row with
-  // self(), which carries exact forwarded/lapped/sequence counters and keeps
-  // studio_bridge visible even when the registry is unavailable, without
-  // duplicating studio_bridge in /system.json.
+    // The bridge is a participant, not a neutral observer: it holds a reader
+    // slot on the telemetry topic. Replace its own live registry row with
+    // self(), which carries exact forwarded/lapped/sequence counters and keeps
+    // studio_bridge visible even when the registry is unavailable, without
+    // duplicating studio_bridge in /system.json.
 #ifdef _WIN32
   const auto own_pid = static_cast<std::uint64_t>(::GetCurrentProcessId());
 #else

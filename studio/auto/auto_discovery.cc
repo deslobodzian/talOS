@@ -574,9 +574,9 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
   std::wstring cmdline = BuildWinCommandLine(argv_storage);
   std::wstring env_block = BuildWinEnvBlock(state.options.bundle_builder_env);
   PROCESS_INFORMATION pi{};
-  const BOOL ok = ::CreateProcessW(
-      app_name.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
-      CREATE_UNICODE_ENVIRONMENT, env_block.data(), nullptr, &si, &pi);
+  const BOOL ok = ::CreateProcessW(app_name.c_str(), cmdline.data(), nullptr,
+                                   nullptr, TRUE, CREATE_UNICODE_ENVIRONMENT,
+                                   env_block.data(), nullptr, &si, &pi);
   ::CloseHandle(wr_handle);
   if (!ok) {
     ::CloseHandle(rd_handle);
@@ -603,8 +603,8 @@ std::string ComputeConfigSha256(const WorkspaceState& state) {
     }
   });
 
-  const DWORD wait_rc =
-      ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>(kConfigHashTimeoutMs));
+  const DWORD wait_rc = ::WaitForSingleObject(
+      pi.hProcess, static_cast<DWORD>(kConfigHashTimeoutMs));
   bool timed_out = (wait_rc != WAIT_OBJECT_0);
   if (timed_out) {
     ::TerminateProcess(pi.hProcess, 1);

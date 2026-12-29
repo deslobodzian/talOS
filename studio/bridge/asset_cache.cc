@@ -217,8 +217,10 @@ void BridgeAssetCache::RefreshManifest(bool force) {
   key.size = static_cast<std::int64_t>(
       (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
       static_cast<std::uint64_t>(info.nFileSizeLow));
-  key.mtime_sec = static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
-  key.mtime_nsec = static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
+  key.mtime_sec =
+      static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
+  key.mtime_nsec =
+      static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
   key.ctime_sec = static_cast<std::int64_t>(info.ftCreationTime.dwHighDateTime);
   key.ctime_nsec = static_cast<std::int64_t>(info.ftCreationTime.dwLowDateTime);
 #else
@@ -258,10 +260,10 @@ void BridgeAssetCache::RefreshGlb(Entry& entry, const std::string& path,
   FileStatKey key{};
 #ifdef _WIN32
   const std::filesystem::path p{path};
-  HANDLE h = ::CreateFileW(
-      p.c_str(), FILE_READ_ATTRIBUTES,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE h =
+      ::CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   BY_HANDLE_FILE_INFORMATION info{};
   const bool ok =
       h != INVALID_HANDLE_VALUE && ::GetFileInformationByHandle(h, &info);
@@ -278,8 +280,10 @@ void BridgeAssetCache::RefreshGlb(Entry& entry, const std::string& path,
   key.size = static_cast<std::int64_t>(
       (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) |
       static_cast<std::uint64_t>(info.nFileSizeLow));
-  key.mtime_sec = static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
-  key.mtime_nsec = static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
+  key.mtime_sec =
+      static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime);
+  key.mtime_nsec =
+      static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
   key.ctime_sec = static_cast<std::int64_t>(info.ftCreationTime.dwHighDateTime);
   key.ctime_nsec = static_cast<std::int64_t>(info.ftCreationTime.dwLowDateTime);
 #else

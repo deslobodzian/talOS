@@ -54,7 +54,7 @@ struct LauncherOutput::State {
 #ifdef _WIN32
     HANDLE handle{INVALID_HANDLE_VALUE};
 #else
-    int fd{-1};           // A close-on-exec copy; -1 when unusable.
+    int fd{-1};  // A close-on-exec copy; -1 when unusable.
 #endif
     std::size_t chunk{};  // Bytes per write (PIPE_BUF for a pipe or socket).
     const char* name{""};
@@ -401,10 +401,10 @@ void LauncherOutput::State::DescriptorLoop() {
             descriptor.pending.clear();
             written[i] = 0;
             if (descriptor.dropped != 0) {
-              batch[i] += detail::DropNote(batch[i], descriptor.dropped,
-                                           std::string{"the launcher's "} +
-                                               descriptor.name +
-                                               " fell behind");
+              batch[i] +=
+                  detail::DropNote(batch[i], descriptor.dropped,
+                                   std::string{"the launcher's "} +
+                                       descriptor.name + " fell behind");
               if (!file_path.empty() && !abandoned) {
                 NoteInFile("[launcher] " + std::to_string(descriptor.dropped) +
                            " bytes for the launcher's " + descriptor.name +

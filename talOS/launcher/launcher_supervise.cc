@@ -271,7 +271,8 @@ void Launcher::Supervise(SessionManifest& manifest,
         }
       }
       int status = 0;
-      if (WaitProcess(proc.pid, &status, /*no_hang=*/true) != proc.pid) continue;
+      if (WaitProcess(proc.pid, &status, /*no_hang=*/true) != proc.pid)
+        continue;
       FinishProcessGroup(proc.pid);
       CheckBridgeProtocol(proc, launch, status_observer);
       // The run's counts as it ended, before EndRun closes the run. Observers

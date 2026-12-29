@@ -90,8 +90,7 @@ std::optional<StudioConfigWriteTarget> ResolveStudioConfigWriteTarget(
           IsStrictlyInsideDir(canonical_ws, canonical_cfg)) {
         const fs::path canonical_parent = canonical_cfg.parent_path();
         if (!HasBundleManifestNear(canonical_parent) &&
-            IsWritablePath(canonical_cfg) &&
-            IsWritablePath(canonical_parent)) {
+            IsWritablePath(canonical_cfg) && IsWritablePath(canonical_parent)) {
           return StudioConfigWriteTarget{canonical_cfg.string(),
                                          canonical_parent.string()};
         }

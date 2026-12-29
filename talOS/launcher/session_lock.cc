@@ -90,7 +90,8 @@ int DefaultFlock(int fd, int operation) {
       errno = EWOULDBLOCK;
     } else if (err == ERROR_NOT_SUPPORTED || err == ERROR_INVALID_FUNCTION) {
       errno = ENOTSUP;
-    } else if (err == ERROR_NO_MORE_FILES || err == ERROR_SHARING_BUFFER_EXCEEDED) {
+    } else if (err == ERROR_NO_MORE_FILES ||
+               err == ERROR_SHARING_BUFFER_EXCEEDED) {
       errno = ENOLCK;
     } else {
       errno = EACCES;
@@ -175,9 +176,10 @@ std::optional<SessionLock> SessionLock::AcquireOnce(const std::string& path,
   const int lock_err = errno;
   CloseFd(fd);
   if (lock_err == EWOULDBLOCK || lock_err == EACCES) {
-    error = "another launcher is running a session in this shared-memory "
-            "namespace (" +
-            path + "); starting a second would remove its topics. Stop it first";
+    error =
+        "another launcher is running a session in this shared-memory "
+        "namespace (" +
+        path + "); starting a second would remove its topics. Stop it first";
   } else {
     error =
         "cannot lock the session lock " + path + ": " + std::strerror(lock_err);

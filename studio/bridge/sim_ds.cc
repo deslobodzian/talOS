@@ -7,9 +7,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// clang-format on
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -82,7 +84,8 @@ bool MtimeSettled(std::int64_t mtime_sec, std::int64_t mtime_nsec) noexcept {
       (static_cast<std::uint64_t>(now_ft.dwHighDateTime) << 32) |
       static_cast<std::uint64_t>(now_ft.dwLowDateTime);
   const std::uint64_t file_100ns =
-      (static_cast<std::uint64_t>(static_cast<std::uint32_t>(mtime_sec)) << 32) |
+      (static_cast<std::uint64_t>(static_cast<std::uint32_t>(mtime_sec))
+       << 32) |
       static_cast<std::uint64_t>(static_cast<std::uint32_t>(mtime_nsec));
   if (now_100ns < file_100ns) return false;
   constexpr std::uint64_t kSettle100Ns =
@@ -330,10 +333,10 @@ bool FieldGlbAvailable(const std::filesystem::path& path,
     return false;
   }
 #ifdef _WIN32
-  HANDLE handle = ::CreateFileW(
-      path.c_str(), GENERIC_READ,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE handle =
+      ::CreateFileW(path.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE) return false;
   if (::GetFileType(handle) != FILE_TYPE_DISK) {
     ::CloseHandle(handle);
@@ -345,9 +348,8 @@ bool FieldGlbAvailable(const std::filesystem::path& path,
     ::CloseHandle(handle);
     return false;
   }
-  const auto size =
-      (static_cast<std::uintmax_t>(info.nFileSizeHigh) << 32) |
-      static_cast<std::uintmax_t>(info.nFileSizeLow);
+  const auto size = (static_cast<std::uintmax_t>(info.nFileSizeHigh) << 32) |
+                    static_cast<std::uintmax_t>(info.nFileSizeLow);
   if (size < kMinFieldGlbBytes || size > max_bytes) {
     ::CloseHandle(handle);
     return false;

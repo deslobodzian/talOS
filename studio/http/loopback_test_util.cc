@@ -7,9 +7,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// clang-format on
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -257,8 +259,7 @@ std::string ExchangeLoopbackTcp(std::uint16_t port, std::string_view raw,
   std::size_t hdr_end = std::string::npos;
   std::size_t expected_length = 0;
   for (;;) {
-    const int n =
-        ::recv(fd.sock, buf.data(), static_cast<int>(buf.size()), 0);
+    const int n = ::recv(fd.sock, buf.data(), static_cast<int>(buf.size()), 0);
     if (n <= 0) break;
     response.append(buf.data(), static_cast<std::size_t>(n));
     if (stop_at_content_length) {
@@ -391,7 +392,8 @@ ScopedServerProcess::ScopedServerProcess(ScopedServerProcess&& other) noexcept
       exit_status_(other.exit_status_),
       port_(std::exchange(other.port_, 0)),
       listening_line_(std::move(other.listening_line_)),
-      stderr_output_(std::move(other.stderr_output_)) {}
+      stderr_output_(std::move(other.stderr_output_)) {
+}
 
 ScopedServerProcess& ScopedServerProcess::operator=(
     ScopedServerProcess&& other) noexcept {
@@ -498,9 +500,9 @@ bool ScopedServerProcess::Start(const ServerProcessOptions& options) {
   }
 
   PROCESS_INFORMATION pi{};
-  const BOOL ok = ::CreateProcessW(app_name_ptr, cmdline.data(), nullptr,
-                                   nullptr, TRUE, creation_flags, env_ptr,
-                                   nullptr, &si, &pi);
+  const BOOL ok =
+      ::CreateProcessW(app_name_ptr, cmdline.data(), nullptr, nullptr, TRUE,
+                       creation_flags, env_ptr, nullptr, &si, &pi);
   ::CloseHandle(stdout_wr);
   if (stderr_wr != nullptr) ::CloseHandle(stderr_wr);
   if (!ok) {

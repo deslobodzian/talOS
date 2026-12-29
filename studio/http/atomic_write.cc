@@ -144,8 +144,8 @@ AtomicWriteOutcome AtomicWriteRegularFile(const std::filesystem::path& target,
   std::size_t written_total = 0;
   while (written_total < content.size()) {
     const std::size_t remaining = content.size() - written_total;
-    const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(
-        remaining, std::numeric_limits<DWORD>::max()));
+    const DWORD chunk = static_cast<DWORD>(
+        std::min<std::size_t>(remaining, std::numeric_limits<DWORD>::max()));
     DWORD wrote = 0;
     if (!::WriteFile(file.handle, content.data() + written_total, chunk, &wrote,
                      nullptr) ||

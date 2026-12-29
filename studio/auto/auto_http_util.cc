@@ -7,9 +7,11 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+// clang-format off
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+// clang-format on
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -443,8 +445,8 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
     if (!candidate.valid()) continue;
     u_long nonblock = 1;
     if (::ioctlsocket(candidate.s, FIONBIO, &nonblock) != 0) continue;
-    const int rc = ::connect(candidate.s, ai->ai_addr,
-                             static_cast<int>(ai->ai_addrlen));
+    const int rc =
+        ::connect(candidate.s, ai->ai_addr, static_cast<int>(ai->ai_addrlen));
     if (rc == 0) {
       sock.reset(candidate.release());
       break;
@@ -468,7 +470,8 @@ RawManifestFetch FetchRobotManifestRaw(std::string_view target, int timeout_ms,
           sock.reset(candidate.release());
           break;
         }
-        last_connect_err = "connect failed: WSA error " + std::to_string(so_err);
+        last_connect_err =
+            "connect failed: WSA error " + std::to_string(so_err);
       } else if (prc == 0) {
         last_connect_err = "timed out connecting to " + std::string(target);
       } else {

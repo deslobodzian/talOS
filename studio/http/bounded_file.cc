@@ -63,10 +63,10 @@ BoundedFileResult ReadBoundedFile(const std::filesystem::path& path,
   if (!options.follow_symlinks) {
     flags |= FILE_FLAG_OPEN_REPARSE_POINT;
   }
-  const ScopedWinHandle opened{::CreateFileW(
-      path.c_str(), GENERIC_READ,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-      OPEN_EXISTING, flags, nullptr)};
+  const ScopedWinHandle opened{
+      ::CreateFileW(path.c_str(), GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, flags, nullptr)};
   if (!opened.valid()) {
     return {.status = BoundedFileStatus::kNotFound,
             .error = "cannot open file"};
@@ -86,8 +86,7 @@ BoundedFileResult ReadBoundedFile(const std::filesystem::path& path,
   }
   if (!options.follow_symlinks &&
       (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-    return {.status = BoundedFileStatus::kNotFound,
-            .error = "symlink refused"};
+    return {.status = BoundedFileStatus::kNotFound, .error = "symlink refused"};
   }
   const auto stat_size =
       (static_cast<std::uintmax_t>(info.nFileSizeHigh) << 32) |
