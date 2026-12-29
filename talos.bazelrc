@@ -96,7 +96,6 @@ build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 # /O* flags are stripped automatically by SystemCore's Windows GCC wrapper when
 # cross-compiling with --config=systemcore.
 build:windows --enable_runfiles
-build:windows --experimental_shortened_obj_file_path=true
 build:windows --cxxopt=/std:c++latest --cxxopt=/EHsc --cxxopt=/O1
 build:windows --host_cxxopt=/std:c++latest --host_cxxopt=/EHsc --host_cxxopt=/O1
 build:windows --copt=-DCCD_STATIC_DEFINE --copt=-DNOMINMAX --copt=-D_CRT_SECURE_NO_WARNINGS
