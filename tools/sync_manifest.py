@@ -136,8 +136,10 @@ def _resolved(root, config, overrides=None, available=None,
               timeout=RESOLVER_TIMEOUT_SECONDS):
     """Call the runtime resolver, supplying pending files without editing disk."""
     resolver = runfiles.Create()
-    tool = resolver.Rlocation(
-        (resolver.CurrentRepository() or "_main") + "/talOS/configuration/resolve")
+    base = (resolver.CurrentRepository() or "_main") + "/talOS/configuration/resolve"
+    tool = resolver.Rlocation(base)
+    if (not tool or not os.path.isfile(tool)) and os.name == "nt":
+        tool = resolver.Rlocation(base + ".exe")
     if not tool or not os.path.isfile(tool):
         raise ManifestError("configuration resolver is missing from Bazel runfiles")
     with tempfile.TemporaryDirectory() as overlay:
@@ -301,7 +303,7 @@ def write(root, config):
                 return False
     except OSError:
         pass
-    with open(path, "w", encoding="utf-8") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return True
 
