@@ -63,3 +63,10 @@ alias(
         "//conditions:default": "@flatbuffers//:flatc",
     }),
 )
+
+# Pure-Python FlatBuffers 25.9.23 runtime for talos_messages *_py libraries
+# (platform-independent; does not depend on rules_python's global pip hub).
+alias(
+    name = "flatbuffers_py",
+    actual = "@flatbuffers_py//:flatbuffers",
+)

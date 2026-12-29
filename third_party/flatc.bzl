@@ -23,6 +23,18 @@ package(default_visibility = ["//visibility:public"])
 exports_files(["flatc.exe"])
 """
 
+_FLATBUFFERS_PY_BUILD_FILE_CONTENT = """\
+load("@rules_python//python:defs.bzl", "py_library")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "flatbuffers",
+    srcs = glob(["flatbuffers/**/*.py"]),
+    imports = ["."],
+)
+"""
+
 def _flatc_ext_impl(_module_ctx):
     http_archive(
         name = "flatc_linux_x86_64",
@@ -48,6 +60,19 @@ def _flatc_ext_impl(_module_ctx):
         sha256 = "3d6383193ecd274f5de544a6e03464a87f581befb9fc1dda9cf508fa3cce3127",
         urls = [
             "https://github.com/google/flatbuffers/releases/download/v{v}/Windows.flatc.binary.zip".format(v = _FLATC_VERSION),
+        ],
+    )
+    # Pure-Python FlatBuffers 25.9.23 wheel (same version and SHA-256 as
+    # talOS/python/requirements.txt). Using http_archive directly avoids
+    # evaluating rules_python's global pip hub (which fails on transitive
+    # grpc Python 3.9 hubs on Windows ARM64) just to build *_messages_py.
+    http_archive(
+        name = "flatbuffers_py",
+        build_file_content = _FLATBUFFERS_PY_BUILD_FILE_CONTENT,
+        sha256 = "255538574d6cb6d0a79a17ec8bc0d30985913b87513a01cce8bcdb6b4c44d0e2",
+        type = "zip",
+        urls = [
+            "https://files.pythonhosted.org/packages/ee/1b/00a78aa2e8fbd63f9af08c9c19e6deb3d5d66b4dda677a0f61654680ee89/flatbuffers-{v}-py2.py3-none-any.whl".format(v = _FLATC_VERSION),
         ],
     )
 

@@ -96,10 +96,6 @@ build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 # /O* flags are stripped automatically by SystemCore's Windows GCC wrapper when
 # cross-compiling with --config=systemcore.
 build:windows --enable_runfiles
-# Pure-Starlark pip marker evaluation avoids requiring a Python 3.9 host
-# interpreter for transitive deps (grpc_python_dependencies) on Windows ARM64,
-# where standalone Python builds start at 3.11.
-build:windows --repo_env=RULES_PYTHON_ENABLE_PIPSTAR=1
 build:windows --cxxopt=/std:c++latest --cxxopt=/EHsc --cxxopt=/O1
 build:windows --host_cxxopt=/std:c++latest --host_cxxopt=/EHsc --host_cxxopt=/O1
 build:windows --copt=-DCCD_STATIC_DEFINE --copt=-DNOMINMAX --copt=-DNOGDI --copt=-DWIN32_LEAN_AND_MEAN --copt=-D_CRT_SECURE_NO_WARNINGS

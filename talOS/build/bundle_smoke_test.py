@@ -42,6 +42,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -178,20 +179,35 @@ def python_venvs(bundle_dir: str, node: Mapping[str, object]) -> list[str]:
 
 
 def chmod_dirs_writable(root: str) -> None:
-    """Restore write permission on non-symlink directories under `root`."""
+    """Restore write permission on non-symlink directories and files under `root`."""
     if os.path.isdir(root) and not os.path.islink(root):
         os.chmod(root, 0o755)
-    for parent, dirs, _ in os.walk(root):
+    for parent, dirs, files in os.walk(root):
         for name in dirs:
             path = os.path.join(parent, name)
             if not os.path.islink(path):
                 os.chmod(path, 0o755)
+        for name in files:
+            path = os.path.join(parent, name)
+            if not os.path.islink(path):
+                try:
+                    os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR)
+                except OSError:
+                    pass
+
+
+def _rmtree_onerror(func, path, _exc_info) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        raise
 
 
 def remove_readonly_tree(tree: str) -> None:
-    """Remove a directory tree whose directories may be read-only."""
+    """Remove a directory tree whose directories or files may be read-only."""
     chmod_dirs_writable(tree)
-    shutil.rmtree(tree)
+    shutil.rmtree(tree, onerror=_rmtree_onerror)
 
 
 def _copy_tree_best_effort(src: str, dst: str) -> None:
