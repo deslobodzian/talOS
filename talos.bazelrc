@@ -98,8 +98,8 @@ build:macos --macos_minimum_os=13.4 --host_macos_minimum_os=13.4
 build:windows --enable_runfiles
 build:windows --cxxopt=/std:c++latest --cxxopt=/EHsc --cxxopt=/O1
 build:windows --host_cxxopt=/std:c++latest --host_cxxopt=/EHsc --host_cxxopt=/O1
-build:windows --copt=-DCCD_STATIC_DEFINE --copt=-DNOMINMAX --copt=-D_CRT_SECURE_NO_WARNINGS
-build:windows --host_copt=-DNOMINMAX --host_copt=-D_CRT_SECURE_NO_WARNINGS
+build:windows --copt=-DCCD_STATIC_DEFINE --copt=-DNOMINMAX --copt=-DNOGDI --copt=-DWIN32_LEAN_AND_MEAN --copt=-D_CRT_SECURE_NO_WARNINGS
+build:windows --host_copt=-DNOMINMAX --host_copt=-DNOGDI --host_copt=-DWIN32_LEAN_AND_MEAN --host_copt=-D_CRT_SECURE_NO_WARNINGS
 build:windows --per_file_copt=external/(?:.*[+~])?(mujoco|ccd)[+]?/.*[.]c$@/O2
 build:windows --per_file_copt=external/(?:.*[+~])?mujoco[+]?/(plugin|src/(batch|render|ui|user|xml))/.*$@/Od
 build:windows --per_file_copt=external/(?:.*[+~])?mujoco[+]?/src/engine/engine_(io|print|vis_.*)[.]c$@/Od
