@@ -290,6 +290,44 @@ class WebPrebuiltTest(unittest.TestCase):
             _write_tree(web_dir, {"src/main.ts": "console.log('changed');\n"})
             self.assertFalse(web_prebuilt.theia_dist_is_current(web_dir))
 
+    # REQ-OPS-56: Windows/macOS urllib SSL failures fall back cleanly to system curl.
+    def test_download_falls_back_to_curl_on_urllib_error(self):
+        payload = b"fake-tar-gz-bytes"
+        fake_proc = mock.Mock(returncode=0, stdout=payload, stderr=b"")
+        with (
+            mock.patch.object(
+                web_prebuilt.urllib.request,
+                "urlopen",
+                side_effect=web_prebuilt.urllib.error.URLError("SSL cert verify failed"),
+            ),
+            mock.patch.object(web_prebuilt.shutil, "which", return_value="/usr/bin/curl"),
+            mock.patch.object(web_prebuilt.subprocess, "run", return_value=fake_proc) as run_mock,
+        ):
+            data, err = web_prebuilt._download_bytes("https://example.invalid/studio.tar.gz")
+        self.assertEqual(data, payload)
+        self.assertEqual(err, "")
+        self.assertEqual(run_mock.call_args[0][0][0], "/usr/bin/curl")
+
+    # REQ-DEV-12: Windows bazel resolution checks PATH, bazelisk, and C:\tools\bazel.exe.
+    def test_resolve_bazel_exe_windows_fallbacks(self):
+        with (
+            mock.patch.object(robot_workspace.os, "name", "nt"),
+            mock.patch.object(robot_workspace.shutil, "which", side_effect=[None, None]),
+            mock.patch.object(robot_workspace.os.path, "isfile", return_value=True),
+        ):
+            self.assertEqual(
+                robot_workspace.resolve_bazel_exe(),
+                robot_workspace.WINDOWS_BAZEL_DEFAULT_EXE,
+            )
+
+        with (
+            mock.patch.object(robot_workspace.os, "name", "nt"),
+            mock.patch.object(robot_workspace.shutil, "which", side_effect=[None, None]),
+            mock.patch.object(robot_workspace.os.path, "isfile", return_value=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "bazel not found on PATH"):
+                robot_workspace.resolve_bazel_exe()
+
 
 if __name__ == "__main__":
     unittest.main()

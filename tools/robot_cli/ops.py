@@ -610,7 +610,8 @@ def cmd_sim(args: argparse.Namespace, repo_dir: str) -> int:
     # discard Bazel's analysis cache or recompile @talos/@mujoco twice.
     # Pass `--opt` when -O3 profiling is explicitly desired.
     use_opt = bool(getattr(args, "opt", False))
-    cmd = ["bazel", "run"] + (["--config=opt"] if use_opt else []) + ["//:sim"]
+    bazel_exe = workspace.resolve_bazel_exe()
+    cmd = [bazel_exe, "run"] + (["--config=opt"] if use_opt else []) + ["//:sim"]
     if sim_args:
         cmd.append("--")
         cmd.extend(sim_args)
@@ -641,7 +642,7 @@ def cmd_review(args: argparse.Namespace, repo_dir: str) -> int:
         library_dir = local_logs if os.path.isdir(local_logs) else DEFAULT_LOCAL_LOG_DIR
     library_dir = os.path.abspath(library_dir)
 
-    cmd = ["bazel", "run", "//studio/review:studio_review", "--", "--library", library_dir]
+    cmd = [workspace.resolve_bazel_exe(), "run", "//studio/review:studio_review", "--", "--library", library_dir]
     if port is not None:
         cmd.extend(["--port", str(port)])
     display_port = port if port is not None else DEFAULT_REVIEW_PORT

@@ -25,6 +25,7 @@ import io
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.error
@@ -58,7 +59,7 @@ THEIA_FIXED_INPUTS: Tuple[str, ...] = (
     "vite.config.ts",
 )
 
-FETCH_TIMEOUT_S = 15.0
+FETCH_TIMEOUT_S = 30.0
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
 MAX_EXTRACTED_FILES = 2048
@@ -199,7 +200,39 @@ def _safe_extract_tar_gz(archive_bytes: bytes, dest_dir: str) -> None:
                 shutil.copyfileobj(src, out_fh)
 
 
-def _download_bytes(url: str, timeout_s: float = FETCH_TIMEOUT_S) -> Optional[bytes]:
+def _download_with_curl(url: str, timeout_s: float) -> Tuple[Optional[bytes], str]:
+    """Fallback downloader using system `curl` (native OS TLS certs on Windows/macOS)."""
+    curl_exe = shutil.which("curl")
+    if not curl_exe:
+        return None, "curl not found"
+    try:
+        proc = subprocess.run(
+            [
+                curl_exe,
+                "-fsSL",
+                "--max-time",
+                str(max(1, int(timeout_s))),
+                "--max-filesize",
+                str(MAX_ARCHIVE_BYTES),
+                "--",
+                url,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s + 5.0,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+    if proc.returncode != 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        return None, err or f"curl exited {proc.returncode}"
+    if len(proc.stdout) > MAX_ARCHIVE_BYTES:
+        return None, f"archive exceeds {MAX_ARCHIVE_BYTES} bytes limit"
+    return proc.stdout, ""
+
+
+def _download_bytes(url: str, timeout_s: float = FETCH_TIMEOUT_S) -> Tuple[Optional[bytes], str]:
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "talos-robot-cli/1.0"},
@@ -216,9 +249,19 @@ def _download_bytes(url: str, timeout_s: float = FETCH_TIMEOUT_S) -> Optional[by
                 if total > MAX_ARCHIVE_BYTES:
                     raise ValueError(f"archive exceeds {MAX_ARCHIVE_BYTES} bytes limit")
                 chunks.append(buf)
-            return b"".join(chunks)
-    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError):
-        return None
+            return b"".join(chunks), ""
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
+        urllib_err = str(exc)
+        # On Windows / macOS python.org installs, Python's bundled OpenSSL can
+        # miss OS CA certificates or WinHTTP proxy settings; fall back to system
+        # curl (Windows SChannel / macOS SecureTransport) when available.
+        if not isinstance(exc, urllib.error.HTTPError):
+            curl_data, curl_err = _download_with_curl(url, timeout_s)
+            if curl_data is not None:
+                return curl_data, ""
+            if curl_err and curl_err != "curl not found":
+                return None, f"urllib: {urllib_err}; curl: {curl_err}"
+        return None, urllib_err
 
 
 def _allow_default_network_fetch(override_env: str) -> bool:
@@ -249,8 +292,12 @@ def _fetch_into_cache(
 
     url = url_base.rstrip("/") + "/" + archive_name
     config.say(f"fetching prebuilt {kind} web UI ({expected_stamp[:12]}...) from {url}")
-    data = _download_bytes(url)
+    data, download_err = _download_bytes(url)
     if data is None:
+        config.warn(
+            f"could not fetch prebuilt {kind} web UI ({download_err}); "
+            "falling back to local build"
+        )
         return None
 
     os.makedirs(cache_parent, exist_ok=True)

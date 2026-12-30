@@ -327,7 +327,7 @@ def cmd_auto(args: argparse.Namespace, repo_dir: str) -> int:
         )
 
     cmd = [
-        "bazel", "run", "//studio/auto:auto_builder", "--",
+        workspace.resolve_bazel_exe(), "run", "//studio/auto:auto_builder", "--",
         *builder_args,
         "--port", str(port),
     ]

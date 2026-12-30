@@ -6,6 +6,7 @@ Strictly Python 3.9+ stdlib syntax.
 import ast
 import importlib.util
 import os
+import shutil
 import struct
 import subprocess
 from typing import List, Optional, Tuple
@@ -161,6 +162,33 @@ def _studio_web_is_current(studio_web: str, talos_dir: str) -> bool:
         return False
 
 
+WINDOWS_BAZEL_DEFAULT_EXE = r"C:\tools\bazel.exe"
+
+
+def resolve_bazel_exe() -> str:
+    """Resolve the Bazel/Bazelisk executable across POSIX and Windows.
+
+    On Windows, `subprocess.run(["bazel", ...])` fails with WinError 2 if
+    `bazel` is a `.cmd`/`.bat` shim, only `bazelisk` is installed, or
+    `setup.py` just placed `C:\\tools\\bazel.exe` before the shell restarted.
+    """
+    if os.name == "nt":
+        found = shutil.which("bazel") or shutil.which("bazelisk")
+        if found:
+            return found
+        if os.path.isfile(WINDOWS_BAZEL_DEFAULT_EXE):
+            return WINDOWS_BAZEL_DEFAULT_EXE
+        raise RuntimeError(
+            "bazel not found on PATH; run `python talos\\tools\\setup.py` "
+            "and open a new PowerShell window"
+        )
+    if shutil.which("bazel") is not None:
+        return "bazel"
+    if shutil.which("bazelisk") is not None:
+        return "bazelisk"
+    return "bazel"
+
+
 def _ensure_studio_web_built(repo_abs: str, siblings: List[str], no_studio: bool = False) -> None:
     if no_studio:
         return
@@ -178,7 +206,7 @@ def _ensure_studio_web_built(repo_abs: str, siblings: List[str], no_studio: bool
         config.say(f"Studio web pages ready from prebuilt cache ({cached})")
         return
     config.say(f"building //studio:web_dist in {talos_dir}")
-    p = subprocess.run(["bazel", "build", "//studio:web_dist"], cwd=talos_dir)
+    p = subprocess.run([resolve_bazel_exe(), "build", "//studio:web_dist"], cwd=talos_dir)
     if p.returncode != 0:
         raise RuntimeError("failed to build //studio:web_dist")
 

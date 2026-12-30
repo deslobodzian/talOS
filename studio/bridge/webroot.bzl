@@ -117,7 +117,7 @@ def _prebuilt_cache_dir(rctx, expected_stamp):
         home = rctx.os.environ.get("HOME", "").strip() or rctx.os.environ.get("USERPROFILE", "").strip()
         if not home:
             return None
-        cache_root = home + "/.cache/talos-web"
+        cache_root = home.replace("\\", "/") + "/.cache/talos-web"
     return rctx.path(cache_root + "/studio/" + expected_stamp)
 
 def _has_valid_pages(rctx, folder, expected_stamp):

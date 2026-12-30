@@ -198,12 +198,13 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
         if mode == "push":
             cfg_str = " ".join(bazel_configs)
             config.say(f"building {cfg['bundle']} locally ({cfg_str})")
-            p = subprocess.run(["bazel", "build"] + bazel_configs + [cfg["bundle"]], cwd=repo_abs)
+            bazel_exe = workspace.resolve_bazel_exe()
+            p = subprocess.run([bazel_exe, "build"] + bazel_configs + [cfg["bundle"]], cwd=repo_abs)
             if p.returncode != 0:
                 config.fail("local bazel build failed")
                 return 1
             cq = subprocess.run(
-                ["bazel", "cquery"] + bazel_configs + ["--output=files", cfg["bundle"]],
+                [bazel_exe, "cquery"] + bazel_configs + ["--output=files", cfg["bundle"]],
                 cwd=repo_abs, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             rel_out = cq.stdout.splitlines()[0].strip() if cq.stdout.strip() else ""
