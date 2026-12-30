@@ -1513,11 +1513,28 @@ py_library(
         "robot_cli/systemcore.py",
         "robot_cli/systemcore_health.py",
         "robot_cli/transport.py",
+        "robot_cli/web_prebuilt.py",
         "robot_cli/workspace.py",
         "setup.py",
     ],
     deps = [
         ":remote_agent_lib",
+        "@rules_python//python/runfiles",
+    ],
+)
+
+# Prebuilt Studio and Theia web bundle fetcher unit tests (REQ-OPS-56).
+py_test(
+    name = "web_prebuilt_test",
+    size = "small",
+    srcs = ["robot_cli/web_prebuilt_test.py"],
+    data = [
+        "//studio/bridge:webroot_stamp.py",
+    ],
+    legacy_create_init = False,
+    main = "robot_cli/web_prebuilt_test.py",
+    deps = [
+        ":robot_cli_lib",
         "@rules_python//python/runfiles",
     ],
 )

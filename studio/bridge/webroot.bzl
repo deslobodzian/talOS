@@ -107,6 +107,30 @@ def _watch_and_stamp_talos(rctx, talos_root, stamp_tool):
         fail("studio_web: unexpected stamp from %s: %r" % (stamp_tool, stamped.stdout))
     return expected
 
+def _prebuilt_cache_dir(rctx, expected_stamp):
+    """Return the shared prebuilt Studio web cache dir for `expected_stamp`, or None."""
+    no_prebuilt = rctx.os.environ.get("TALOS_NO_PREBUILT_WEB", "").strip().lower()
+    if no_prebuilt in ("1", "true", "yes", "on"):
+        return None
+    cache_root = rctx.os.environ.get("TALOS_PREBUILT_WEB_CACHE", "").strip()
+    if not cache_root:
+        home = rctx.os.environ.get("HOME", "").strip() or rctx.os.environ.get("USERPROFILE", "").strip()
+        if not home:
+            return None
+        cache_root = home + "/.cache/talos-web"
+    return rctx.path(cache_root + "/studio/" + expected_stamp)
+
+def _has_valid_pages(rctx, folder, expected_stamp):
+    """Return True iff `folder` holds index.html, drive.html and matching STUDIO_STAMP.txt."""
+    pages = [folder.get_child("index.html"), folder.get_child("drive.html")]
+    stamp_file = folder.get_child(_STAMP)
+    for page in pages:
+        rctx.watch(page)
+    rctx.watch(stamp_file)
+    if not all([page.exists for page in pages]) or not stamp_file.exists:
+        return False
+    return _parse_stamp_line(rctx.read(stamp_file)) == expected_stamp
+
 def _studio_web_impl(rctx):
     talos_root = rctx.path(rctx.attr._talos_module).dirname
     stamp_tool = rctx.path(rctx.attr._stamp_tool)
@@ -125,14 +149,18 @@ def _studio_web_impl(rctx):
         rctx.watch(page)
     rctx.watch(stamp_file)
     built = all([page.exists for page in pages])
-    if not built:
-        rctx.file("dist/" + _NOT_BUILT, _not_built_text(rctx, path) + "\n")
-        state = ", not built yet"
+    actual_stamp = _parse_stamp_line(rctx.read(stamp_file)) if (built and stamp_file.exists) else ""
+    if built and actual_stamp == expected_stamp:
+        rctx.symlink(folder, "dist")
+        state = ""
     else:
-        actual_stamp = _parse_stamp_line(rctx.read(stamp_file)) if stamp_file.exists else ""
-        if actual_stamp == expected_stamp:
-            rctx.symlink(folder, "dist")
-            state = ""
+        cached = _prebuilt_cache_dir(rctx, expected_stamp)
+        if cached != None and _has_valid_pages(rctx, cached, expected_stamp):
+            rctx.symlink(cached, "dist")
+            state = " (prebuilt cache)"
+        elif not built:
+            rctx.file("dist/" + _NOT_BUILT, _not_built_text(rctx, path) + "\n")
+            state = ", not built yet"
         else:
             actual_desc = actual_stamp if actual_stamp else "(missing %s)" % _STAMP
             rebuild = _rebuild_command(rctx, path, talos_root)
@@ -173,7 +201,13 @@ studio_web = repository_rule(
             default = Label("//:MODULE.bazel"),
         ),
     },
-    doc = "The folder of Studio's built pages as `:files`; until both " +
+    environ = [
+        "HOME",
+        "USERPROFILE",
+        "TALOS_PREBUILT_WEB_CACHE",
+        "TALOS_NO_PREBUILT_WEB",
+    ],
+    doc = "The folder of Studio's built pages as `:files`; prefers local " +
           "index.html and drive.html exist there, only NOT_BUILT.txt, naming " +
           "the talOS checkout to build them in; when built pages exist with a " +
           "missing or mismatched STUDIO_STAMP.txt, only STALE.txt so " +

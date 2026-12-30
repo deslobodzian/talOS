@@ -3,11 +3,9 @@
 import %workspace%/talos.bazelrc
 
 # What follows is this checkout's own.
-
-# Share compiled artifacts across worktrees, tools/prepush.sh, and tools/tidy.sh.
-# Explicit --disk_cache flags (e.g. prepush.sh) and user ~/.bazelrc take precedence.
-build --disk_cache=~/.cache/talos-bazel-disk
-build --experimental_disk_cache_gc_max_size=40G
+# Shared local disk cache (~/.cache/talos-bazel-disk, 40G) is configured in
+# talos.bazelrc so every dependent robot repository shares it automatically;
+# build:gcp clears it below for ephemeral Cloud Spot VMs.
 
 # --config=release records this checkout's revision (talos.bazelrc).
 build:release --workspace_status_command=talos-workspace-status

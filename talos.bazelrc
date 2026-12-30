@@ -30,6 +30,13 @@ build --enable_platform_specific_config
 # drive_browser_test also checks TALOS_BROWSER and macOS Chrome.
 build --incompatible_strict_action_env
 
+# Share compiled artifacts across workspaces (talOS, dependent robot
+# repositories, branches, worktrees, tools/prepush.sh, and tools/tidy.sh).
+# Explicit --disk_cache flags (e.g. --config=gcp, prepush.sh) and user
+# ~/.bazelrc take precedence.
+build --disk_cache=~/.cache/talos-bazel-disk
+build --experimental_disk_cache_gc_max_size=40G
+
 # Parallel py_test / talos_py_node runs share symlinked runfiles directories under
 # Linux processwrapper-sandbox; prevent races writing __pycache__/*.pyc files.
 build --test_env=PYTHONDONTWRITEBYTECODE=1

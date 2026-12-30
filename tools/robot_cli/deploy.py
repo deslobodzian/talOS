@@ -11,7 +11,7 @@ import subprocess
 import sys
 from typing import Any, Dict
 
-from . import config, systemcore, transport, workspace
+from . import config, ops, systemcore, transport, workspace
 
 STAGE_TOKEN_BYTES = 6
 RESTART_TIMEOUT_S = 180.0
@@ -190,6 +190,10 @@ def _deploy_one(args: argparse.Namespace, repo_dir: str, role: str) -> int:
         # Optional local Studio page build when bundle expects studio_web.
         is_no_studio = bool(args.no_studio) or bool(cfg["no_studio_bundle"] and cfg["bundle"] == cfg["no_studio_bundle"])
         workspace._ensure_studio_web_built(repo_abs, siblings, no_studio=is_no_studio)
+        if role == "companion":
+            theia_web_dir = ops._find_theia_web_dir(repo_abs)
+            if theia_web_dir is not None:
+                ops._ensure_theia_web_built(theia_web_dir)
 
         if mode == "push":
             cfg_str = " ".join(bazel_configs)

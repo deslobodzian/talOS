@@ -1,0 +1,81 @@
+name: Publish Studio Web Bundle
+
+# Builds //studio:web_dist and uploads a content-addressed tarball
+# (`studio-web-<STUDIO_STAMP>.tar.gz`) to the rolling public `studio-web`
+# GitHub Release so dependent robot repositories download prebuilt Studio pages
+# automatically without requiring students to install Node/pnpm or run Vite locally.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "studio/**"
+      - "talOS/telemetry/telemetry.fbs"
+      - ".github/workflows/publish-studio-web.yml"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-studio-web
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build & publish studio-web tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86  # 0.19.0
+        with:
+          bazelisk-cache: true
+          disk-cache: publish-studio-web
+          repository-cache: true
+
+      - name: Build //studio:web_dist
+        run: bazel build //studio:web_dist
+
+      - name: Package content-addressed studio-web tarball
+        id: pack
+        run: |
+          set -euo pipefail
+          dist="bazel-bin/studio/dist"
+          test -f "$dist/index.html"
+          test -f "$dist/drive.html"
+          test -f "$dist/STUDIO_STAMP.txt"
+          stamp="$(head -n 1 "$dist/STUDIO_STAMP.txt" | tr -d '[:space:]')"
+          if ! printf '%s' "$stamp" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "unexpected STUDIO_STAMP.txt value: $stamp" >&2
+            exit 1
+          fi
+          archive="studio-web-${stamp}.tar.gz"
+          mkdir -p /tmp/studio-web-out
+          tar -C "$dist" --dereference -czf "/tmp/studio-web-out/${archive}" .
+          (cd /tmp/studio-web-out && sha256sum "${archive}" > "${archive}.sha256")
+          ls -lh "/tmp/studio-web-out/${archive}"
+          echo "stamp=${stamp}" >> "$GITHUB_OUTPUT"
+          echo "archive=${archive}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to rolling studio-web GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.pack.outputs.archive }}
+          STAMP: ${{ steps.pack.outputs.stamp }}
+        run: |
+          set -euo pipefail
+          if ! gh release view studio-web >/dev/null 2>&1; then
+            gh release create studio-web \
+              --title "Studio Prebuilt Web Bundles" \
+              --notes "Content-addressed Studio web dist bundles (keyed by STUDIO_STAMP.txt SHA-256) consumed automatically by robot repositories so students do not need Node/pnpm locally."
+          fi
+          gh release upload studio-web \
+            "/tmp/studio-web-out/${ARCHIVE}" \
+            "/tmp/studio-web-out/${ARCHIVE}.sha256" \
+            --clobber
+          echo "Published ${ARCHIVE} (stamp ${STAMP})"

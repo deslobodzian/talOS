@@ -210,9 +210,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sc_clean.add_argument("--dry-run", action="store_true")
     p_sc_clean.add_argument("--no-color", action="store_true", help="Disable ANSI colors and animated spinners")
 
-    p_sim = sub.add_parser("sim", help="Run //:sim locally (builds Studio/Theia UIs and starts bridge unless --headless)")
+    p_sim = sub.add_parser("sim", help="Run //:sim locally (fetches prebuilt Studio/Theia UIs and starts bridge unless --headless)")
     p_sim.add_argument("--headless", action="store_true", help="Omit --start-studio-bridge and skip Studio/Theia UI builds")
-    p_sim.add_argument("--no-studio", action="store_true", help="Skip rebuilding //studio:web_dist")
+    p_sim.add_argument("--no-studio", action="store_true", help="Skip fetching/rebuilding //studio:web_dist")
+    p_sim.add_argument("--opt", action="store_true", help="Build //:sim with --config=opt (-O3) instead of default fastbuild (-O1 C++ / -O2 MuJoCo)")
     p_sim.add_argument("extra_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to //:sim")
 
     p_rev = sub.add_parser("review", help="Open Studio review over recorded session logs")
@@ -297,7 +298,7 @@ def _parse_args(parser: argparse.ArgumentParser, argv: Optional[List[str]]) -> a
                 extra.append(tok)
             elif tok == "--":
                 after_sep = True
-            elif tok in ("--headless", "--no-studio", "-h", "--help"):
+            elif tok in ("--headless", "--no-studio", "--opt", "-h", "--help"):
                 sim_flags.append(tok)
             else:
                 extra.append(tok)

@@ -12,7 +12,7 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import config, deploy_ui, systemcore, transport, workspace
+from . import config, deploy_ui, systemcore, transport, web_prebuilt, workspace
 
 RESTART_TIMEOUT_S = 180.0
 VERIFY_TIMEOUT_S = 20
@@ -536,13 +536,17 @@ def _has_theia_vision(repo_abs: str) -> bool:
 
 
 def _ensure_theia_web_built(vision_web_dir: str) -> None:
-    dist_index = os.path.join(vision_web_dir, "dist", "index.html")
-    if os.path.isfile(dist_index):
+    if web_prebuilt.theia_dist_is_current(vision_web_dir):
+        return
+    if web_prebuilt.fetch_theia_web(vision_web_dir):
+        sub_name = os.path.basename(os.path.dirname(vision_web_dir))
+        config.say(f"Theia vision UI ready from prebuilt cache ({sub_name}/web/dist)")
         return
     pnpm = shutil.which("pnpm")
     if not pnpm:
         raise RuntimeError(
-            "Theia web UI dist is missing and `pnpm` was not found on PATH "
+            "Theia web UI dist is missing, no prebuilt bundle was available, "
+            "and `pnpm` was not found on PATH "
             "(install pnpm via `robot setup` or run `robot sim --headless`)"
         )
     sub_name = os.path.basename(os.path.dirname(vision_web_dir))
@@ -601,7 +605,12 @@ def cmd_sim(args: argparse.Namespace, repo_dir: str) -> int:
                 config.say(f"Theia:  http://localhost:{DEFAULT_THEIA_PORT}")
     sim_args.extend(extra)
 
-    cmd = ["bazel", "run", "--config=opt", "//:sim"]
+    # Share the default fastbuild (-O1 C++, -O2 MuJoCo C) cache with
+    # `bazel test --config=fast //...` so alternating tests and sim does not
+    # discard Bazel's analysis cache or recompile @talos/@mujoco twice.
+    # Pass `--opt` when -O3 profiling is explicitly desired.
+    use_opt = bool(getattr(args, "opt", False))
+    cmd = ["bazel", "run"] + (["--config=opt"] if use_opt else []) + ["//:sim"]
     if sim_args:
         cmd.append("--")
         cmd.extend(sim_args)

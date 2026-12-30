@@ -10,7 +10,7 @@ import struct
 import subprocess
 from typing import List, Optional, Tuple
 
-from . import config, transport
+from . import config, transport, web_prebuilt
 
 HEADER_READ_BYTES = 64
 MIN_EXECUTABLE_HEADER_BYTES = 20
@@ -172,6 +172,10 @@ def _ensure_studio_web_built(repo_abs: str, siblings: List[str], no_studio: bool
         return
     if _studio_web_is_current(studio_web, talos_dir):
         config.say(f"Studio web pages already up to date ({studio_web})")
+        return
+    cached = web_prebuilt.fetch_studio_web(talos_dir)
+    if cached:
+        config.say(f"Studio web pages ready from prebuilt cache ({cached})")
         return
     config.say(f"building //studio:web_dist in {talos_dir}")
     p = subprocess.run(["bazel", "build", "//studio:web_dist"], cwd=talos_dir)
