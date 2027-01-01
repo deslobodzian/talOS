@@ -40,6 +40,7 @@ import {
   updateCamerasVisibility,
   updateTagsVisibility
 } from './vision_overlay';
+import {ArbitraryPosesPool} from './arbitrary_poses_3d';
 import {WorldObjectsPool} from './world_objects';
 
 const EMPTY_VISION: VisionVisibilityState = {
@@ -381,6 +382,48 @@ export function WorldObjectsMesh({
       invalidate();
     }
   }, [managed, world, showMeta, stale, simPiecesActive, invalidate]);
+
+  return group ? <primitive object={group}/> : null;
+}
+
+// Arbitrary 2D & 3D telemetry pose overlays backed by a persistent
+// `ArbitraryPosesPool` so steady ticks mutate transforms, visibility, opacity,
+// and pre-allocated trail buffers in place with zero per-frame allocations.
+export function ArbitraryPosesMesh({
+  robotGeom,
+  poolRef,
+  onPoolChange
+}: {
+  robotGeom: SimSceneRobot;
+  poolRef?: MutableRefObject<ArbitraryPosesPool|null>;
+  onPoolChange?: () => void;
+}) {
+  const {invalidate} = useThree();
+  const [group, setGroup] = useState<THREE.Group|null>(null);
+  const ownedPoolRef = useRef<ArbitraryPosesPool|null>(null);
+  const robotGeomRef = useRef(robotGeom);
+  robotGeomRef.current = robotGeom;
+  const onPoolChangeRef = useRef(onPoolChange);
+  onPoolChangeRef.current = onPoolChange;
+
+  useEffect(() => {
+    const pool = new ArbitraryPosesPool(robotGeomRef.current);
+    ownedPoolRef.current = pool;
+    if (poolRef) poolRef.current = pool;
+    setGroup(pool.group);
+    onPoolChangeRef.current?.();
+    return () => {
+      ownedPoolRef.current = null;
+      if (poolRef && poolRef.current === pool) poolRef.current = null;
+      pool.dispose();
+    };
+  }, [poolRef]);
+
+  useEffect(() => {
+    if (ownedPoolRef.current?.setRobotGeometry(robotGeom)) {
+      invalidate();
+    }
+  }, [robotGeom, invalidate]);
 
   return group ? <primitive object={group}/> : null;
 }

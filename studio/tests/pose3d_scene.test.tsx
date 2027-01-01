@@ -9,6 +9,13 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import * as THREE from 'three';
 
 import type {Snapshot} from '../src/core';
+import {
+  createPoseOverlay,
+  discoverArbitraryPoses,
+  POSE_OVERLAY_PALETTE,
+  type PoseOverlayConfig
+} from '../src/data/arbitrary_poses';
+import type {ChannelInfo, Series} from '../src/data/types';
 import {EMPTY_TIMELINE, RecordedSource} from '../src/data/recorded';
 import {fetchSimScene, type FetchLike, type ReviewBounds} from '../src/data/review';
 import {
@@ -44,6 +51,14 @@ import {
   type Pose3dLayers,
   type StructuralSceneInput
 } from '../src/panels/pose3d';
+import {
+  ARBITRARY_POSE_TRAIL_MAX_POINTS,
+  ARBITRARY_POSE_TRAIL_SECONDS,
+  ArbitraryPosesPool,
+  collectTrailChannels,
+  FLAT_OVERLAY_Z_LIFT_M,
+  INVALID_OPACITY_SCALE
+} from '../src/panels/pose3d/arbitrary_poses_3d';
 import {
   FLOOR_SLAB_CENTER_Z_M,
   FLOOR_SLAB_HEIGHT_M,
@@ -1159,4 +1174,245 @@ test('robot-only swerve showForces=false hides load bars & slip cues and cameraR
   assert.notEqual(
       cameraRigSnapKey('iso', null, 1, [8.27, 4.02], 18),
       cameraRigSnapKey('iso', null, 1, [8.27, 4.02], 20));
+});
+
+// REQ-DEV-56: Persisted arbitrary pose overlay config and demand-mode revision key.
+test('parsePose3dConfig parses poses backwards-compatibly and structuralSceneRevision reacts to overlay edits', () => {
+  assert.deepEqual(parsePose3dConfig({}).poses, []);
+  const parsed = parsePose3dConfig({
+    poses: [
+      {id: 'target/pose', color: '#48e1cf', style: 'marker', frame: 'field', trail: true, visible: true},
+      {id: 'arm/ee', color: '#ffbd69', style: 'axes', frame: 'robot', trail: false, visible: false},
+      {id: 'bad/color', color: 'red', style: 'axes', frame: 'field', trail: false, visible: true},
+      {id: 'bad/style', color: '#48e1cf', style: 'cone', frame: 'field', trail: false, visible: true}
+    ]
+  });
+  assert.equal(parsed.poses.length, 2);
+  assert.equal(parsed.poses[0].id, 'target/pose');
+  assert.equal(parsed.poses[0].style, 'marker');
+  assert.equal(parsed.poses[0].trail, true);
+  assert.equal(parsed.poses[1].id, 'arm/ee');
+  assert.equal(parsed.poses[1].frame, 'robot');
+  assert.equal(parsed.poses[1].visible, false);
+
+  const base: StructuralSceneInput = {
+    layers: {...pose3dPanel.defaultConfig.layers},
+    simSceneStatus: 'ready',
+    hasSimScene: true,
+    fieldGlbRevision: null,
+    robotGlbRevision: null,
+    robotVisible: true,
+    robotStale: false,
+    ghostKind: null,
+    hasSlab: true,
+    slabLengthM: 16,
+    slabWidthM: 8,
+    gridM: 18,
+    centreX: 8,
+    centreY: 4,
+    poses: []
+  };
+  const rev0 = structuralSceneRevision(base);
+  const ov: PoseOverlayConfig = {
+    id: 'target/pose', color: '#48e1cf', style: 'axes', frame: 'field', trail: false, visible: true
+  };
+  const revAdded = structuralSceneRevision({...base, poses: [ov]});
+  assert.notEqual(revAdded, rev0);
+  assert.equal(revAdded, structuralSceneRevision({...base, poses: [{...ov}]}));
+  assert.notEqual(revAdded, structuralSceneRevision({...base, poses: [{...ov, color: '#ffbd69'}]}));
+  assert.notEqual(revAdded, structuralSceneRevision({...base, poses: [{...ov, style: 'ghost'}]}));
+  assert.notEqual(revAdded, structuralSceneRevision({...base, poses: [{...ov, frame: 'robot'}]}));
+  assert.notEqual(revAdded, structuralSceneRevision({...base, poses: [{...ov, trail: true}]}));
+  assert.notEqual(revAdded, structuralSceneRevision({...base, poses: [{...ov, visible: false}]}));
+  assert.equal(structuralSceneRevision({...base, poses: []}), rev0);
+});
+
+// REQ-DEV-56: Imperative ArbitraryPosesPool renders axes/ghost/marker styles,
+// field & robot frames (including Robot view), valid dimming, fail-closed hiding,
+// and pre-allocated 3D trails with clean disposal.
+test('ArbitraryPosesPool updates transforms, styles, robotOnly mode, dimming, trails, and disposes cleanly', () => {
+  const dict: ChannelInfo[] = [
+    'target2d/x_m', 'target2d/y_m', 'target2d/yaw_rad', 'target2d/valid',
+    'arm/ee/x_m', 'arm/ee/y_m', 'arm/ee/z_m',
+    'arm/ee/roll_rad', 'arm/ee/pitch_rad', 'arm/ee/yaw_rad', 'arm/ee/valid',
+    'ghost3d/x_m', 'ghost3d/y_m', 'ghost3d/z_m',
+    'ghost3d/roll_rad', 'ghost3d/pitch_rad', 'ghost3d/yaw_rad'
+  ].map(name => ({name, unit: '', labels: []}));
+  const discovered = discoverArbitraryPoses(dict);
+  const discoveredMap = new Map(discovered.map(p => [p.id, p]));
+  const robotGeom = resolveRobotGeometry(parseSimScene(SAMPLE_SCENE_JSON).robot);
+
+  const pool = new ArbitraryPosesPool(robotGeom);
+  const overlays: PoseOverlayConfig[] = [
+    {id: 'arm/ee', color: POSE_OVERLAY_PALETTE[0], style: 'axes', frame: 'robot', trail: false, visible: true},
+    {id: 'ghost3d', color: POSE_OVERLAY_PALETTE[1], style: 'ghost', frame: 'field', trail: false, visible: true},
+    {id: 'target2d', color: POSE_OVERLAY_PALETTE[2], style: 'marker', frame: 'field', trail: true, visible: true}
+  ];
+  const chassisPose = {x: 2.0, y: 1.0, z: 0.1, roll: 0, pitch: 0, yaw: Math.PI / 2};
+  const snap = makeSnapshot({
+    'arm/ee/x_m': 0.5, 'arm/ee/y_m': 0.0, 'arm/ee/z_m': 0.7,
+    'arm/ee/roll_rad': 0.1, 'arm/ee/pitch_rad': -0.2, 'arm/ee/yaw_rad': 0.3, 'arm/ee/valid': 1,
+    'ghost3d/x_m': 5.0, 'ghost3d/y_m': 3.0, 'ghost3d/z_m': 0.4,
+    'ghost3d/roll_rad': 0.15, 'ghost3d/pitch_rad': -0.25, 'ghost3d/yaw_rad': 0.6,
+    'target2d/x_m': 6.0, 'target2d/y_m': 2.5, 'target2d/yaw_rad': 1.0, 'target2d/valid': 1
+  });
+  const trailSeries: Series = {
+    t0_ns: '1000000000',
+    times: new Float64Array([0, 1, 2]),
+    values: {
+      'target2d/x_m': new Float64Array([4.0, 5.0, 6.0]),
+      'target2d/y_m': new Float64Array([1.5, 2.0, 2.5]),
+      'target2d/valid': new Float64Array([1, 1, 1])
+    }
+  };
+
+  assert.equal(ARBITRARY_POSE_TRAIL_SECONDS, 5);
+  assert.deepEqual(
+      collectTrailChannels(overlays, discoveredMap, false),
+      ['target2d/x_m', 'target2d/y_m', 'target2d/valid']);
+  assert.deepEqual(collectTrailChannels(overlays, discoveredMap, true), []);
+
+  assert.equal(pool.update({
+    overlays, discovered, snapshot: snap, chassisPose, robotOnly: false, trailSeries
+  }), true);
+  // Steady identical tick returns dirty = false (zero unnecessary redraws).
+  assert.equal(pool.update({
+    overlays, discovered, snapshot: snap, chassisPose, robotOnly: false, trailSeries
+  }), false);
+
+  // 1. Robot-frame 3D axes composed with chassis (+pi/2 yaw maps local +0.5 X -> +0.5 Y).
+  const eeGroup = pool.group.getObjectByName('arbitrary-pose-arm/ee') as THREE.Group;
+  assert.ok(eeGroup && eeGroup.visible);
+  assert.ok(Math.abs(eeGroup.position.x - 2.0) < 1e-6);
+  assert.ok(Math.abs(eeGroup.position.y - 1.5) < 1e-6);
+  assert.ok(Math.abs(eeGroup.position.z - 0.8) < 1e-6);
+  assert.equal(eeGroup.rotation.order, 'ZYX');
+  assert.ok(eeGroup.getObjectByName('axis-x-shaft'));
+  assert.ok(eeGroup.getObjectByName('axes-origin'));
+
+  // 2. Field-frame ghost uses exact intrinsic ZYX Euler & robotGeom bumper sizing.
+  const ghostGroup = pool.group.getObjectByName('arbitrary-pose-ghost3d') as THREE.Group;
+  assert.ok(ghostGroup && ghostGroup.visible);
+  const expectedQuat = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(0.15, -0.25, 0.6, 'ZYX'));
+  assert.ok(Math.abs(ghostGroup.quaternion.dot(expectedQuat)) > 0.999999);
+  const ghostBody = ghostGroup.getObjectByName('ghost-body') as THREE.Mesh;
+  assert.ok(Math.abs(ghostBody.scale.x - robotGeom.bumper_m[0]) < 1e-6);
+
+  // 3. Field-frame marker + pre-allocated 3D trail buffer with Z lift for 2D poses.
+  const markerGroup = pool.group.getObjectByName('arbitrary-pose-target2d') as THREE.Group;
+  assert.ok(markerGroup && markerGroup.visible);
+  const markerSphere = markerGroup.getObjectByName('marker-sphere') as THREE.Mesh;
+  const markerSphereMat = markerSphere.material as THREE.MeshStandardMaterial;
+  const baseSphereOpacity = markerSphereMat.opacity;
+  const trailLine = pool.group.getObjectByName('arbitrary-pose-trail-target2d') as THREE.Line;
+  assert.ok(trailLine && trailLine.visible);
+  const trailPosAttr = trailLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+  assert.equal(trailPosAttr.count, ARBITRARY_POSE_TRAIL_MAX_POINTS);
+  assert.equal(trailLine.geometry.drawRange.count, 3);
+  assert.ok(Math.abs(trailPosAttr.getX(2) - 6.0) < 1e-5);
+  assert.ok(Math.abs(trailPosAttr.getZ(2) - FLAT_OVERLAY_Z_LIFT_M) < 1e-5);
+
+  // 4. valid === 0 dims opacity; non-finite NaN hides overlay fail-closed.
+  const invalidSnap = makeSnapshot({
+    ...snap.channels,
+    'target2d/valid': 0,
+    'ghost3d/x_m': Number.NaN
+  });
+  assert.equal(pool.update({
+    overlays, discovered, snapshot: invalidSnap, chassisPose, robotOnly: false, trailSeries
+  }), true);
+  assert.equal(markerGroup.visible, true);
+  assert.ok(Math.abs(markerSphereMat.opacity - baseSphereOpacity * INVALID_OPACITY_SCALE) < 1e-6);
+  assert.equal(ghostGroup.visible, false);
+
+  // 5. Robot view (`robotOnly: true`) renders robot-frame poses at origin & hides field overlays/trails.
+  assert.equal(pool.update({
+    overlays, discovered, snapshot: snap, chassisPose, robotOnly: true, trailSeries
+  }), true);
+  assert.equal(eeGroup.visible, true);
+  assert.ok(Math.abs(eeGroup.position.x - 0.5) < 1e-6);
+  assert.ok(Math.abs(eeGroup.position.y - 0.0) < 1e-6);
+  assert.ok(Math.abs(eeGroup.position.z - 0.7) < 1e-6);
+  assert.equal(ghostGroup.visible, false);
+  assert.equal(markerGroup.visible, false);
+  assert.equal(trailLine.visible, false);
+
+  // 6. Live smooth chassis update moves active robot-frame overlay in Field view.
+  assert.equal(pool.update({
+    overlays, discovered, snapshot: snap, chassisPose, robotOnly: false, trailSeries
+  }), true);
+  assert.equal(pool.hasActiveRobotFrameOverlays(), true);
+  assert.equal(pool.updateRobotFrameChassis({x: 3.0, y: 2.0, z: 0.1, roll: 0, pitch: 0, yaw: 0}), true);
+  assert.ok(Math.abs(eeGroup.position.x - 3.5) < 1e-6);
+  assert.ok(Math.abs(eeGroup.position.y - 2.0) < 1e-6);
+
+  // 7. Color change updates in place; style switch & removal clean up cleanly; dispose is idempotent.
+  const recolored = overlays.map(o => o.id === 'target2d' ? {...o, color: '#ff778b'} : o);
+  assert.equal(pool.update({
+    overlays: recolored, discovered, snapshot: snap, chassisPose, robotOnly: false, trailSeries
+  }), true);
+  assert.equal('#' + markerSphereMat.color.getHexString(), '#ff778b');
+  assert.equal(pool.group.getObjectByName('arbitrary-pose-target2d'), markerGroup);
+
+  const restyled = recolored.filter(o => o.id !== 'ghost3d').map(
+      o => o.id === 'target2d' ? {...o, style: 'axes' as const, trail: false} : o);
+  assert.equal(pool.update({
+    overlays: restyled, discovered, snapshot: snap, chassisPose, robotOnly: false, trailSeries
+  }), true);
+  assert.equal(pool.group.getObjectByName('arbitrary-pose-ghost3d'), undefined);
+  assert.equal(pool.group.getObjectByName('arbitrary-pose-trail-target2d'), undefined);
+  assert.ok(pool.group.getObjectByName('arbitrary-pose-target2d')?.getObjectByName('axis-x-shaft'));
+
+  pool.dispose();
+  assert.equal(pool.group.children.length, 0);
+  assert.equal(pool.update({
+    overlays: restyled, discovered, snapshot: snap, chassisPose, robotOnly: false, trailSeries
+  }), false);
+});
+
+// REQ-DEV-56: Pose3dToolbar / Pose3dPanel SSR renders Poses controls in Field and Robot views.
+test('Pose3dPanel SSR renders Poses overlay controls in both Field and Robot views', () => {
+  const poseChannels: Record<string, number> = {
+    'vision/target/x_m': 1.2,
+    'vision/target/y_m': 0.4,
+    'vision/target/z_m': 0.8,
+    'vision/target/roll_rad': 0,
+    'vision/target/pitch_rad': 0.1,
+    'vision/target/yaw_rad': 0.5,
+    'goal2d/x_m': 5.0,
+    'goal2d/y_m': 2.0,
+    'goal2d/yaw_rad': 1.5
+  };
+  const dict: ChannelInfo[] = Object.keys(poseChannels).map(name => ({name, unit: '', labels: []}));
+  const discovered = discoverArbitraryPoses(dict);
+  const existing = [createPoseOverlay(discovered[1], [])];
+  existing[0].style = 'marker';
+  existing[0].frame = 'robot';
+
+  for (const view of ['field', 'robot'] as const) {
+    const html = renderToStaticMarkup(createElement(StudioProvider, {
+      studio: createStaticStudio({
+        frames: [makeSnapshot(poseChannels)],
+        playback: {cursor_ns: '2000000000', clock_ns: '2000000000', connection: 'live'}
+      }),
+      children: createElement(pose3dPanel.component, {
+        config: parsePose3dConfig({view, poses: existing}),
+        setConfig: () => {},
+        instanceId: `p3d-poses-${view}`
+      })
+    }));
+    assert.match(html, /Pose overlays/);
+    assert.match(html, /Add pose…/);
+    assert.match(html, /goal2d \(2D\)/);
+    assert.match(html, /vision\/target/);
+    assert.match(html, /\(3D\)/);
+    assert.doesNotMatch(html, /<option value="vision\/target">/);
+    assert.match(html, /Axes/);
+    assert.match(html, /Ghost/);
+    assert.match(html, /Marker/);
+    assert.match(html, /Field/);
+    assert.match(html, /Robot/);
+    assert.match(html, /Trail/);
+  }
 });

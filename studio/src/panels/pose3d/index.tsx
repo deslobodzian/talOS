@@ -24,6 +24,13 @@ import {Canvas} from '@react-three/fiber';
 import type * as THREE from 'three';
 
 import {
+  createPoseOverlay,
+  discoverArbitraryPoses,
+  MAX_POSE_OVERLAYS,
+  type DiscoveredPose,
+  type PoseOverlayConfig
+} from '../../data/arbitrary_poses';
+import {
   activeRoutineFromOverlay,
   computeStartPoseDelta,
   flipPoseForAlliance,
@@ -45,6 +52,7 @@ import {resolveViewportPoses, type GhostKind} from '../../data/sim_scene';
 import {useStudio} from '../../data/studio';
 import {readEgoPose3d} from '../../data/world_state';
 import type {PanelDefinition, PanelProps} from '../types';
+import type {ArbitraryPosesPool} from './arbitrary_poses_3d';
 import {AutoPath3dMesh} from './auto_path';
 import {
   autoLoadBridgeFieldGlb,
@@ -91,6 +99,7 @@ import {
 } from './scene_geometry';
 import {
   AprilTagsMesh,
+  ArbitraryPosesMesh,
   CameraFrustumsMesh,
   GamePiecesMesh,
   PoseGhostMesh,
@@ -225,8 +234,12 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
   const cameraFrustumsRef = useRef<THREE.Group|null>(null);
   const aprilTagsRef = useRef<THREE.Group|null>(null);
   const worldPoolRef = useRef<WorldObjectsPool|null>(null);
+  const arbitraryPosesPoolRef = useRef<ArbitraryPosesPool|null>(null);
   const piecesMeshRef = useRef<PiecesMeshTargets|null>(null);
   const cameraRigRef = useRef<CameraRigHandle|null>(null);
+
+  const discoveredPoses = useMemo(
+      () => discoverArbitraryPoses(dictionary), [dictionary]);
 
   // Auto-load bridge-configured field and robot `.glb` models once per live
   // bridge URL when advertised by `/api/capabilities` (REQ-DEV-42, REQ-DEV-56).
@@ -274,6 +287,31 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
     setConfig({
       ...config,
       layers: {...config.layers, [key]: !config.layers[key]}
+    });
+  }, [config, setConfig]);
+
+  const addPose = useCallback((pose: DiscoveredPose) => {
+    if (config.poses.length >= MAX_POSE_OVERLAYS ||
+        config.poses.some(p => p.id === pose.id)) {
+      return;
+    }
+    setConfig({
+      ...config,
+      poses: [...config.poses, createPoseOverlay(pose, config.poses)]
+    });
+  }, [config, setConfig]);
+
+  const updatePose = useCallback((id: string, patch: Partial<Omit<PoseOverlayConfig, 'id'>>) => {
+    setConfig({
+      ...config,
+      poses: config.poses.map(p => p.id === id ? {...p, ...patch} : p)
+    });
+  }, [config, setConfig]);
+
+  const removePose = useCallback((id: string) => {
+    setConfig({
+      ...config,
+      poses: config.poses.filter(p => p.id !== id)
     });
   }, [config, setConfig]);
 
@@ -340,10 +378,12 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
     gridM,
     centreX: centre[0],
     centreY: centre[1],
-    autoPathKey
+    autoPathKey,
+    poses: config.poses
   }), [
     config.view,
     config.layers,
+    config.poses,
     simScene.status,
     simScene.scene,
     fieldGlb.model,
@@ -436,8 +476,13 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
                        onGroupChange={bumpSync}
                        managed/>}
              </group>
+             {config.poses.length > 0 && <ArbitraryPosesMesh
+                 robotGeom={robotGeom}
+                 poolRef={arbitraryPosesPoolRef}
+                 onPoolChange={bumpSync}/>}
              <Pose3dSceneController
                  layers={config.layers}
+                 poses={config.poses}
                  robotOnly={robotOnly}
                  structuralRevision={structuralRevision}
                  dictionary={dictionary}
@@ -449,6 +494,7 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
                  cameraFrustumsRef={cameraFrustumsRef}
                  aprilTagsRef={aprilTagsRef}
                  worldPoolRef={worldPoolRef}
+                 arbitraryPosesPoolRef={arbitraryPosesPoolRef}
                  piecesMeshRef={piecesMeshRef}
                  cameraRigRef={cameraRigRef}
                  syncTrigger={syncTrigger}
@@ -471,10 +517,14 @@ const Pose3dPanel = memo(function Pose3dPanel({config: rawConfig, setConfig}: Pa
           isBrowser={isBrowser}
           fieldGlb={fieldGlbSlice}
           robotGlb={robotGlbSlice}
+          discoveredPoses={discoveredPoses}
           onSetView={setView}
           onSetCamera={setCameraPreset}
           onSetRobotCamera={setRobotCamera}
-          onToggleLayer={toggleLayer}/>
+          onToggleLayer={toggleLayer}
+          onAddPose={addPose}
+          onUpdatePose={updatePose}
+          onRemovePose={removePose}/>
     </div>
 
     <Pose3dHud

@@ -2,52 +2,31 @@
 // camera rig, and Pose3d config parsing for Pose3dPanel (REQ-DEV-42,
 // REQ-DEV-43, REQ-DEV-51, REQ-DEV-56).
 
-import {
-  type MutableRefObject,
-  useCallback,
-  useEffect,
-  useRef
-} from 'react';
+import {type MutableRefObject, useCallback, useEffect, useRef} from 'react';
 import {useFrame, useThree} from '@react-three/fiber';
 import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 
 import type {Pose, Snapshot} from '../../core';
+import {parsePoseOverlays, type PoseOverlayConfig} from '../../data/arbitrary_poses';
 import {readingClock, sampleStale} from '../../data/freshness';
 import type {PiecesSnapshot} from '../../data/pieces';
 import {
-  readVisionVisibility,
-  readWheelContacts,
-  resolveViewportPoses,
-  ViewportPoseStabilizer,
-  type GhostKind,
-  type SimSceneState,
-  type VisionVisibilityState
+  readVisionVisibility, readWheelContacts, resolveViewportPoses, ViewportPoseStabilizer,
+  type GhostKind, type SimSceneState, type VisionVisibilityState
 } from '../../data/sim_scene';
 import {useStudio, type Studio} from '../../data/studio';
 import type {ChannelInfo} from '../../data/types';
 import {readEgoPose3d, readWorldState} from '../../data/world_state';
 import {
-  Ghost2DInterpolator,
-  Pose6DInterpolator,
-  SwerveSmoothState
-} from './live_interpolator';
+  serializePoseOverlaysKey, syncArbitraryPosesFromStudio, type ArbitraryPosesPool
+} from './arbitrary_poses_3d';
+import {Ghost2DInterpolator, Pose6DInterpolator, SwerveSmoothState} from './live_interpolator';
+import {PiecesInterpolator, type PiecesMeshTargets} from './pieces_interpolator';
+import {setRobotMechanismTargets, stepRobotMechanisms, type MechanismRig} from './robot_mechanisms';
 import {
-  PiecesInterpolator,
-  type PiecesMeshTargets
-} from './pieces_interpolator';
-import {
-  setRobotMechanismTargets,
-  stepRobotMechanisms,
-  type MechanismRig
-} from './robot_mechanisms';
-import {
-  cameraPresetView,
-  robotCameraView,
-  writeChaseCameraTarget,
-  type CameraPreset,
-  type RobotCameraPreset,
-  type ViewportView
+  cameraPresetView, robotCameraView, writeChaseCameraTarget,
+  type CameraPreset, type RobotCameraPreset, type ViewportView
 } from './scene_geometry';
 import {updateCamerasVisibility, updateTagsVisibility} from './vision_overlay';
 import type {WorldObjectsPool} from './world_objects';
@@ -68,6 +47,7 @@ export type Pose3dConfig = {
   camera: CameraPreset;
   robotCamera: RobotCameraPreset;
   layers: Pose3dLayers;
+  poses: PoseOverlayConfig[];
 };
 
 export const defaultPose3dConfig: Pose3dConfig = {
@@ -85,7 +65,8 @@ export const defaultPose3dConfig: Pose3dConfig = {
     worldMeta: false,
     mechanisms: true,
     autoPath: true
-  }
+  },
+  poses: []
 };
 
 const asBool = (v: unknown, fallback: boolean) =>
@@ -137,7 +118,8 @@ export function parsePose3dConfig(raw: unknown): Pose3dConfig {
       worldMeta: asBool(layersRaw.worldMeta, defaultPose3dConfig.layers.worldMeta),
       mechanisms: asBool(layersRaw.mechanisms, defaultPose3dConfig.layers.mechanisms),
       autoPath: asBool(layersRaw.autoPath, defaultPose3dConfig.layers.autoPath)
-    }
+    },
+    poses: parsePoseOverlays(obj.poses)
   };
 }
 
@@ -164,6 +146,7 @@ export type StructuralSceneInput = {
   centreX: number;
   centreY: number;
   autoPathKey?: string;
+  poses?: readonly PoseOverlayConfig[];
 };
 
 // Produces a compact revision key covering only structural scene visibility
@@ -191,7 +174,8 @@ export function structuralSceneRevision(input: StructuralSceneInput): string {
     input.gridM,
     input.centreX,
     input.centreY,
-    input.autoPathKey ?? ''
+    input.autoPathKey ?? '',
+    serializePoseOverlaysKey(input.poses ?? [])
   ].join('|');
 }
 
@@ -529,6 +513,7 @@ export function CameraRig({
 // reconciliation on telemetry ticks, coalescing `invalidate()` onto native rAF.
 export function Pose3dSceneController({
   layers,
+  poses: poseOverlays,
   robotOnly = false,
   structuralRevision,
   dictionary,
@@ -540,6 +525,7 @@ export function Pose3dSceneController({
   cameraFrustumsRef,
   aprilTagsRef,
   worldPoolRef,
+  arbitraryPosesPoolRef,
   piecesMeshRef,
   cameraRigRef,
   syncTrigger,
@@ -547,6 +533,7 @@ export function Pose3dSceneController({
   onGhostKindChange
 }: {
   layers: Pose3dLayers;
+  poses: readonly PoseOverlayConfig[];
   robotOnly?: boolean;
   structuralRevision: string;
   dictionary: readonly ChannelInfo[];
@@ -558,6 +545,7 @@ export function Pose3dSceneController({
   cameraFrustumsRef: MutableRefObject<THREE.Group|null>;
   aprilTagsRef: MutableRefObject<THREE.Group|null>;
   worldPoolRef: MutableRefObject<WorldObjectsPool|null>;
+  arbitraryPosesPoolRef: MutableRefObject<ArbitraryPosesPool|null>;
   piecesMeshRef: MutableRefObject<PiecesMeshTargets|null>;
   cameraRigRef: MutableRefObject<CameraRigHandle|null>;
   syncTrigger: number;
@@ -882,6 +870,16 @@ export function Pose3dSceneController({
       dirty = true;
     }
 
+    // 8. Arbitrary 2D & 3D telemetry pose overlays (Field & Robot views).
+    const arbitraryPosesPool = arbitraryPosesPoolRef.current;
+    if (arbitraryPosesPool) {
+      const chassisPose = robotOnly ? ROBOT_VIEW_POSE : (validReading ? renderedPoseRef.current : null);
+      if (syncArbitraryPosesFromStudio(
+              arbitraryPosesPool, studio.source, poseOverlays, dictionary, snapshot, chassisPose, robotOnly)) {
+        dirty = true;
+      }
+    }
+
     cache.lastLiveSmooth = isLiveSmooth;
 
     if (dirty && !structuralChanged) {
@@ -889,31 +887,12 @@ export function Pose3dSceneController({
       else invalidatorRef.current?.request();
     }
   }, [
-    studio,
-    robotOnly,
-    layers.ghost,
-    layers.mechanisms,
-    layers.wheels,
-    layers.vision,
-    layers.world,
-    layers.worldMeta,
-    structuralRevision,
-    dictionary,
-    poseTopic,
-    mechanismRig,
-    robotGroupRef,
-    ghostGroupRef,
-    swerveGroupRef,
-    cameraFrustumsRef,
-    aprilTagsRef,
-    worldPoolRef,
-    piecesMeshRef,
-    cameraRigRef,
-    robotInterp,
-    ghostInterp,
-    swerveSmooth,
-    piecesInterp,
-    poseStabilizer
+    studio, robotOnly, poseOverlays,
+    layers.ghost, layers.mechanisms, layers.wheels, layers.vision, layers.world, layers.worldMeta,
+    structuralRevision, dictionary, poseTopic, mechanismRig,
+    robotGroupRef, ghostGroupRef, swerveGroupRef, cameraFrustumsRef, aprilTagsRef,
+    worldPoolRef, arbitraryPosesPoolRef, piecesMeshRef, cameraRigRef,
+    robotInterp, ghostInterp, swerveSmooth, piecesInterp, poseStabilizer
   ]);
 
   useEffect(() => {
@@ -940,6 +919,9 @@ export function Pose3dSceneController({
       }
       if (wasActive) {
         cameraRigRef.current?.chaseUpdate(renderedPoseRef.current);
+        if (!robotOnlyRef.current && arbitraryPosesPoolRef.current?.hasActiveRobotFrameOverlays()) {
+          arbitraryPosesPoolRef.current.updateRobotFrameChassis(renderedPoseRef.current);
+        }
       }
     }
 
