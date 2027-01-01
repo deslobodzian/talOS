@@ -169,7 +169,7 @@ test('Shell transitions across disconnected, demo/live, and replay modes in DOM'
     assert.equal(container.querySelector('[data-testid="source-chooser"]'), null);
     assert.equal(container.querySelectorAll('.panel-shell').length, 2);
 
-    // Transition to replay paused, then resume replay via transport state.
+    // Transition to replay paused, then resume replay, then active live streaming.
     act(() => {
       ctrl.setPlayback({
         connection: 'live',
@@ -180,11 +180,25 @@ test('Shell transitions across disconnected, demo/live, and replay modes in DOM'
       });
     });
     assert.equal(container.querySelectorAll('.panel-shell').length, 2);
+    const liveBtn = () => container.querySelector('button.live');
+    assert.ok(liveBtn(), 'expected LIVE button in live connection');
+    assert.equal(liveBtn()!.className, 'live');
+    assert.equal(liveBtn()!.getAttribute('aria-pressed'), 'false');
+    assert.equal(liveBtn()!.querySelector('.live-dot')?.textContent, '●');
 
     act(() => {
       ctrl.setPlayback({mode: 'REPLAY_PLAYING', status: 'Replaying'});
     });
     assert.match(container.textContent, /Replaying/);
+    assert.equal(liveBtn()!.className, 'live');
+    assert.equal(liveBtn()!.getAttribute('aria-pressed'), 'false');
+
+    act(() => {
+      ctrl.setPlayback({mode: 'LIVE_STREAMING', status: 'WebSocket connected'});
+    });
+    assert.equal(liveBtn()!.className, 'live selected');
+    assert.equal(liveBtn()!.getAttribute('aria-pressed'), 'true');
+    assert.equal(liveBtn()!.querySelector('.live-dot')?.getAttribute('aria-hidden'), 'true');
   } finally {
     act(() => {
       root.unmount();

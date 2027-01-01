@@ -73,6 +73,13 @@
   --error: #ee7480;
   --info: #8fb3dd;
 
+  /* Active live telemetry indicator (broadcast on-air red) */
+  --live-active-bg: #4a151c;
+  --live-active-hover-bg: #5c1a23;
+  --live-active-border: #e54854;
+  --live-active-text: #ffe5e8;
+  --live-active-dot: #ff525f;
+
   /* Driver Station modes */
   --ds-disabled: #8e9194;
   --ds-autonomous: #b59bff;

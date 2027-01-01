@@ -604,7 +604,9 @@ export function Timeline({stepNs, onStepNs, transportError, onTransportError}: {
                 className={source.isLiveActive ? 'live selected' : 'live'}
                 aria-pressed={source.isLiveActive}
                 disabled={!source.canGoLive || !source.hasData}
-                onClick={actions.live}>● LIVE</button>}
+                onClick={actions.live}>
+          <span className="live-dot" aria-hidden="true">●</span> LIVE
+        </button>}
     </div>
 
     <div className="scrub-wrap">

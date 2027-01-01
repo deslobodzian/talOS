@@ -72,7 +72,8 @@ function InspectorPanel() {
       useThrottledLiveTick(LIVE_UPDATE_INTERVAL_MS);
   const navigation = usePanelNavigation();
   const [filter, setFilter] = useState('');
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [searchCollapsed, setSearchCollapsed] = useState<Set<string>>(() => new Set());
   const [feedback, setFeedback] = useState<{
     channel: string;
     kind: 'added'|'copied'|'copy-failed';
@@ -80,6 +81,7 @@ function InspectorPanel() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState({top: 0, height: 0});
   const needle = filter.trim().toLowerCase();
+  const isSearching = needle.length > 0;
 
   useEffect(() => {
     if (!feedback) return;
@@ -128,17 +130,22 @@ function InspectorPanel() {
         }));
   }, [dictionary, needle]);
 
+  const isGroupOpen = (key: string) =>
+      isSearching ? !searchCollapsed.has(key) : expanded.has(key);
+
   const rows = useMemo<FlatRow[]>(() => {
     const list: FlatRow[] = [];
     for (const g of groups) {
-      const open = !collapsed.has(g.key);
+      const open = isSearching ? !searchCollapsed.has(g.key) : expanded.has(g.key);
       list.push({kind: 'group', key: g.key, count: g.channels.length, open});
       if (open) {
         for (const c of g.channels) list.push({kind: 'channel', channel: c});
       }
     }
     return list;
-  }, [groups, collapsed]);
+  }, [groups, isSearching, expanded, searchCollapsed]);
+
+  const allExpanded = groups.length > 0 && groups.every(g => isGroupOpen(g.key));
 
   // Virtualize when measured in the browser; on SSR (height === 0) render all
   // rows so server-rendered tests see the full channel list.
@@ -178,12 +185,30 @@ function InspectorPanel() {
       [source, version, sparklineKey, playback.cursor_ns]);
 
   const toggleGroup = (key: string) => {
-    setCollapsed(prev => {
+    if (isSearching) {
+      setSearchCollapsed(prev => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+      return;
+    }
+    setExpanded(prev => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
       return next;
     });
+  };
+
+  const toggleAllGroups = () => {
+    if (isSearching) {
+      setSearchCollapsed(
+          allExpanded ? new Set(groups.map(g => g.key)) : new Set());
+      return;
+    }
+    setExpanded(allExpanded ? new Set() : new Set(groups.map(g => g.key)));
   };
 
   const addToPlot = (name: string) => {
@@ -218,9 +243,19 @@ function InspectorPanel() {
     <div className="system-toolbar">
       <input aria-label="Search channels" className="search"
              placeholder="Search channels or units…" value={filter}
-             onChange={e => setFilter(e.target.value)}/>
-      <div className="system-counts">
-        <span>{visibleCount} / {dictionary.length} channels</span>
+             onChange={e => {
+               setFilter(e.target.value);
+               setSearchCollapsed(new Set());
+             }}/>
+      <div className="inspector-toolbar-actions">
+        <button type="button" className="inspector-toggle-all"
+                disabled={groups.length === 0}
+                onClick={toggleAllGroups}>
+          {allExpanded ? 'Collapse all' : 'Expand all'}
+        </button>
+        <div className="system-counts">
+          <span>{visibleCount} / {dictionary.length} channels</span>
+        </div>
       </div>
     </div>
     <div className="inspector-groups" ref={scrollRef}
@@ -256,7 +291,7 @@ function InspectorPanel() {
             if (row.kind === 'group') {
               return <tr className="inspector-group-row" key={`g:${row.key}`}>
                 <td colSpan={5}>
-                  <button className="group-header" aria-expanded={row.open}
+                  <button type="button" className="group-header" aria-expanded={row.open}
                           onClick={() => toggleGroup(row.key)}>
                     <span className="chevron">{row.open ? '▾' : '▸'}</span>
                     <span className="group-name">{row.key}</span>

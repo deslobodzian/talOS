@@ -9,7 +9,28 @@
 }
 .inspector .system-toolbar {
   padding: 10px 14px;
+  gap: 8px 12px;
   border-bottom: 1px solid var(--border-soft);
+}
+.inspector-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.inspector-toggle-all {
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--text-2);
+  background: var(--surface-2);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+}
+.inspector-toggle-all:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 .inspector-groups {

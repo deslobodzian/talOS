@@ -8,8 +8,10 @@
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import './dom_shim_preload';
 
-import React from 'react';
+import React, {act} from 'react';
+import {createRoot} from 'react-dom/client';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import type {Snapshot} from '../src/core';
@@ -22,6 +24,7 @@ import {systemPanel} from '../src/panels/system';
 import {visionPanel} from '../src/panels/vision';
 import type {RecordedSource} from '../src/data/recorded';
 import {GraphVersionMismatch, type DeclaredGraph, type SystemGraph, type SystemNode} from '../src/system';
+import {installDomShim} from './dom_shim';
 
 function snapshot(
     tsNs: string,
@@ -355,19 +358,35 @@ test('followup: Signals (Inspector + Plot) exercises populated, stale, absent, a
   ];
 
   // Stale stream with an absent/never-received channel (`temp_c` declared in units
-  // only, never sampled).
+  // only, never sampled). Inspector groups start collapsed; expanding reveals rows.
   const staleStudio = createStaticStudio({
     frames,
     playback: {mode: 'LIVE_STREAMING', cursor_ns: '1020000000', clock_ns: '3520000000'}
   });
-  const inspHtml = renderToStaticMarkup(
-      <StudioProvider studio={staleStudio}>
-        <inspectorPanel.component config={inspectorPanel.defaultConfig}
-                                  setConfig={() => {}} instanceId="sig-insp"/>
-      </StudioProvider>);
-  assert.ok(inspHtml.includes('vx_mps'), inspHtml);
-  assert.ok(inspHtml.includes('2.75'), inspHtml);
-  assert.match(inspHtml, /STALE/, inspHtml);
+  const dom = installDomShim();
+  const container = dom.document.createElement('div');
+  dom.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  try {
+    act(() => root.render(
+        <StudioProvider studio={staleStudio}>
+          <inspectorPanel.component config={inspectorPanel.defaultConfig}
+                                    setConfig={() => {}} instanceId="sig-insp"/>
+        </StudioProvider>));
+    const header = container.querySelector('.group-header')!;
+    assert.equal(header.getAttribute('aria-expanded'), 'false');
+    assert.equal(container.querySelectorAll('.inspector-channel-row').length, 0);
+    act(() => header.click());
+    const rowText = [...container.querySelectorAll('.inspector-channel-row')]
+        .map(r => r.textContent)
+        .join('\n');
+    assert.ok(rowText.includes('vx_mps'), rowText);
+    assert.ok(rowText.includes('2.75'), rowText);
+    assert.match(rowText, /STALE/, rowText);
+  } finally {
+    act(() => root.unmount());
+    dom.cleanup();
+  }
 
   // Plot with empty selection and populated dictionary lists channels in drawer
   // and prompts user cleanly.

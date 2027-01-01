@@ -193,6 +193,7 @@ test('live connection highlights LIVE only while actively streaming frames', () 
     connection: 'live'
   });
   assert.match(streaming, /class="live selected"/);
+  assert.match(streaming, /<span class="live-dot" aria-hidden="true">●<\/span>\s*LIVE/);
   assert.match(streaming, /aria-pressed="true"/);
   assert.match(streaming, /aria-label="Pause"/);
   assert.match(streaming, /data-tone="live">Live</);
@@ -525,10 +526,13 @@ test('Timeline and RecordedTransport separate utilities, default to 20 ms, and f
   singleInstant.close();
 });
 
-// Ticket #9 & #10 CSS contract: 44px touch targets, tabular numerals, wrapping
-// for long timestamps, responsive narrow rules, and CSS custom properties only.
+// REQ-OPS-23: Ticket #9 & #10 CSS contract — 44px touch targets, tabular
+// numerals, wrapping for long timestamps, responsive narrow rules, broadcast
+// red active LIVE styling, and CSS custom properties only.
 test('timeline.css enforces 44px touch targets, tabular-nums, responsive layout, and token palette', () => {
   const css = readFileSync(new URL('../src/shell/timeline.css', import.meta.url), 'utf8');
+  const tokensCss = readFileSync(new URL('../shared/tokens.css', import.meta.url), 'utf8');
+  const styleCss = readFileSync(new URL('../src/style.css', import.meta.url), 'utf8');
   assert.match(css, /min-height:\s*44px;/);
   assert.match(css, /min-width:\s*44px;/);
   assert.match(css, /font-variant-numeric:\s*tabular-nums;/);
@@ -539,6 +543,26 @@ test('timeline.css enforces 44px touch targets, tabular-nums, responsive layout,
   assert.match(css, /@media \(forced-colors:\s*active\)/);
   assert.doesNotMatch(css, /#[0-9a-fA-F]{3,8}\b/,
                       'timeline.css should use CSS custom properties rather than hardcoded hex colors');
+
+  // Active LIVE button uses broadcast-red tokens from shared/tokens.css with
+  // no conflicting legacy `.live.selected` override in style.css.
+  assert.match(css, /\.timeline \.playback \.live\.selected\s*\{[^}]*var\(--live-active-bg\)/s);
+  assert.match(css, /\.timeline \.playback \.live\.selected\s*\{[^}]*var\(--live-active-border\)/s);
+  assert.match(css, /\.timeline \.playback \.live\.selected\s*\{[^}]*var\(--live-active-text\)/s);
+  assert.match(css, /\.timeline \.playback \.live\.selected \.live-dot\s*\{[^}]*var\(--live-active-dot\)/s);
+  assert.match(css, /@media \(forced-colors:\s*active\)\s*\{[\s\S]*\.timeline \.playback \.live\.selected/);
+  for (const token of [
+    '--live-active-bg',
+    '--live-active-hover-bg',
+    '--live-active-border',
+    '--live-active-text',
+    '--live-active-dot'
+  ]) {
+    assert.match(tokensCss, new RegExp(`${token}:\\s*#[0-9a-fA-F]{6};`),
+                 `tokens.css should define ${token}`);
+  }
+  assert.doesNotMatch(styleCss, /\.live\.selected\b/,
+                      'style.css must not carry a conflicting .live.selected rule');
 });
 
 // REQ-OPS-23 (Ticket #1 & #9): Interactive ScrubTrack keys (Home/End/PageUp/PageDown)

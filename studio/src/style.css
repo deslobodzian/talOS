@@ -1748,10 +1748,6 @@ th.sortable i {
   margin-left: 6px;
   font-size: 12px;
 }
-.live.selected {
-  color: var(--accent);
-  border-color: #3d8f85;
-}
 
 .scrub-wrap {
   flex: 1;

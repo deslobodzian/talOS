@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 
-import React from 'react';
+import React, {act} from 'react';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import {readingClock, sampleStale} from '../src/data/freshness';
@@ -46,6 +46,7 @@ import {Header} from '../src/shell/Header';
 import {ReviewPicker} from '../src/shell/ReviewPicker';
 import {StatusStrip} from '../src/shell/StatusStrip';
 import {parseSystemGraph} from '../src/system';
+import {installDomShim, ShimEvent} from './dom_shim';
 import {
   BOUNDS,
   echoSnapshot,
@@ -771,21 +772,47 @@ test('Inspector uses DataSource.channelSample and caps series fan-out in recorde
 
   const studio = createStaticStudio();
   studio.openRecorded(rec);
-  const html = renderToStaticMarkup(
-      <StudioProvider studio={studio}>
-        <inspectorPanel.component config={inspectorPanel.defaultConfig}
-                                  setConfig={() => {}} instanceId="insp"/>
-      </StudioProvider>);
-  assert.match(html, /ch_000/);
-  assert.match(html, /ch_001/);
-  assert.match(html, /STALE/);
-  // Series request must be capped at MAX_RECORDED_SPARKLINE_CHANNELS (64),
-  // not all 94 dictionary channels!
-  const seriesCalls = server.of('/series');
-  assert.equal(seriesCalls.length, 1);
-  const requested = seriesCalls[0].url.searchParams.get('c')!.split(',');
-  assert.equal(requested.length, MAX_RECORDED_SPARKLINE_CHANNELS);
-  studio.closeRecorded();
+  const dom = installDomShim();
+  const {createRoot} = await import('react-dom/client');
+  const container = dom.document.createElement('div');
+  dom.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  try {
+    act(() => root.render(
+        <StudioProvider studio={studio}>
+          <inspectorPanel.component config={inspectorPanel.defaultConfig}
+                                    setConfig={() => {}} instanceId="insp"/>
+        </StudioProvider>));
+
+    // Groups start collapsed, avoiding eager series fan-out before expansion.
+    const header = container.querySelector('.group-header')!;
+    assert.equal(header.getAttribute('aria-expanded'), 'false');
+    assert.equal(container.querySelectorAll('.inspector-channel-row').length, 0);
+    assert.equal(server.of('/series').length, 0);
+
+    // Simulate a tall viewport so all 94 channels are in view; expanding the
+    // group must still cap series fan-out at MAX_RECORDED_SPARKLINE_CHANNELS (64).
+    const groupsEl = container.querySelector('.inspector-groups')!;
+    Object.defineProperty(groupsEl, 'clientHeight', {configurable: true, value: 4000});
+    act(() => {
+      groupsEl.dispatchEvent(new ShimEvent('scroll'));
+      header.click();
+    });
+    const rowText = [...container.querySelectorAll('.inspector-channel-row')]
+        .map(r => r.textContent)
+        .join('\n');
+    assert.match(rowText, /ch_000/);
+    assert.match(rowText, /ch_001/);
+    assert.match(rowText, /STALE/);
+    const seriesCalls = server.of('/series');
+    assert.equal(seriesCalls.length, 1);
+    const requested = seriesCalls[0].url.searchParams.get('c')!.split(',');
+    assert.equal(requested.length, MAX_RECORDED_SPARKLINE_CHANNELS);
+  } finally {
+    act(() => root.unmount());
+    dom.cleanup();
+    studio.closeRecorded();
+  }
 });
 
 // REQ-OPS-41: Hardware, Subsystems, Pose3d, Vision and Frames all render
