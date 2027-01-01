@@ -23,6 +23,18 @@ struct Pose2d {
   yaw_rad:double;
 }
 
+// 6-DoF pose in meters and radians (field or robot frame; intrinsic Z-Y'-X''
+// yaw/pitch/roll, CCW+ about +Z). Lightweight counterpart to world::Pose3d
+// for targets, setpoints, end-effectors, and debug poses without velocity/twist.
+struct Pose3d {
+  x_m:double;
+  y_m:double;
+  z_m:double;
+  roll_rad:double;
+  pitch_rad:double;
+  yaw_rad:double;
+}
+
 // Planar linear and angular velocity in m/s and rad/s (CCW+).
 struct Twist2d {
   vx_mps:double;
