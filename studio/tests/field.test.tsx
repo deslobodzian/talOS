@@ -6,11 +6,17 @@
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
+import './dom_shim_preload';
 
-import React from 'react';
+import React, {act, useState} from 'react';
+import {createRoot} from 'react-dom/client';
 import {renderToStaticMarkup} from 'react-dom/server';
 
 import type {Snapshot} from '../src/core';
+import {
+  POSE_OVERLAY_PALETTE,
+  type PoseOverlayConfig,
+} from '../src/data/arbitrary_poses';
 import {
   type EnrichedAutoStateResponse,
   getAutoOverlayStore,
@@ -22,7 +28,12 @@ import {RecordedSource, type ReviewClock} from '../src/data/recorded';
 import type {FetchLike, ReviewBounds} from '../src/data/review';
 import {createStaticStudio, type Studio, StudioProvider} from '../src/data/studio';
 import type {ChannelInfo} from '../src/data/types';
-import {bodyVelocityToField, fieldPanel, robotFootprintPx} from '../src/panels/field';
+import {
+  bodyVelocityToField,
+  type FieldConfig,
+  fieldPanel,
+  robotFootprintPx,
+} from '../src/panels/field';
 import {
   PX_PER_M,
   followViewport,
@@ -34,6 +45,11 @@ import {
 } from '../src/panels/field/geometry';
 import {fieldShapes} from '../src/panels/field/shapes';
 import {floorOf, NO_FIELD_GRID_M} from '../src/panels/pose3d/floor';
+import {
+  changeControlValue,
+  installDomShim,
+  ShimHTMLElement,
+} from './dom_shim';
 
 // A field no game has, so a size built into the panel cannot pass for it:
 // 500 by 250 px.
@@ -253,10 +269,10 @@ test('the drawn chassis pose is stale once its frame is a second behind the cloc
   assert.equal(chassisReading(invalid, {cursor_ns: last.timestamp_ns}), null);
 });
 
-function renderField(studio: Studio): string {
+function renderField(studio: Studio, config: FieldConfig = fieldPanel.defaultConfig): string {
   return renderToStaticMarkup(
       <StudioProvider studio={studio}>
-        <fieldPanel.component config={fieldPanel.defaultConfig}
+        <fieldPanel.component config={config}
                               setConfig={() => {}} instanceId="test"/>
       </StudioProvider>);
 }
@@ -577,6 +593,13 @@ test('recorded field panel filters absent sim/camera channels and survives minim
   recorded.seek('3000000000');
   const studio = createStaticStudio();
   studio.openRecorded(recorded);
+  const toggleCheckbox = (el: ShimHTMLElement) => {
+    const setter = Object.getOwnPropertyDescriptor(ShimHTMLElement.prototype, 'checked')?.set;
+    if (setter) setter.call(el, !el.checked);
+    else el.checked = !el.checked;
+    el.click();
+  };
+
   try {
     // First render queues series fetches for present channels only.
     renderField(studio);
@@ -606,6 +629,13 @@ test('a recorded session\'s Field panel outlines the field its manifest gives', 
       sessionWith(FIELD));
   const studio = createStaticStudio({manifest: sessionWith(null)});
   studio.openRecorded(recorded);
+  const toggleCheckbox = (el: ShimHTMLElement) => {
+    const setter = Object.getOwnPropertyDescriptor(ShimHTMLElement.prototype, 'checked')?.set;
+    if (setter) setter.call(el, !el.checked);
+    else el.checked = !el.checked;
+    el.click();
+  };
+
   try {
     assert.deepEqual(drawnView(renderField(studio)).outline, FIELD_RECT_PX);
   } finally {
@@ -638,6 +668,13 @@ test('RecordedSource.series guards huge and NaN window seconds against BigInt ov
   const recorded = new RecordedSource(
       REVIEW_SERVER, 'window-bounds', [{name: 'x', unit: '', labels: []}],
       REVIEW_BOUNDS, fetchFn, STATIC_CLOCK);
+  const toggleCheckbox = (el: ShimHTMLElement) => {
+    const setter = Object.getOwnPropertyDescriptor(ShimHTMLElement.prototype, 'checked')?.set;
+    if (setter) setter.call(el, !el.checked);
+    else el.checked = !el.checked;
+    el.click();
+  };
+
   try {
     const huge = recorded.series(['x'], {seconds: 1e300}, '6000000000');
     const nanWin = recorded.series(['x'], {seconds: NaN}, '6000000000');
@@ -756,6 +793,13 @@ test('FieldPanel renders true rectangular robot_footprint on robot, sim-truth, a
   const sample = frame(0);
 
   resetAutoOverlayStoresForTest();
+  const toggleCheckbox = (el: ShimHTMLElement) => {
+    const setter = Object.getOwnPropertyDescriptor(ShimHTMLElement.prototype, 'checked')?.set;
+    if (setter) setter.call(el, !el.checked);
+    else el.checked = !el.checked;
+    el.click();
+  };
+
   try {
     const store = getAutoOverlayStore(bridgeHttp);
 
@@ -829,4 +873,426 @@ test('fieldShapes outlines each solid where it stands and leaves out the floor',
   assert.deepEqual(span(shapes[0].points.map(p => p.y)), [0, 2]);
   assert.deepEqual(span(shapes[1].points.map(p => p.x)), [-2.5, -1.5]);
   assert.deepEqual(fieldShapes(null), []);
+});
+
+// --- arbitrary 2D & 3D pose overlays ----------------------------------------
+
+function arbitraryPoseFrame(
+    seq: number,
+    overrides: Record<string, number> = {},
+    chassisOverride?: Snapshot['chassis']): Snapshot {
+  const tNs = T0 + BigInt(seq) * 20_000_000n;
+  const channels: Record<string, number> = {
+    'target/state/x_m': 1.0 + seq * 0.5,
+    'target/state/y_m': -0.5 + seq * 0.25,
+    'target/state/yaw_rad': Math.PI / 6,
+    'target/state/valid': 1,
+    'arm/state/end_effector/x_m': 0.5,
+    'arm/state/end_effector/y_m': -0.25,
+    'arm/state/end_effector/z_m': 1.24,
+    'arm/state/end_effector/roll_rad': 0.1,
+    'arm/state/end_effector/pitch_rad': -0.2,
+    'arm/state/end_effector/yaw_rad': Math.PI / 4,
+    'arm/state/end_effector/valid': 1,
+    ...overrides
+  };
+  return {
+    stream_id: 's1',
+    sequence_id: String(seq),
+    timestamp_ns: tNs.toString(),
+    dictionary_id: 1,
+    chassis: chassisOverride ?? {x: 2.0, y: 3.0, z: 0, roll: 0, pitch: 0, yaw: Math.PI / 2},
+    channels,
+    units: Object.fromEntries(Object.keys(channels).map(k => [k, ''])),
+    labels: {}
+  };
+}
+
+test('field parseConfig handles valid, invalid, and missing arbitrary pose overlays', () => {
+  // Legacy config omitting `poses` defaults cleanly to an empty array.
+  const legacy = fieldPanel.parseConfig({layers: {trail: false}, trailSeconds: 8, follow: true});
+  assert.deepEqual(legacy.poses, []);
+
+  // Non-array `poses` falls back to empty.
+  assert.deepEqual(fieldPanel.parseConfig({poses: 'bad'}).poses, []);
+  assert.deepEqual(fieldPanel.parseConfig({poses: {id: 'a'}}).poses, []);
+
+  // Valid entries preserve values and fill omitted optional fields; malformed
+  // or duplicate entries are rejected fail-closed.
+  const parsed = fieldPanel.parseConfig({
+    poses: [
+      {
+        id: 'target/state',
+        color: '#48e1cf',
+        style: 'axes',
+        frame: 'field',
+        trail: true,
+        visible: true
+      },
+      {
+        id: 'arm/state/end_effector',
+        style: 'ghost',
+        frame: 'robot'
+      },
+      {id: 'target/state', color: '#ffbd69'},           // duplicate id
+      {id: '', color: '#ffbd69'},                       // empty id
+      {id: 'bad_color', color: 'red'},                  // non-hex color
+      {id: 'bad_style', style: 'cube'},                 // unknown style
+      {id: 'bad_frame', frame: 'camera'},               // unknown frame
+      {id: 'bad_trail', trail: 'yes'},                  // non-boolean trail
+      {id: 'bad_vis', visible: 1},                      // non-boolean visible
+      {id: 'marker_pose', color: '#f59be0', style: 'marker', frame: 'field', trail: false, visible: false}
+    ]
+  });
+  assert.deepEqual(parsed.poses, [
+    {
+      id: 'target/state',
+      color: '#48e1cf',
+      style: 'axes',
+      frame: 'field',
+      trail: true,
+      visible: true
+    },
+    {
+      id: 'arm/state/end_effector',
+      color: POSE_OVERLAY_PALETTE[1],
+      style: 'ghost',
+      frame: 'robot',
+      trail: false,
+      visible: true
+    },
+    {
+      id: 'marker_pose',
+      color: '#f59be0',
+      style: 'marker',
+      frame: 'field',
+      trail: false,
+      visible: false
+    }
+  ]);
+});
+
+test('FieldPanel renders 2D and 3D arbitrary poses across styles, frames, validity, trails, legend, and viewport', () => {
+  const f0 = arbitraryPoseFrame(0);
+  const f1 = arbitraryPoseFrame(1);
+  // Frame 2 marks target invalid on its trail sample, frame 3 returns valid.
+  const f2 = arbitraryPoseFrame(2, {'target/state/valid': 0});
+  const f3 = arbitraryPoseFrame(3);
+  const studio = createStaticStudio({
+    frames: [f0, f1, f2, f3],
+    playback: {mode: 'PAUSED', cursor_ns: f3.timestamp_ns},
+    manifest: sessionWith(FIELD)
+  });
+
+  const overlays: PoseOverlayConfig[] = [
+    {
+      id: 'target/state',
+      color: '#48e1cf',
+      style: 'axes',
+      frame: 'field',
+      trail: true,
+      visible: true
+    },
+    {
+      id: 'arm/state/end_effector',
+      color: '#ffbd69',
+      style: 'marker',
+      frame: 'robot',
+      trail: true,  // robot-frame trail must not render
+      visible: true
+    }
+  ];
+  const html = renderField(studio, {...fieldPanel.defaultConfig, poses: overlays});
+
+  // 1. Field-frame 2D pose (`axes`) at frame 3: (2.5, 0.25) m -> (125, -12.5) px, yaw pi/6 -> -30 deg.
+  const axesMatch = /<g class="field-pose-overlay" data-pose-id="target\/state" data-pose-style="axes" data-pose-frame="field" data-pose-kind="pose2d" data-pose-valid="true" opacity="1">([\s\S]*?)<\/g>\s*<g class="field-pose-overlay"/
+      .exec(html);
+  assert.ok(axesMatch, 'expected axes overlay for target/state');
+  const axesTransform = /class="field-pose-glyph field-pose-axes" transform="translate\(([^ ]+) ([^)]+)\) rotate\(([^)]+)\)"/
+      .exec(axesMatch[1]);
+  assert.ok(axesTransform, 'expected axes transform');
+  assertNear([Number(axesTransform[1]), Number(axesTransform[2])], canvas(2.5, 0.25),
+             'field-frame 2D pose position');
+  assert.ok(Math.abs(Number(axesTransform[3]) - (-30)) < 1e-6,
+            `expected -30 deg rotation, got ${axesTransform[3]}`);
+  assert.match(axesMatch[1], /class="field-pose-axis-x"/);
+  assert.match(axesMatch[1], /class="field-pose-axis-y"/);
+
+  // 2. Field-frame trail polyline skips the valid=0 sample (f2) and includes f0, f1, f3.
+  const trailMatch = /<polyline class="field-pose-trail-line" data-pose-id="target\/state" points="([^"]+)"[^>]*stroke="#48e1cf"/
+      .exec(html);
+  assert.ok(trailMatch, 'expected field-frame trail polyline for target/state');
+  assert.equal(trailMatch[1], '50,25 75,12.5 125,-12.5');
+  assert.doesNotMatch(html, /class="field-pose-trail-line" data-pose-id="arm\/state\/end_effector"/,
+                      'robot-frame pose must not draw a field-frame trail');
+
+  // 3. Robot-frame 3D pose (`marker`): chassis (2, 3, yaw=pi/2) composed with
+  //    local (0.5, -0.25, z=1.24, yaw=pi/4) -> field (2.25, 3.5) m -> (112.5, -175) px,
+  //    yaw = 3*pi/4 -> -135 deg; includes z=1.24 m in title, SVG label, and legend.
+  const markerMatch = /<g class="field-pose-overlay" data-pose-id="arm\/state\/end_effector" data-pose-style="marker" data-pose-frame="robot" data-pose-kind="pose3d" data-pose-valid="true" opacity="1">([\s\S]*?)<\/g><\/g>/
+      .exec(html);
+  assert.ok(markerMatch, 'expected marker overlay for arm/state/end_effector');
+  const markerTransform = /class="field-pose-glyph field-pose-marker" transform="translate\(([^ ]+) ([^)]+)\) rotate\(([^)]+)\)"/
+      .exec(markerMatch[1]);
+  assert.ok(markerTransform, 'expected marker transform');
+  assertNear([Number(markerTransform[1]), Number(markerTransform[2])], canvas(2.25, 3.5),
+             'robot-frame composed position');
+  assert.ok(Math.abs(Number(markerTransform[3]) - (-135)) < 1e-6,
+            `expected -135 deg rotation, got ${markerTransform[3]}`);
+  assert.match(markerMatch[1], /<title>[^<]*z=1\.24 m[^<]*<\/title>/);
+  assert.match(markerMatch[1], /<tspan class="field-pose-z"> z=1\.24 m<\/tspan>/);
+
+  // 4. Legend includes both visible overlays, with z badge only on the 3D pose.
+  assert.match(html, /<span class="field-legend-pose" data-pose-id="target\/state">[\s\S]*?target\/state<\/span>/);
+  assert.match(html, /<span class="field-legend-pose" data-pose-id="arm\/state\/end_effector">[\s\S]*?arm\/state\/end_effector<em class="field-legend-z">z=1\.24 m<\/em><\/span>/);
+
+  // 5. Ghost style & valid === 0 dimming.
+  const invalidFrame = arbitraryPoseFrame(0, {
+    'target/state/valid': 0,
+    'arm/state/end_effector/valid': 0
+  });
+  const invalidStudio = createStaticStudio({
+    frames: [invalidFrame],
+    playback: {mode: 'PAUSED', cursor_ns: invalidFrame.timestamp_ns},
+    manifest: sessionWith(FIELD)
+  });
+  const ghostHtml = renderField(invalidStudio, {
+    ...fieldPanel.defaultConfig,
+    poses: [
+      {
+        id: 'target/state',
+        color: '#f59be0',
+        style: 'ghost',
+        frame: 'field',
+        trail: false,
+        visible: true
+      },
+      {
+        id: 'arm/state/end_effector',
+        color: '#c6e06a',
+        style: 'axes',
+        frame: 'field',
+        trail: false,
+        visible: true
+      }
+    ]
+  });
+  assert.match(ghostHtml, /data-pose-id="target\/state" data-pose-style="ghost"[^>]*data-pose-valid="false" opacity="0\.28"/);
+  assert.match(ghostHtml, /class="field-pose-glyph field-pose-ghost" stroke-dasharray="5 4"/);
+  assert.match(ghostHtml, /data-pose-id="arm\/state\/end_effector" data-pose-style="axes"[^>]*data-pose-valid="false" opacity="0\.35"/);
+  assert.match(ghostHtml, /class="field-legend-pose invalid" data-pose-id="target\/state"/);
+
+  // 6. Elevated 2D pose (has z_m without roll/pitch) projects to 2D and displays z.
+  const elevatedFrame = arbitraryPoseFrame(0, {
+    'goal/target/x_m': -1.0,
+    'goal/target/y_m': 2.0,
+    'goal/target/z_m': 0.85,
+    'goal/target/yaw_rad': 0
+  });
+  const elevatedStudio = createStaticStudio({
+    frames: [elevatedFrame],
+    playback: {mode: 'PAUSED', cursor_ns: elevatedFrame.timestamp_ns},
+    manifest: sessionWith(FIELD)
+  });
+  const elevatedHtml = renderField(elevatedStudio, {
+    ...fieldPanel.defaultConfig,
+    poses: [{
+      id: 'goal/target',
+      color: '#b59bff',
+      style: 'axes',
+      frame: 'field',
+      trail: false,
+      visible: true
+    }]
+  });
+  assert.match(elevatedHtml, /data-pose-id="goal\/target"[^>]*data-pose-kind="pose2d"/);
+  assert.match(elevatedHtml, /<tspan class="field-pose-z"> z=0\.85 m<\/tspan>/);
+  assert.match(elevatedHtml, /<em class="field-legend-z">z=0\.85 m<\/em>/);
+
+  // 7. Fail-closed: non-finite pose and robot-frame pose without chassis are skipped;
+  //    hidden overlays are skipped; visible far pose fits no-field viewport.
+  const farFrame = arbitraryPoseFrame(0, {
+    'target/state/x_m': 26,
+    'target/state/y_m': -11,
+    'pose/valid': 0,  // makes chassis unavailable
+    'arm/state/end_effector/x_m': NaN
+  });
+  const farStudio = createStaticStudio({
+    frames: [farFrame],
+    playback: {mode: 'PAUSED', cursor_ns: farFrame.timestamp_ns},
+    manifest: sessionWith(null)
+  });
+  const farHtml = renderField(farStudio, {
+    ...fieldPanel.defaultConfig,
+    poses: [
+      {id: 'target/state', color: '#48e1cf', style: 'axes', frame: 'field', trail: false, visible: true},
+      {id: 'arm/state/end_effector', color: '#ffbd69', style: 'marker', frame: 'robot', trail: false, visible: true}
+    ]
+  });
+  assert.match(farHtml, /data-pose-id="target\/state"/);
+  assert.doesNotMatch(farHtml, /class="field-pose-overlay" data-pose-id="arm\/state\/end_effector"/);
+  const farView = drawnView(farHtml);
+  assert.ok(encloses(farView.view, {x: 26 * PX_PER_M, y: 11 * PX_PER_M, width: 0, height: 0}),
+            `expected no-field view ${JSON.stringify(farView.view)} to enclose arbitrary pose`);
+});
+
+test('FieldPanel Show… popover adds, edits, toggles, and removes arbitrary pose overlays in DOM', () => {
+  const dom = installDomShim();
+  const container = dom.document.createElement('div');
+  dom.document.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+
+  const sample = arbitraryPoseFrame(0);
+  const studio = createStaticStudio({
+    frames: [sample],
+    playback: {mode: 'PAUSED', cursor_ns: sample.timestamp_ns},
+    manifest: sessionWith(FIELD)
+  });
+
+  let latestConfig: FieldConfig = fieldPanel.defaultConfig;
+  function Harness({initial}: {initial: FieldConfig}) {
+    const [cfg, setCfg] = useState<FieldConfig>(initial);
+    latestConfig = cfg;
+    return (
+      <StudioProvider studio={studio}>
+        <fieldPanel.component config={cfg} setConfig={setCfg} instanceId="dom-field"/>
+      </StudioProvider>
+    );
+  }
+
+  const toggleCheckbox = (el: ShimHTMLElement) => {
+    const setter = Object.getOwnPropertyDescriptor(ShimHTMLElement.prototype, 'checked')?.set;
+    if (setter) setter.call(el, !el.checked);
+    else el.checked = !el.checked;
+    el.click();
+  };
+
+  try {
+    act(() => {
+      root.render(<Harness initial={{
+        ...fieldPanel.defaultConfig,
+        poses: [{
+          id: 'ghost/missing',
+          color: '#8cb8f5',
+          style: 'axes',
+          frame: 'field',
+          trail: false,
+          visible: true
+        }]
+      }}/>);
+    });
+
+    // Open the Show… popover.
+    const showBtn = container.querySelectorAll('button')
+        .find(b => b.textContent === 'Show…');
+    assert.ok(showBtn, 'expected Show… button');
+    const menu = container.querySelector('.field-menu');
+    assert.ok(menu && menu.hasAttribute('hidden'), 'popover starts hidden');
+    act(() => {
+      showBtn.click();
+    });
+    assert.equal(menu.hasAttribute('hidden'), false, 'popover opens on click');
+
+    // Missing pose from saved config shows the `missing` badge.
+    const missingRow = container.querySelector('.field-pose-row[data-pose-id="ghost/missing"]');
+    assert.ok(missingRow, 'expected row for missing pose');
+    assert.match(missingRow.textContent, /missing/);
+
+    // Picker lists both discovered poses with (2D) and (3D) labels.
+    const picker = container.querySelector('.field-pose-picker') as ShimHTMLElement|null;
+    assert.ok(picker, 'expected Add pose picker');
+    const optionTexts = picker.options.map(o => o.textContent);
+    assert.ok(optionTexts.includes('target/state (2D)'), `missing 2D option in ${optionTexts}`);
+    assert.ok(optionTexts.includes('arm/state/end_effector (3D)'), `missing 3D option in ${optionTexts}`);
+
+    // Add both discovered poses.
+    act(() => {
+      changeControlValue(picker, 'target/state');
+    });
+    assert.equal(latestConfig.poses.length, 2);
+    assert.equal(latestConfig.poses[1].id, 'target/state');
+    assert.ok(container.querySelector('.field-pose-overlay[data-pose-id="target/state"]'));
+
+    const pickerAfterOne = container.querySelector('.field-pose-picker') as ShimHTMLElement|null;
+    assert.ok(pickerAfterOne, 'picker remains while undiscovered poses remain');
+    act(() => {
+      changeControlValue(pickerAfterOne, 'arm/state/end_effector');
+    });
+    assert.equal(latestConfig.poses.length, 3);
+    // All discovered poses are now added -> quiet hint replaces picker.
+    assert.equal(container.querySelector('.field-pose-picker'), null);
+    assert.match(container.querySelector('.field-poses-hint')?.textContent ?? '',
+                 /All discovered poses added/);
+
+    // Change style to ghost and frame to robot on arm/state/end_effector.
+    const styleSelect = container.querySelector('select[aria-label="Style for arm/state/end_effector"]') as ShimHTMLElement|null;
+    const frameSelect = container.querySelector('select[aria-label="Frame for arm/state/end_effector"]') as ShimHTMLElement|null;
+    const trailCheckbox = container.querySelector('input[aria-label="Trail for arm/state/end_effector"]') as ShimHTMLElement|null;
+    assert.ok(styleSelect && frameSelect && trailCheckbox);
+    assert.equal(trailCheckbox.disabled, false, 'trail enabled in field frame');
+
+    act(() => {
+      changeControlValue(styleSelect, 'ghost');
+    });
+    assert.equal(latestConfig.poses[2].style, 'ghost');
+    assert.ok(container.querySelector('.field-pose-overlay[data-pose-id="arm/state/end_effector"][data-pose-style="ghost"]'));
+
+    act(() => {
+      changeControlValue(frameSelect, 'robot');
+    });
+    assert.equal(latestConfig.poses[2].frame, 'robot');
+    const trailAfterRobot = container.querySelector('input[aria-label="Trail for arm/state/end_effector"]') as ShimHTMLElement|null;
+    assert.equal(trailAfterRobot?.disabled, true, 'trail disabled in robot frame');
+
+    // Toggle visibility off -> overlay removed from SVG and legend.
+    const visCheckbox = container.querySelector('input[aria-label="Show target/state"]') as ShimHTMLElement|null;
+    assert.ok(visCheckbox);
+    act(() => {
+      toggleCheckbox(visCheckbox);
+    });
+    assert.equal(latestConfig.poses[1].visible, false);
+    assert.equal(container.querySelector('.field-pose-overlay[data-pose-id="target/state"]'), null);
+    assert.equal(container.querySelector('.field-legend-pose[data-pose-id="target/state"]'), null);
+
+    // Toggle visibility back on -> overlay returns.
+    act(() => {
+      toggleCheckbox(visCheckbox);
+    });
+    assert.equal(latestConfig.poses[1].visible, true);
+    assert.ok(container.querySelector('.field-pose-overlay[data-pose-id="target/state"]'));
+
+    // Toggle trail on for field-frame target/state.
+    const targetTrailCheckbox = container.querySelector('input[aria-label="Trail for target/state"]') as ShimHTMLElement|null;
+    assert.ok(targetTrailCheckbox);
+    assert.equal(targetTrailCheckbox.disabled, false);
+    act(() => {
+      toggleCheckbox(targetTrailCheckbox);
+    });
+    assert.equal(latestConfig.poses[1].trail, true);
+
+    // Change color via color input.
+    const colorInput = container.querySelector('input[aria-label="Color for target/state"]') as ShimHTMLElement|null;
+    assert.ok(colorInput);
+    act(() => {
+      changeControlValue(colorInput, '#123456');
+    });
+    assert.equal(latestConfig.poses[1].color, '#123456');
+
+    // Remove target/state -> row & SVG overlay vanish, picker reappears with target/state.
+    const removeBtn = container.querySelector('button[aria-label="Remove target/state"]') as ShimHTMLElement|null;
+    assert.ok(removeBtn);
+    act(() => {
+      removeBtn.click();
+    });
+    assert.equal(latestConfig.poses.some(p => p.id === 'target/state'), false);
+    assert.equal(container.querySelector('.field-pose-overlay[data-pose-id="target/state"]'), null);
+    const pickerRestored = container.querySelector('.field-pose-picker') as ShimHTMLElement|null;
+    assert.ok(pickerRestored, 'picker reappears after removing a pose');
+    assert.ok(pickerRestored.options.some(o => o.value === 'target/state'));
+  } finally {
+    act(() => {
+      root.unmount();
+    });
+    dom.cleanup();
+  }
 });

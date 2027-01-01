@@ -20,7 +20,12 @@
 import {useEffect, useId, useMemo, useRef, useState} from 'react';
 import type {ChangeEvent, PointerEvent as RPointerEvent} from 'react';
 
-import {simTruthPose} from '../../core';
+import {type Pose, simTruthPose} from '../../core';
+import {
+  discoverArbitraryPoses,
+  parsePoseOverlays,
+  type PoseOverlayConfig,
+} from '../../data/arbitrary_poses';
 import {
   activeRoutineFromOverlay,
   type AutoTrajectoryPoint,
@@ -68,6 +73,14 @@ import {
   type PointM,
   type Viewport
 } from './geometry';
+import {
+  collectPoseTrailChannels,
+  FieldPoseLegendItems,
+  FieldPoseMenuSection,
+  FieldPoseSvgLayer,
+  poseOverlayPoints,
+  resolvePoseOverlays,
+} from './pose_overlays';
 import {placeStopLabels, routeStops} from './route_stops';
 import {fieldShapes} from './shapes';
 import './field.css';
@@ -84,12 +97,16 @@ export type FieldConfig = {
   layers: FieldLayers;
   trailSeconds: number;
   follow: boolean;
+  poses: PoseOverlayConfig[];
 };
+
+const EMPTY_POSE_OVERLAYS: readonly PoseOverlayConfig[] = [];
 
 const defaultConfig: FieldConfig = {
   layers: {field: true, trail: true, truth: true, cameras: true, velocity: true, autoPath: true},
   trailSeconds: 5,
-  follow: false
+  follow: false,
+  poses: []
 };
 
 const LAYERS: readonly (readonly [keyof FieldLayers, string])[] = [
@@ -123,7 +140,8 @@ function parseConfig(raw: unknown): FieldConfig {
       autoPath: asBool(layersRaw.autoPath, defaultConfig.layers.autoPath)
     },
     trailSeconds: Math.min(3600, Math.max(0.5, asNumber(obj.trailSeconds, defaultConfig.trailSeconds))),
-    follow: asBool(obj.follow, defaultConfig.follow)
+    follow: asBool(obj.follow, defaultConfig.follow),
+    poses: parsePoseOverlays(obj.poses)
   };
 }
 
@@ -287,6 +305,20 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const estimate = useMemo(
       () => discoverEstimate(dictionary, poseTopic), [dictionary, poseTopic]);
   const cameras = useMemo(() => discoverCameras(dictionary), [dictionary]);
+  const overlays = config.poses ?? EMPTY_POSE_OVERLAYS;
+  const discoveredPoses = useMemo(
+      () => discoverArbitraryPoses(dictionary), [dictionary]);
+  const discoveredPoseMap = useMemo(
+      () => new Map(discoveredPoses.map(pose => [pose.id, pose])),
+      [discoveredPoses]);
+  const poseTrailChannels = useMemo(
+      () => collectPoseTrailChannels(overlays, discoveredPoseMap, present),
+      [overlays, discoveredPoseMap, present]);
+  const poseTrailSeries = useMemo(
+      () => poseTrailChannels.length > 0 ?
+          source.series(poseTrailChannels, {seconds: config.trailSeconds}, cursorNs) :
+          null,
+      [source, sourceVersion, poseTrailChannels, config.trailSeconds, cursorNs]);
 
   const trailChannels = useMemo(
       () => estimate ?
@@ -340,6 +372,16 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
   const chassis = reading?.pose ?? found;
   const stale = reading?.stale ?? (found !== null && estimateStale);
   const robotM = chassis ? {x: chassis.x, y: chassis.y} : null;
+  const chassisPose = useMemo<Pose|null>(
+      () => chassis && Number.isFinite(chassis.x) &&
+              Number.isFinite(chassis.y) && Number.isFinite(chassis.yaw) ?
+          {x: chassis.x, y: chassis.y, z: 0, roll: 0, pitch: 0, yaw: chassis.yaw} :
+          null,
+      [chassis]);
+  const renderedPoses = useMemo(
+      () => resolvePoseOverlays(
+          overlays, discoveredPoseMap, snapshot, chassisPose, poseTrailSeries),
+      [overlays, discoveredPoseMap, snapshot, chassisPose, poseTrailSeries]);
   const estimateOwner = estimate ? estimate.x.slice(0, estimate.x.indexOf('/') + 1) : '';
 
   const trailPoints = useMemo<TrailPoint[]>(() => {
@@ -490,7 +532,8 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       ...(autoStartPose ? [{x: autoStartPose.x_m, y: autoStartPose.y_m}] : []),
       ...autoTrajectory.map(p => ({x: p.x_m, y: p.y_m})),
       ...autoWaypoints.map(w => ({x: w.x_m, y: w.y_m}))
-    ] : [])
+    ] : []),
+    ...poseOverlayPoints(renderedPoses)
   ];
   const wholeView = wholeFieldViewport(field, shown);
   const followRef = useRef({follow: config.follow, robot: robotM, field, whole: wholeView});
@@ -559,6 +602,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
     if (Number.isFinite(v))
       setConfig({...config, trailSeconds: Math.min(3600, Math.max(0.5, v))});
   };
+  const setPoses = (poses: PoseOverlayConfig[]) => setConfig({...config, poses});
 
   const point = (p: PointM) => `${toPx(p.x)},${toPy(p.y)}`;
 
@@ -614,6 +658,13 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
                  onChange={setTrailSeconds}/>
           s
         </label>
+        <FieldPoseMenuSection
+            overlays={overlays}
+            discoveredPoses={discoveredPoses}
+            discoveredById={discoveredPoseMap}
+            snapshot={snapshot}
+            chassisPose={chassisPose}
+            onChange={setPoses}/>
       </div>
     </div>
     <div className="legend field-legend">
@@ -641,6 +692,7 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
       {config.layers.cameras && cameraObs.map(obs => (
         <span key={obs.name}><i style={{background: obs.color}}/>{obs.name}</span>
       ))}
+      <FieldPoseLegendItems rendered={renderedPoses}/>
     </div>
     <div className="field-stage">
       {(estimateOwner || (snapshot && !chassis)) &&
@@ -795,6 +847,13 @@ function FieldPanel({config, setConfig}: PanelProps<FieldConfig>) {
              x2={toPx(chassis.x + velocity.x)}
              y2={toPy(chassis.y + velocity.y)} stroke={colors.velocity}
              strokeWidth="2" markerEnd="url(#velocity-arrow)"/>}
+      <FieldPoseSvgLayer
+          rendered={renderedPoses}
+          footprint={{
+            lengthPx: robotLenPx,
+            widthPx: robotWidPx,
+            arrowTipPx: robotArrowTipPx
+          }}/>
       <g className="field-axes" transform={`translate(${toPx(0)} ${toPy(0)})`}>
         <path d="M 5 -5 H 60 M 5 -5 V -60" stroke="#d8e7ef" fill="none"/>
         <text x="66" y="-2" fill="#c2d1df" fontSize="11">+X</text>
